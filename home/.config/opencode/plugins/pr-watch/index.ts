@@ -152,8 +152,10 @@ export default Plugin.define({
         await ctx.shell.hook("create.before", (input) => {
           delete input.env.OPENCODE_ORCHESTRATION_SESSION_ID;
           delete input.env.OPENCODE_PARENT_ORCHESTRATION_SESSION_ID;
+          delete input.env.OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID;
           delete input.env.PI_ORCHESTRATION_SESSION_ID;
           delete input.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+          delete input.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID;
         })
       ).dispose,
     );
