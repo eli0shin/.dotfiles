@@ -5,7 +5,6 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-const functionsDir = resolve(import.meta.dirname, "../../../../.config/fish/functions");
 const spawnWorker = resolve(import.meta.dirname, "../../../../.agents/skills/orchestrator/scripts/spawn-worker");
 for (const name of [
   "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
@@ -67,7 +66,6 @@ async function readInitialPrompt(calls: string): Promise<string> {
     await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ -z "\${OPENCODE_ORCHESTRATION_SESSION_ID+x}" ] || exit 6
-[ -z "\${PI_LAUNCH_ORCHESTRATION_SESSION_ID+x}" ] || exit 7
 [ "$PI_PARENT_ORCHESTRATION_SESSION_ID" = session-123 ] || exit 4
 [ "$#" = 1 ] || exit 5
 printf '%s' "$1"
@@ -78,7 +76,6 @@ printf '%s' "$1"
         ...process.env,
         PATH: `${fakeBin}:${process.env.PATH}`,
         PI_ORCHESTRATION_SESSION_ID: "outer-session",
-        PI_LAUNCH_ORCHESTRATION_SESSION_ID: "outer-launch",
         OPENCODE_ORCHESTRATION_SESSION_ID: "outer-opencode-session",
       },
     });
@@ -90,92 +87,6 @@ printf '%s' "$1"
     await rm(root, { recursive: true, force: true });
   }
 }
-
-test("orchestrate-pi launches Pi with a fresh UUID launch request and forwards every Pi argument", async () => {
-  const { root, fakeBin } = await fixture();
-  const output = join(root, "pi-output");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nprintf '123e4567-e89b-12d3-a456-426614174000\\n'\n");
-  await executable(
-    join(fakeBin, "pi"),
-    `#!/bin/sh\nprintf '%s\\n' "$PI_LAUNCH_ORCHESTRATION_SESSION_ID" > ${JSON.stringify(output)}\n[ -z "\${OPENCODE_ORCHESTRATION_SESSION_ID+x}" ] || exit 3\n[ -z "\${OPENCODE_PARENT_ORCHESTRATION_SESSION_ID+x}" ] || exit 4\n[ -z "\${OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID+x}" ] || exit 6\nprintf '%s\\n' "$@" >> ${JSON.stringify(output)}\n`,
-  );
-
-  try {
-    const result = spawnSync(
-      "fish",
-      [
-        "--no-config",
-        "-c",
-        "source $argv[1]; orchestrate-pi $argv[2..-1]",
-        join(functionsDir, "orchestrate-pi.fish"),
-        "--model",
-        "test-model",
-        "hello world",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${fakeBin}:${process.env.PATH}`,
-          OPENCODE_ORCHESTRATION_SESSION_ID: "outer-opencode",
-          OPENCODE_PARENT_ORCHESTRATION_SESSION_ID: "outer-opencode-parent",
-          OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID: "outer-opencode-launch",
-        },
-      },
-    );
-
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr ?? "");
-    assert.equal(
-      await readFile(output, "utf8"),
-      "123e4567-e89b-12d3-a456-426614174000\n--model\ntest-model\nhello world\n",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-opencode launches OpenCode with a fresh UUID launch request and forwards every OpenCode argument", async () => {
-  const { root, fakeBin } = await fixture();
-  const output = join(root, "opencode-output");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nprintf '123e4567-e89b-12d3-a456-426614174000\\n'\n");
-  await executable(
-    join(fakeBin, "opencode"),
-    `#!/bin/sh\nprintf '%s\\n' "$OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID" > ${JSON.stringify(output)}\n[ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3\n[ -z "\${PI_PARENT_ORCHESTRATION_SESSION_ID+x}" ] || exit 4\n[ -z "\${PI_LAUNCH_ORCHESTRATION_SESSION_ID+x}" ] || exit 6\nprintf '%s\\n' "$@" >> ${JSON.stringify(output)}\n`,
-  );
-
-  try {
-    const result = spawnSync(
-      "fish",
-      [
-        "--no-config",
-        "-c",
-        "source $argv[1]; orchestrate-opencode $argv[2..-1]",
-        join(functionsDir, "orchestrate-opencode.fish"),
-        "--model",
-        "test-model",
-        "hello world",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${fakeBin}:${process.env.PATH}`,
-          PI_ORCHESTRATION_SESSION_ID: "outer-pi",
-          PI_PARENT_ORCHESTRATION_SESSION_ID: "outer-pi-parent",
-          PI_LAUNCH_ORCHESTRATION_SESSION_ID: "outer-pi-launch",
-        },
-      },
-    );
-
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr ?? "");
-    assert.equal(
-      await readFile(output, "utf8"),
-      "123e4567-e89b-12d3-a456-426614174000\n--standalone\n--model\ntest-model\nhello world\n",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
 
 test("spawn-worker launches a full-TUI OpenCode worker with only the OpenCode parent marker", async () => {
   const { root, fakeBin } = await fixture();
@@ -220,45 +131,6 @@ printf '%s' "$3" > ${JSON.stringify(received)}
       await readFile(received, "utf8"),
       "/skill:ticket-worker \n\nTicket: ticket-one\nWorker identity: repo@ticket-one\nPR base: main",
     );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-pi does not start Pi when UUID generation fails", async () => {
-  const { root, fakeBin } = await fixture();
-  const piRan = join(root, "pi-ran");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nexit 1\n");
-  await executable(join(fakeBin, "pi"), `#!/bin/sh\ntouch ${JSON.stringify(piRan)}\n`);
-
-  try {
-    const result = spawnSync(
-      "fish",
-      ["--no-config", "-c", "source $argv[1]; orchestrate-pi", join(functionsDir, "orchestrate-pi.fish")],
-      { encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } },
-    );
-
-    assert.notEqual(result.status, 0);
-    await assert.rejects(readFile(piRan));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-opencode does not start OpenCode when UUID generation fails", async () => {
-  const { root, fakeBin } = await fixture();
-  const opencodeRan = join(root, "opencode-ran");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nexit 1\n");
-  await executable(join(fakeBin, "opencode"), `#!/bin/sh\ntouch ${JSON.stringify(opencodeRan)}\n`);
-
-  try {
-    const result = spawnSync(
-      "fish",
-      ["--no-config", "-c", "source $argv[1]; orchestrate-opencode", join(functionsDir, "orchestrate-opencode.fish")],
-      { encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } },
-    );
-    assert.notEqual(result.status, 0);
-    await assert.rejects(readFile(opencodeRan));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -936,8 +808,8 @@ test("spawn-worker gives repos no orchestration role to hand on", async () => {
   const created = join(root, "created");
   const reposEnvironment = join(root, "repos-environment");
   const names = [
-    "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID", "PI_LAUNCH_ORCHESTRATION_SESSION_ID",
-    "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID", "OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID",
+    "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID",
+    "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID",
   ];
   await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
   await executable(join(fakeBin, "git"), `#!/bin/sh

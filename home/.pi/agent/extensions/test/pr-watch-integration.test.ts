@@ -66,7 +66,7 @@ async function startSession(cwd: string, root: string): Promise<AgentSession> {
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const { session } = await createAgentSession({
     cwd, agentDir, settingsManager, resourceLoader,
-    sessionManager: SessionManager.inMemory(cwd), tools: ["bash", "watch_pr", "unwatch_pr", "ask_orchestrator"],
+    sessionManager: SessionManager.inMemory(cwd), tools: ["bash", "watch_pr", "unwatch_pr", "ask_orchestrator", "orchestrate"],
   });
   await session.bindExtensions({ mode: "print", onError: (error) => { throw new Error(JSON.stringify(error)); } });
   return session;
@@ -205,7 +205,7 @@ else print([ok({branch:'main',sha:'main-sha'})]);
   test(`real Pi worker publishes its PR to an orchestrator on main (${automatic ? "idle parent, plain command" : "wrapped command"})`, { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-pr-watch-integration-"));
     const bin = join(root, "bin"), repo = join(root, "repo"), worker = join(root, "worker");
-    const envNames = ["PATH", "REPRO_ROOT", "REPRO_WORKER", "PI_PR_WATCH_STATE_DIR", "PI_LAUNCH_ORCHESTRATION_SESSION_ID",
+    const envNames = ["PATH", "REPRO_ROOT", "REPRO_WORKER", "PI_PR_WATCH_STATE_DIR",
       "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID", "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID", "HERDR_ENV", "REPRO_AUTOMATIC",
       "PI_CODING_AGENT_DIR",
       // Run inside the Herdr app, these make spawn-worker drive the real app instead of the stubbed legacy Herdr pane.
@@ -221,8 +221,7 @@ else print([ok({branch:'main',sha:'main-sha'})]);
       process.env.REPRO_ROOT = root;
       process.env.REPRO_WORKER = worker;
       process.env.PI_PR_WATCH_STATE_DIR = join(root, "state");
-      process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "orchestration-123";
-      for (const name of envNames.slice(5)) delete process.env[name];
+      for (const name of envNames.slice(4)) delete process.env[name];
       process.env.REPRO_AUTOMATIC = automatic ? "1" : "0";
       process.env.HERDR_ENV = "1";
       // Pi's bash tool puts $PI_CODING_AGENT_DIR/bin first on PATH. With the real
@@ -281,6 +280,9 @@ esac
 `);
       await executable("pi", `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} worker\n`);
       session = await startSession(repo, root);
+      // The parent becomes an orchestrator the only way a session can: the orchestrate tool.
+      await runCommand(session, "", "orchestrate");
+      assert.ok(watchState(session).orchestrationSessionId);
       assert.equal(watchState(session).watchedSha, undefined);
       await runCommand(session, JSON.stringify(spawnWorker) + " ticket-one");
       if (automatic) {
@@ -314,7 +316,8 @@ esac
       assert.equal(questions.length, 1);
       assert.match(JSON.stringify(questions[0]), /Which accepted contract/);
       assert.match(JSON.stringify(questions[0]), /CI still fails after investigation and attempted repairs/);
-      assert.equal(session.messages.filter((message) => message.role === "user").length, 1);
+      // Only the two fixture prompts are user messages; the worker's request is not.
+      assert.equal(session.messages.filter((message) => message.role === "user").length, 2);
       assert.deepEqual(state.pendingMessages, []);
       assert.equal(state.deliveredMessageIds.length, 1);
 

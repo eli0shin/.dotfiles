@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
 
 import prWatch, {
+  claimRoleFile,
   commandDirectory,
   commandSegments,
   commandTargets,
@@ -56,15 +57,21 @@ type PrFixture = {
   mergedAt?: string;
 };
 
+// The next harness session to start already holds the orchestrator role in
+// its saved state, as the orchestrate tool leaves a session.
+let nextOrchestration: string | undefined;
+function startsAsOrchestrator(orchestrationId: string): void {
+  nextOrchestration = orchestrationId;
+}
+
 function createHarness(options: {
   stateRoot?: string;
   sessionId?: string;
   sessionManager?: SessionManager;
-  // Models a later session in the same Pi process, which keeps its launch request.
-  sameProcess?: boolean;
+  // By default a saved orchestration belongs to the harness's session, as if
+  // it ran orchestrate. False models a session that never created it.
+  ownsSavedOrchestrations?: boolean;
 } = {}) {
-  // Each harness otherwise models a new Pi process.
-  if (!options.sameProcess) delete (globalThis as any)[Symbol.for("dotfiles.pr-watch.launchOrchestration")];
   const stateRoot = options.stateRoot ?? tempDir("pr-watch-test-");
   const sessionFile = join(stateRoot, `${options.sessionId ?? "worker-session"}.jsonl`);
   // Most tests model an existing persisted conversation. Durability tests
@@ -146,6 +153,7 @@ function createHarness(options: {
   let gitDirectory: string | undefined;
   // Pi invalidates a reloaded extension's runtime: every pi and ctx call throws.
   let stale = false;
+  let seededOrchestration: string | undefined;
   const assertActive = () => {
     if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
   };
@@ -389,7 +397,10 @@ function createHarness(options: {
     cwd: "/work/repos",
     isIdle: () => idle,
     sessionManager: {
-      getBranch: () => options.sessionManager?.getBranch() ?? branchEntries,
+      getBranch: () => {
+        const entries = options.sessionManager?.getBranch() ?? branchEntries;
+        return seededOrchestration ? [orchestratorStateEntry(seededOrchestration), ...entries] : entries;
+      },
       getSessionId: () => options.sessionManager?.getSessionId() ?? options.sessionId ?? "worker-session",
       getSessionFile: () => options.sessionManager ? options.sessionManager.getSessionFile() : sessionFile,
     },
@@ -541,6 +552,21 @@ function createHarness(options: {
   }
 
   async function startSession(reason = "startup"): Promise<void> {
+    if (nextOrchestration) {
+      seededOrchestration = nextOrchestration;
+      nextOrchestration = undefined;
+    }
+    const saved = [...ctx.sessionManager.getBranch()].reverse()
+      .find((entry: any) => entry.type === "custom" && entry.customType === "pr-watch-state") as any;
+    const orchestrationId = saved?.data?.orchestrationSessionId;
+    if (orchestrationId && options.ownsSavedOrchestrations !== false) {
+      const holders = join(stateRoot, encodeURIComponent(orchestrationId), "holders");
+      await mkdir(holders, { recursive: true });
+      const owner = { version: 1, orchestrationId, sessionId: ctx.sessionManager.getSessionId(), createdAt: 1 };
+      await writeFile(join(holders, "owner.json"), JSON.stringify(owner), { flag: "wx" }).catch((error) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    }
     await withFakeTimer(() => handlers.get("session_start")?.({ reason }, ctx));
   }
 
@@ -673,6 +699,17 @@ function createHarness(options: {
     },
     setRunsAvailable(value: boolean) {
       runsAvailable = value;
+    },
+  };
+}
+
+function orchestratorStateEntry(orchestrationId: string) {
+  return {
+    type: "custom",
+    customType: "pr-watch-state",
+    data: {
+      version: 4, mode: "active", watchedPrs: [], pendingPrUpdates: [], pendingWorkerSettlements: [],
+      recentGhOutputs: [], orchestrationSessionId: orchestrationId,
     },
   };
 }
@@ -1303,7 +1340,7 @@ for (const stopReason of ["toolUse", "length", "deferred", "pending"] as const) 
 test("orchestration delivers each latest no-PR settlement once and suppresses watched-PR settlements", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
 
   try {
     await harness.writeWorkerSnapshot("session-123", "worker-session", [], {
@@ -1352,7 +1389,7 @@ test("orchestration delivers each latest no-PR settlement once and suppresses wa
 test("resolved worker settlements stay deduplicated after orchestration resume", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-session", [], {
     branch: "009-worker-recovery",
     assistantEntryId: "assistant-one",
@@ -1391,7 +1428,7 @@ test("resolved worker settlements stay deduplicated after orchestration resume",
 test("worker fallback waits in the existing delivery loop while the orchestrator is busy", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   harness.setIdle(false);
 
   try {
@@ -1437,7 +1474,7 @@ async function withOrchestrator(
   options: Parameters<typeof createHarness>[0] = {},
 ): Promise<void> {
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   const harness = createHarness({ ...options, sessionId: "parent-session" });
   try {
     await harness.startSession();
@@ -1638,6 +1675,8 @@ test("a fresh persistent parent retains inbox files until transcript acknowledgm
     }, { stateRoot: worker.stateRoot, sessionManager: firstManager });
 
     // Model a crash/restart: the first parent's entire session was in memory.
+    // Its new session stands in for the orchestration's owner.
+    await rm(join(worker.stateRoot, "session-123", "holders", "owner.json"));
     const secondManager = SessionManager.create(worker.stateRoot, sessions);
     await withOrchestrator(async (parent) => {
       assert.equal(parent.sentMessages.length, 1);
@@ -2179,37 +2218,6 @@ test("switching sessions after orchestrate does not enroll the next session", as
   }
 });
 
-test("a launch orchestration request still enrolls a session resumed after a switch", async () => {
-  const first = createHarness();
-  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "launch-id";
-
-  try {
-    await first.startSession();
-    assert.equal(first.savedStates.at(-1)?.orchestrationSessionId, "launch-id");
-    // Tool shells never see the launch request, only the session's export.
-    assert.equal(process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID, undefined);
-    assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "launch-id");
-    await first.shutdown();
-
-    const next = createHarness({ sameProcess: true });
-    next.setBranchEntries([
-      {
-        type: "custom",
-        customType: "pr-watch-state",
-        data: { version: 4, mode: "active", watchedPrs: [], pendingPrUpdates: [], pendingWorkerSettlements: [], recentGhOutputs: [] },
-      },
-    ]);
-    await next.startSession("resume");
-    assert.equal(next.savedStates.at(-1)?.orchestrationSessionId, "launch-id");
-    await next.shutdown();
-  } finally {
-    await first.shutdown();
-    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
-  }
-});
-
 test("orchestrate refuses to promote a worker session", async () => {
   await withWorker(async (harness) => {
     await assert.rejects(harness.callTool("orchestrate"), /worker session cannot become an orchestrator/);
@@ -2296,9 +2304,9 @@ test("stop_orchestrating returns the session to an ordinary role and keeps only 
   }
 });
 
-test("/orchestrate stop ends a launch orchestration without handing its ID to the next session", async () => {
+test("/orchestrate stop ends a saved orchestration and removes its export", async () => {
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "launch-id";
+  startsAsOrchestrator("launch-id");
   const harness = createHarness();
   try {
     await harness.startSession();
@@ -3850,7 +3858,7 @@ test("orchestration does not watch its landing branch tip", async () => {
   const harness = createHarness();
   harness.setCurrentBranch("main");
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
   harness.runs.push({ ...completedRun(900), event: "push" });
 
@@ -3878,7 +3886,7 @@ for (const snapshot of ["still lists", "already dropped"] as const) {
     const harness = createHarness();
     harness.setCurrentBranch("main");
     const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-    process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+    startsAsOrchestrator("session-123");
     await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
     try {
@@ -3915,7 +3923,7 @@ test("orchestration merging a non-worker PR does not watch its merge commit", as
   const harness = createHarness();
   harness.setCurrentBranch("main");
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -3947,7 +3955,7 @@ for (const timing of ["before watching", "after watching"] as const) {
   test(`orchestration PR watch does not notify when a worker PR has conflicts ${timing}`, async () => {
     const harness = createHarness();
     const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-    process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+    startsAsOrchestrator("session-123");
     await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
     if (timing === "before watching") harness.prs.get(104)!.mergeable = "CONFLICTING";
 
@@ -4206,7 +4214,7 @@ for (const discovery of ["direct command", "wrapped command", "startup", "poll",
     const original = { ...process.env };
     const stateRoot = tempDir("pr-watch-parent-worker-");
     delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
-    process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+    startsAsOrchestrator("session-123");
     const parent = createHarness({ stateRoot, sessionId: "parent-session" });
     parent.setCurrentBranch("main");
     let worker: ReturnType<typeof createHarness> | undefined;
@@ -4256,7 +4264,7 @@ for (const discovery of ["direct command", "wrapped command", "startup", "poll",
 test("orchestrator viewing a non-worker PR does not enroll it or report its CI", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   harness.checks.set(105, [terminalCheck("105")]);
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
@@ -4283,7 +4291,7 @@ test("orchestrator viewing a non-worker PR does not enroll it or report its CI",
 test("orchestration startup unions worker snapshots across repositories", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   harness.prs.get(105)!.url = "https://github.com/another/repository/pull/105";
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
   await harness.writeWorkerSnapshot("session-123", "worker-two", [105]);
@@ -4306,7 +4314,7 @@ test("orchestration startup unions worker snapshots across repositories", async 
 test("worker snapshot discovery stays silent while the orchestrator is busy", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
 
   try {
     await harness.startSession();
@@ -4328,7 +4336,7 @@ test("worker snapshot discovery stays silent while the orchestrator is busy", as
 test("reset preserves orchestration mode and worker PR membership without a branch-tip watch", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -4351,7 +4359,7 @@ test("reset preserves orchestration mode and worker PR membership without a bran
 test("worker snapshots cannot re-add an explicitly removed orchestration PR", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -4371,7 +4379,7 @@ test("worker snapshots cannot re-add an explicitly removed orchestration PR", as
 test("orchestration discovery notifies when checks are already passing", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   harness.checks.set(104, [terminalCheck("104")]);
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
@@ -4390,7 +4398,7 @@ test("orchestration discovery notifies when checks are already passing", async (
 test("orchestration sessions do not receive failed CI notifications", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -4409,7 +4417,7 @@ test("orchestration sessions do not receive failed CI notifications", async () =
 test("orchestration sessions receive a concise CI notification", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -4437,7 +4445,7 @@ test("orchestration sessions receive a concise CI notification", async () => {
 test("orchestration sessions receive a concise activity notification", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
 
   try {
@@ -4465,7 +4473,7 @@ test("orchestration sessions receive a concise activity notification", async () 
 test("a corrupt worker snapshot retains its cache while other workers reconcile", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "session-123";
+  startsAsOrchestrator("session-123");
   await harness.writeWorkerSnapshot("session-123", "worker-one", [104]);
   await harness.writeWorkerSnapshot("session-123", "worker-two", [105]);
 
@@ -4484,10 +4492,10 @@ test("a corrupt worker snapshot retains its cache while other workers reconcile"
   }
 });
 
-test("persisted orchestration session wins and restores the process environment", async () => {
+test("a saved orchestration wins over an inherited PI_ORCHESTRATION_SESSION_ID and replaces its export", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "environment-session";
+  process.env.PI_ORCHESTRATION_SESSION_ID = "environment-session";
   harness.setBranchEntries([
     {
       type: "custom",
@@ -4517,109 +4525,6 @@ test("persisted orchestration session wins and restores the process environment"
         encoding: "utf8",
       }),
       "persisted-session",
-    );
-  } finally {
-    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
-  }
-});
-
-test("startup orchestration replaces persisted ordinary state", async () => {
-  const harness = createHarness();
-  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "new-session";
-  harness.setBranchEntries([
-    {
-      type: "custom",
-      customType: "pr-watch-state",
-      data: {
-        version: 4,
-        mode: "paused",
-        watchedPrs: [
-          {
-            pr: {
-              repo: "eli0shin/repos",
-              number: 104,
-              url: pr104Url,
-              branch: "remove-collapse-command",
-              headSha: "abc104",
-              authorLogin: "eli0shin",
-            },
-            seenActivityIds: [],
-          },
-        ],
-        pendingPrUpdates: [],
-        recentGhOutputs: ["ordinary-session-output"],
-      },
-    },
-  ]);
-
-  try {
-    await harness.startSession();
-
-    const promotedState = harness.savedStates.at(-1);
-    assert.equal(promotedState?.orchestrationSessionId, "new-session");
-    assert.equal(promotedState?.mode, "active");
-    assert.deepEqual(promotedState?.watchedPrs, []);
-    assert.deepEqual(promotedState?.recentGhOutputs, []);
-    assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "new-session");
-  } finally {
-    await harness.shutdown();
-    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
-  }
-});
-
-test("resuming persisted ordinary state enrolls it in the requested orchestration", async () => {
-  const harness = createHarness();
-  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "requested-session";
-  harness.setBranchEntries([
-    {
-      type: "custom",
-      customType: "pr-watch-state",
-      data: {
-        version: 4,
-        mode: "active",
-        watchedPrs: [],
-        pendingPrUpdates: [],
-        recentGhOutputs: [],
-      },
-    },
-  ]);
-
-  try {
-    await harness.startSession("resume");
-
-    assert.equal(harness.savedStates.at(-1)?.orchestrationSessionId, "requested-session");
-    assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "requested-session");
-    assert.equal(
-      execFileSync(process.execPath, ["-e", "process.stdout.write(process.env.PI_ORCHESTRATION_SESSION_ID ?? '')"], {
-        encoding: "utf8",
-      }),
-      "requested-session",
-    );
-  } finally {
-    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
-  }
-});
-
-test("resuming a state-less session enrolls it in the requested orchestration", async () => {
-  const harness = createHarness();
-  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "requested-session";
-
-  try {
-    await harness.startSession("resume");
-
-    assert.equal(harness.savedStates.at(-1)?.orchestrationSessionId, "requested-session");
-    assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "requested-session");
-    assert.equal(
-      execFileSync(process.execPath, ["-e", "process.stdout.write(process.env.PI_ORCHESTRATION_SESSION_ID ?? '')"], {
-        encoding: "utf8",
-      }),
-      "requested-session",
     );
   } finally {
     if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
@@ -4999,7 +4904,7 @@ for (const role of ["regular", "worker", "orchestrator"] as const) {
     const original = { ...process.env };
     delete process.env.PI_ORCHESTRATION_SESSION_ID;
     delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
-    if (role === "orchestrator") process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "manual-tools";
+    if (role === "orchestrator") startsAsOrchestrator("manual-tools");
     if (role === "worker") process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = "manual-tools";
     const harness = createHarness();
     harness.setCurrentBranch("remove-collapse-command");
@@ -5128,7 +5033,7 @@ test("explicit opt-out cancels a PR's merge-commit watch without restarting it o
 
 test("opt-out during snapshot enrollment cannot recreate buffered CI", { timeout: 5_000 }, async () => {
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "enrollment-race";
+  startsAsOrchestrator("enrollment-race");
   const harness = createHarness();
   let gate: ReturnType<typeof harness.pauseExec> | undefined;
   try {
@@ -5160,7 +5065,7 @@ test("opt-out during snapshot enrollment cannot recreate buffered CI", { timeout
 
 test("stopping orchestration during snapshot enrollment cannot keep the worker PR", { timeout: 5_000 }, async () => {
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  process.env.PI_LAUNCH_ORCHESTRATION_SESSION_ID = "stop-race";
+  startsAsOrchestrator("stop-race");
   const harness = createHarness();
   let gate: ReturnType<typeof harness.pauseExec> | undefined;
   try {
@@ -5413,6 +5318,9 @@ test("a resumed copy of an orchestrator waits on standby and takes the role only
       try {
         await copy.startSession("resume");
         assert.match(copy.statuses.at(-1) ?? "", new RegExp(`standby, Pi process ${process.pid} holds this orchestration`));
+        // On standby: no exported ID (so no orchestrator prompt) and no role tools.
+        assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
+        assert.deepEqual(roleToolsOf(copy), []);
         // The copy keeps its saved role for its own tools.
         assert.equal(copy.savedStates.at(-1)?.orchestrationSessionId ?? parent.savedStates.at(-1)?.orchestrationSessionId, "session-123");
 
@@ -5430,6 +5338,8 @@ test("a resumed copy of an orchestrator waits on standby and takes the role only
         assert.match(copy.sentMessages[0]!, /Second question/);
         assert.doesNotMatch(copy.sentMessages[0]!, /First question/);
         assert.doesNotMatch(copy.statuses.at(-1) ?? "", /standby/);
+        assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "session-123");
+        assert.deepEqual(roleToolsOf(copy), ["stop_orchestrating"]);
       } finally {
         await copy.shutdown();
       }
@@ -5445,6 +5355,8 @@ test("a resumed copy of a worker session never takes the worker's steers", async
     try {
       await copy.startSession("resume");
       assert.match(copy.statuses.at(-1) ?? "", /standby, Pi process \d+ holds this worker session/);
+      assert.deepEqual(roleToolsOf(copy), []);
+      await assert.rejects(copy.callTool("ask_orchestrator", "From the copy"), /Another live Pi process holds this worker session/);
       const queued = runMessageWorker(["ticket-one", "Only the live worker acts on this."]);
       assert.equal(queued.status, 0, queued.stderr);
 
@@ -5498,7 +5410,7 @@ test("an orchestrator keeps its claim across /reload and its next instance takes
       // Other processes still see this live process holding the role.
       assert.deepEqual(JSON.parse(await readFile(claim, "utf8")), before);
 
-      const reloaded = createHarness({ stateRoot: worker.stateRoot, sessionId: "parent-session", sameProcess: true });
+      const reloaded = createHarness({ stateRoot: worker.stateRoot, sessionId: "parent-session" });
       reloaded.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: parent.savedStates.at(-1) }]);
       try {
         await reloaded.startSession("reload");
@@ -5535,4 +5447,114 @@ test("a standby copy that stops orchestrating starts watching the PRs it keeps",
       }
     }, { stateRoot: worker.stateRoot });
   });
+});
+
+function roleToolsOf(harness: ReturnType<typeof createHarness>): string[] {
+  return harness.activeTools().filter((name) => ["orchestrate", "stop_orchestrating", "ask_orchestrator"].includes(name));
+}
+
+// The nine sessions a terminal server resumed with an inherited orchestration
+// ID saved it as their own orchestrator role. They must never claim it.
+for (const recorded of [false, true]) {
+  test(`a saved orchestrator role from another session is dropped${recorded ? " when the owner is recorded" : " without an owner record"}`, async () => {
+    await withWorker(async (worker) => {
+      const sent = await worker.callTool("ask_orchestrator", "For my own orchestrator only");
+      const inboxFile = join(parentInbox(worker), `${sent.details.messageId}.json`);
+      const holders = join(worker.stateRoot, "session-123", "holders");
+      if (recorded) {
+        await mkdir(holders, { recursive: true });
+        await writeFile(join(holders, "owner.json"), JSON.stringify({
+          version: 1, orchestrationId: "session-123", sessionId: "parent-session", createdAt: 1,
+        }));
+      }
+      const copy = createHarness({ stateRoot: worker.stateRoot, sessionId: "unrelated-session", ownsSavedOrchestrations: false });
+      copy.setBranchEntries([
+        { type: "message", id: "own-work", message: { role: "user", content: "Diagnose focus switching" } },
+        orchestratorStateEntry("session-123"),
+      ]);
+      try {
+        await copy.startSession("resume");
+        const state = copy.savedStates.at(-1);
+        assert.equal(state?.orchestrationSessionId, undefined);
+        assert.match(copy.notifications.at(-1) ?? "", /session-123 belongs to another session/);
+        assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
+        assert.deepEqual(roleToolsOf(copy), ["orchestrate"]);
+        assert.deepEqual(copy.sentMessages, []);
+        assert.ok((await stat(inboxFile)).isFile());
+        // It claims nothing, even with no orchestrator running.
+        await assert.rejects(stat(join(holders, "orchestrator.json")), { code: "ENOENT" });
+        if (recorded) assert.equal(JSON.parse(await readFile(join(holders, "owner.json"), "utf8")).sessionId, "parent-session");
+        else await assert.rejects(stat(join(holders, "owner.json")), { code: "ENOENT" });
+      } finally {
+        await copy.shutdown();
+      }
+    });
+  });
+}
+
+test("an orchestration made before owners were recorded belongs to the session whose transcript created it", async () => {
+  await withWorker(async (worker) => {
+    const parent = createHarness({ stateRoot: worker.stateRoot, sessionId: "parent-session", ownsSavedOrchestrations: false });
+    parent.setBranchEntries([
+      orchestratorStateEntry("session-123"),
+      { type: "message", id: "created", message: { role: "toolResult", toolName: "orchestrate",
+        content: [{ type: "text", text: "This session is now orchestration session-123. Your system prompt includes these instructions" }] } },
+    ]);
+    try {
+      await parent.startSession("resume");
+      assert.equal(parent.savedStates.at(-1)?.orchestrationSessionId, "session-123");
+      assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "session-123");
+      const owner = JSON.parse(await readFile(join(worker.stateRoot, "session-123", "holders", "owner.json"), "utf8"));
+      assert.equal(owner.sessionId, "parent-session");
+      await worker.callTool("ask_orchestrator", "Reaches the creator");
+      await parent.runInboxPoll();
+      assert.match(parent.sentMessages.at(-1) ?? "", /Reaches the creator/);
+    } finally {
+      await parent.shutdown();
+    }
+  });
+});
+
+test("orchestrate records the session as its orchestration's owner", async () => {
+  const harness = createHarness({ sessionId: "creator-session" });
+  try {
+    await harness.startSession();
+    const result = await harness.callTool("orchestrate");
+    const id = String(result.content[0].text.match(/orchestration ([0-9a-f-]{36})/)?.[1]);
+    const owner = JSON.parse(await readFile(join(harness.stateRoot, id, "holders", "owner.json"), "utf8"));
+    assert.deepEqual([owner.orchestrationId, owner.sessionId], [id, "creator-session"]);
+  } finally {
+    await harness.shutdown();
+  }
+});
+
+test("only one of many concurrent claimants takes over a dead claim", async () => {
+  const exited = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const isLive = (holder: { pid: number; token: string }) => holder.pid !== exited;
+  for (let round = 0; round < 25; round += 1) {
+    const path = join(tempDir("claim-race-"), "holders", "orchestrator.json");
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, JSON.stringify({ version: 1, pid: exited, token: "dead", sessionId: "old", claimedAt: 1 }));
+    const claims = await Promise.all(Array.from({ length: 8 }, (_, index) => claimRoleFile(
+      path, { version: 1, pid: process.pid, token: `claimant-${index}`, sessionId: "copy", claimedAt: 2 }, isLive,
+    )));
+    assert.equal(claims.filter((claim) => claim.held).length, 1, `round ${round}`);
+    const winner = JSON.parse(await readFile(path, "utf8")).token;
+    for (const [index, claim] of claims.entries()) {
+      assert.equal(claim.held, winner === `claimant-${index}`);
+      if (!claim.held) assert.equal(claim.holder?.token, winner);
+    }
+  }
+});
+
+test("a claimant that died while taking over a dead claim does not block the next one", async () => {
+  const exited = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const path = join(tempDir("claim-stuck-"), "holders", "orchestrator.json");
+  await mkdir(join(path, ".."), { recursive: true });
+  await writeFile(path, JSON.stringify({ version: 1, pid: exited, token: "dead", sessionId: "old", claimedAt: 1 }));
+  await writeFile(`${path}.takeover.dead`, JSON.stringify({ version: 1, pid: exited, token: "stuck", sessionId: "old", claimedAt: 1 }));
+  const claim = await claimRoleFile(path, { version: 1, pid: process.pid, token: "next", sessionId: "s", claimedAt: 2 },
+    (holder) => holder.pid !== exited);
+  assert.deepEqual(claim, { held: true });
+  assert.equal(JSON.parse(await readFile(path, "utf8")).token, "next");
 });

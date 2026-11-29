@@ -128,8 +128,6 @@ test("the server process environment cannot promote an ordinary PR Watch session
         OPENCODE_PARENT_ORCHESTRATION_SESSION_ID: "foreign-worker-parent",
         PI_ORCHESTRATION_SESSION_ID: "foreign-pi-parent",
         PI_PARENT_ORCHESTRATION_SESSION_ID: "foreign-pi-worker-parent",
-        OPENCODE_LAUNCH_ORCHESTRATION_SESSION_ID: "foreign-launch",
-        PI_LAUNCH_ORCHESTRATION_SESSION_ID: "foreign-pi-launch",
       },
     };
     shellHook(shell);
