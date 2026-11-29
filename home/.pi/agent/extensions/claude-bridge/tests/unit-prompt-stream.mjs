@@ -27,14 +27,17 @@ describe("makePromptStream", () => {
 		const written = [];
 		let releaseWrite;
 		const writeGate = new Promise((r) => { releaseWrite = r; });
-		const pumping = pump(ps.stream, async (msg) => { written.push(text(msg)); await writeGate; });
+		let writing;
+		const writeStarted = new Promise((r) => { writing = r; });
+		const pumping = pump(ps.stream, async (msg) => { written.push(text(msg)); writing(); await writeGate; });
 
 		let acked = false;
 		const ack = ps.push(userMessage([{ type: "text", text: "steer" }])).then(() => { acked = true; });
 
 		// Write is in flight but not finished — the ack must not have resolved,
 		// or a caller could release a tool result before the steer hits stdin.
-		await new Promise((r) => setTimeout(r, 10));
+		await writeStarted;
+		await new Promise((r) => setImmediate(r)); // let a premature ack run, if there is one
 		assert.deepStrictEqual(written, ["steer"]);
 		assert.equal(acked, false, "ack resolved before the write completed");
 
@@ -82,10 +85,12 @@ describe("makePromptStream", () => {
 	it("fail settles queued and in-flight acks", async () => {
 		const ps = makePromptStream();
 		// Pump that never finishes its write — models a CLI that died mid-write.
-		const pumping = pump(ps.stream, () => new Promise(() => {}));
+		let writing;
+		const writeStarted = new Promise((r) => { writing = r; });
+		const pumping = pump(ps.stream, () => { writing(); return new Promise(() => {}); });
 
 		const inflight = ps.push(userMessage([{ type: "text", text: "inflight" }]));
-		await new Promise((r) => setTimeout(r, 10));
+		await writeStarted;
 		const queued = ps.push(userMessage([{ type: "text", text: "queued" }]));
 
 		ps.fail(new Error("query ended"));

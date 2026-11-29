@@ -60,7 +60,14 @@ const toolCall = (id) => ({ role: "assistant", content: [{ type: "toolCall", id,
 	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 	stopReason: "toolUse", timestamp: clock++ });
 const toolResult = (id) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "file" }], isError: false, timestamp: clock++ });
-const settle = () => new Promise((r) => setTimeout(r, 20));
+// setImmediate fires only once every queued promise callback has run.
+const settle = () => new Promise((r) => setImmediate(r));
+/** A script that parks at a tool call; `parked` resolves once the bridge has consumed the call. */
+const parkedAt = (label, ccSessionId, toolId) => {
+	let reached;
+	const parked = new Promise((r) => { reached = r; });
+	return { label, parked, steps: [init(ccSessionId), ...toolUse(toolId), (killed) => { reached(); return killed; }] };
+};
 const replyText = (message) => message.content.filter((b) => b.type === "text").map((b) => b.text).join("");
 
 beforeEach(() => {
@@ -124,9 +131,10 @@ describe("tool result with no parked query", () => {
 
 	it("after an abort, ends the turn without a query", async () => {
 		const controller = new AbortController();
-		scripts.push({ label: "parked", steps: [init("cc-aborted"), ...toolUse("toolu_2"), (killed) => killed] });
+		const script = parkedAt("parked", "cc-aborted", "toolu_2");
+		scripts.push(script);
 		const first = streamSimple(model, { messages: [user("read a")], tools: [] }, { sessionId: "pi-aborted", signal: controller.signal });
-		await settle();
+		await script.parked;
 		controller.abort();
 		await first.result();
 		activeQueryContexts.clear();
@@ -141,9 +149,10 @@ describe("tool result with no parked query", () => {
 
 	it("a session aborted earlier still resumes a later retry ending at a tool result", async () => {
 		const controller = new AbortController();
-		scripts.push({ label: "parked", steps: [init("cc-earlier"), ...toolUse("toolu_5"), (killed) => killed] });
+		const script = parkedAt("parked", "cc-earlier", "toolu_5");
+		scripts.push(script);
 		const first = streamSimple(model, { messages: [user("read a")], tools: [] }, { sessionId: "pi-retry", signal: controller.signal });
-		await settle();
+		await script.parked;
 		controller.abort();
 		await first.result();
 		activeQueryContexts.clear();
@@ -160,9 +169,10 @@ describe("tool result with no parked query", () => {
 
 	it("a parked query that fails resumes on pi's retry, even after an earlier abort (#192)", async () => {
 		const controller = new AbortController();
-		scripts.push({ label: "aborted", steps: [init("cc-old"), ...toolUse("toolu_8"), (killed) => killed] });
+		const script = parkedAt("aborted", "cc-old", "toolu_8");
+		scripts.push(script);
 		const first = streamSimple(model, { messages: [user("read a")], tools: [] }, { sessionId: "pi-failed", signal: controller.signal });
-		await settle();
+		await script.parked;
 		controller.abort();
 		await first.result();
 
@@ -190,9 +200,10 @@ describe("tool result with no parked query", () => {
 
 	it("an abort in one session does not orphan another session's resumed result", async () => {
 		const controller = new AbortController();
-		scripts.push({ label: "parked", steps: [init("cc-other"), ...toolUse("toolu_3"), (killed) => killed] });
+		const script = parkedAt("parked", "cc-other", "toolu_3");
+		scripts.push(script);
 		const first = streamSimple(model, { messages: [user("read a")], tools: [] }, { sessionId: "pi-other", signal: controller.signal });
-		await settle();
+		await script.parked;
 		controller.abort();
 		await first.result();
 		activeQueryContexts.clear();

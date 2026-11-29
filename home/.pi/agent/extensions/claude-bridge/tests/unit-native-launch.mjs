@@ -2,6 +2,7 @@
 // generated launch flags must be ones the native CLI accepts.
 import { it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -171,11 +172,12 @@ it("native idle expiry resumes saved history in a new process", { timeout: 30_00
 	await shutdown("pi-native");
 	__test.resetSharedSession();
 	for (const fn of handlers.session_start) fn({}, { cwd, sessionManager: { getSessionId: () => "pi-native" } });
-	__test.setIdleTimeout(30);
+	// Expire as soon as the turn completes; the test waits for the child's exit, not a duration.
+	__test.setIdleTimeout(0);
 	const ask = user("remember this native session");
 	const answer = await turn([ask]);
 	const child = children.at(-1), before = children.length;
-	while (child.exitCode === null && child.signalCode === null) await new Promise(resolve => setTimeout(resolve, 10));
+	if (child.exitCode === null && child.signalCode === null) await once(child, "exit");
 	__test.setIdleTimeout(3_600_000);
 	await turn([ask, answer, user("after idle expiry")]);
 	assert.equal(children.length, before + 1);

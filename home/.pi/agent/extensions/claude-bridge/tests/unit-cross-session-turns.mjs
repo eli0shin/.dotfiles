@@ -22,7 +22,8 @@ const result = (id) => ({ role: "toolResult", toolCallId: id, toolName: "read", 
 const tools = [{ name: "read", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } }, { name: "edit", description: "edit", parameters: { type: "object", properties: {} } }];
 const call = (sid, messages) => providerConfig.streamSimple(model, { messages, tools }, { sessionId: sid });
 const gate = () => { let open; const wait = new Promise((r) => { open = r; }); return { wait, open }; };
-const settle = () => new Promise((r) => setTimeout(r, 20));
+// setImmediate fires only once every queued promise callback has run.
+const settle = () => new Promise((r) => setImmediate(r));
 let scripts, calls;
 
 beforeEach(() => {
@@ -60,7 +61,10 @@ beforeEach(() => {
 				return { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, session_id: sessionId, message: { id, model: model.id, content } };
 			};
 			if (script.tool) yield sdkAssistant([{ type: "tool_use", id: script.tool, name: "mcp__custom-tools__read", input: { path: "a" } }], `msg_${script.tool}`);
-			if (script.wait) await script.wait;
+			if (script.wait) {
+				script.reached?.(); // the bridge has consumed everything before the wait
+				await script.wait;
+			}
 			if (script.result) {
 				const value = record("user", [{ type: "tool_result", tool_use_id: script.result, content: "file" }]);
 				yield { type: "user", parent_tool_use_id: null, uuid: value.uuid, message: value.message };
@@ -122,10 +126,10 @@ describe("cross-session conversation isolation", () => {
 			scripts.push({ id: "cc-first" });
 			history = [ask, await call("parent", [ask]).result()];
 		}
-		const ask = user("second"), steer = user("missed steer"), g = gate();
-		scripts.push({ id: "cc-second", wait: g.wait });
+		const ask = user("second"), steer = user("missed steer"), g = gate(), reached = gate();
+		scripts.push({ id: "cc-second", wait: g.wait, reached: reached.open });
 		const pending = call("parent", [...history, ask]);
-		await settle();
+		await reached.wait;
 		const c = [...__test.activeQueryContexts].find((c) => c.piSessionId === "parent");
 		c.promptStream.fail(new Error("closed"));
 		await __test.deliverToolResults(c, [], [{ type: "text", text: "missed steer" }], history.length + 2, [...history, ask, steer]);
@@ -142,10 +146,10 @@ describe("cross-session conversation isolation", () => {
 		if (previous) assert.deepEqual(readFileSync(getSessionPath(previous, process.cwd(), root)), before);
 	});
 	it("completion uses identity CAS and cannot overwrite a replacement state", async () => {
-		const g = gate();
-		scripts.push({ id: "cc-old", wait: g.wait });
+		const g = gate(), reached = gate();
+		scripts.push({ id: "cc-old", wait: g.wait, reached: reached.open });
 		const pending = call("parent", [user("first")]);
-		await settle();
+		await reached.wait;
 		const replacement = { ...copyRecording(), ccSessionId: "replacement", cwd: process.cwd(), model: "other" };
 		__test.setSharedSession("parent", replacement);
 		g.open();

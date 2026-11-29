@@ -7,7 +7,7 @@
 // codebase-locator agent definition from @juicesharp/rpiv-pi v0.6.0.
 
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,14 +51,24 @@ function reentrantCount() {
 	return [...debugLog().matchAll(REENTRANT_MARKER)].length;
 }
 
-async function waitForReentrantCountAbove(count, label) {
-	const deadline = Date.now() + TEST_TIMEOUT;
-	while (Date.now() < deadline) {
-		const current = reentrantCount();
-		if (current > count) return current;
-		await new Promise((r) => setTimeout(r, 250));
-	}
-	throw new Error(`${label}: timed out waiting for reentrant subagent query (count stayed ${count})`);
+/** Resolves once the debug log shows more reentrant subagent queries than `count`.
+ *  Watching starts before the first check, so no write is missed. */
+function waitForReentrantCountAbove(count, label) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			watcher.close();
+			reject(new Error(`${label}: timed out waiting for reentrant subagent query (count stayed ${count})`));
+		}, TEST_TIMEOUT);
+		const watcher = watch(DEBUG_LOG, () => check());
+		const check = () => {
+			const current = reentrantCount();
+			if (current <= count) return;
+			clearTimeout(timer);
+			watcher.close();
+			resolve(current);
+		};
+		check();
+	});
 }
 
 async function runAgentPrompt({ background, expectedMarker }) {

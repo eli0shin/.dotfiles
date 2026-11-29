@@ -48,7 +48,8 @@ let clock = 0;
 const user = (t) => ({ role: "user", content: t, timestamp: clock++ });
 const toolResult = (id) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "blocked" }], isError: true, timestamp: clock++ });
 const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
-const settle = () => new Promise((r) => setTimeout(r, 20));
+// setImmediate fires only once every queued promise callback has run.
+const settle = () => new Promise((r) => setImmediate(r));
 
 let closes, interrupts;
 beforeEach(() => {
@@ -88,7 +89,11 @@ describe("abort on a run that continues a parked query", () => {
 	it("stops the query", async () => {
 		const controller = new AbortController();
 		const second = await parkThenContinue(controller.signal);
-		await settle();
+		// Abort once the continued run is streaming the essay.
+		const events = second[Symbol.asyncIterator]();
+		let event;
+		do event = await events.next(); while (!event.done && event.value.type !== "text_delta");
+		assert.ok(!event.done, "the continued run ended before streaming text");
 		controller.abort();
 		const reply = await Promise.race([second.result(), new Promise((r) => setTimeout(() => r("timeout"), 1000))]);
 
@@ -113,11 +118,12 @@ describe("abort on a run that continues a parked query", () => {
 	it("ignores the abort once that run has ended at the next tool call", async () => {
 		setQuery(({ prompt, options }) => {
 			const gen = (async function* () {
-				const first = (await prompt[Symbol.asyncIterator]().next()).value;
+				const input = prompt[Symbol.asyncIterator]();
+				const first = (await input.next()).value;
 				yield init(options);
 				yield { ...first, isReplay: true, session_id: options.sessionId ?? options.resume };
 				for (const step of toolUse("toolu_1")) yield step;
-				await settle(); // the second run picks up the query
+				await input.next(); // the second run picks up the query and writes its user message
 				for (const step of toolUse("toolu_2")) yield step;
 				await new Promise(() => {});
 			})();

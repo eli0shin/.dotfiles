@@ -108,9 +108,10 @@ export function createRpcHarness(opts) {
 		});
 	}
 
-	async function startAndWait(ms = 2000) {
+	/** Start pi and wait until it answers RPC. */
+	async function startAndWait() {
 		start();
-		await new Promise((r) => setTimeout(r, ms));
+		await send({ type: "get_state" });
 	}
 
 	function stop() {

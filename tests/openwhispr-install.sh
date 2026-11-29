@@ -41,23 +41,31 @@ new_home() {
 
 # Real processes with the same argv[0] forms Electron uses. An unrelated copy
 # must survive even if its command line mentions the installed executable.
+# They sleep until cleanup kills them, however long the run takes.
 new_home graceful
 cp /bin/sleep "$app_dir/open-whispr-app"
-bash -c 'exec -a "$1" "$2" 60' -- "$app_dir/open-whispr" "$app_dir/open-whispr-app" &
+bash -c 'exec -a "$1" "$2" infinity' -- "$app_dir/open-whispr" "$app_dir/open-whispr-app" &
 main_pid=$!
 pids+=("$main_pid")
-bash -c 'exec -a /proc/self/exe "$1" 60' -- "$app_dir/open-whispr-app" &
+bash -c 'exec -a /proc/self/exe "$1" infinity' -- "$app_dir/open-whispr-app" &
 child_pid=$!
 pids+=("$child_pid")
 cp /bin/sleep "$work_dir/unrelated"
-bash -c 'exec -a "$1" "$2" 60' -- "$app_dir/open-whispr-app" "$work_dir/unrelated" &
+bash -c 'exec -a "$1" "$2" infinity' -- "$app_dir/open-whispr-app" "$work_dir/unrelated" &
 unrelated_pid=$!
 pids+=("$unrelated_pid")
+# The installer matches /proc/<pid>/exe, so each process must have exec'd
+# before it runs. Nothing signals an exec, so poll, and fail rather than run
+# the installer against processes that are still bash.
 for pid in "$main_pid" "$child_pid" "$unrelated_pid"; do
-  for _ in {1..100}; do
+  for _ in {1..500}; do
     [[ "$(readlink "/proc/$pid/exe")" != "$(readlink -f /bin/bash)" ]] && break
     sleep 0.01
   done
+  if [[ "$(readlink "/proc/$pid/exe")" == "$(readlink -f /bin/bash)" ]]; then
+    printf 'FAIL: process %s never exec'\''d its test executable\n' "$pid" >&2
+    exit 1
+  fi
 done
 bash "$REPO_ROOT/scripts/install-openwhispr-fork.sh" > "$work_dir/graceful.log" 2>&1
 if kill -0 "$main_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; then
@@ -71,11 +79,14 @@ printf 'PASS: stops renamed main process and /proc/self/exe child, preserves unr
 # Refuse to replace the installation when graceful shutdown does not finish.
 new_home stubborn
 cp /bin/bash "$app_dir/open-whispr-app"
-bash -c 'exec -a "$1" "$2" -c '\''trap "" TERM; touch "$1"; while :; do sleep 0.1; done'\'' -- "$3"' \
-  -- "$app_dir/open-whispr" "$app_dir/open-whispr-app" "$work_dir/ready" &
+# Ignores TERM and blocks on a FIFO nobody writes, with no child process, until
+# cleanup kills it.
+mkfifo "$work_dir/hold"
+bash -c 'exec -a "$1" "$2" -c '\''trap "" TERM; touch "$1"; read -r _ <> "$2"'\'' -- "$3" "$4"' \
+  -- "$app_dir/open-whispr" "$app_dir/open-whispr-app" "$work_dir/ready" "$work_dir/hold" &
 stubborn_pid=$!
 pids+=("$stubborn_pid")
-for _ in {1..100}; do
+for _ in {1..500}; do
   [[ -e "$work_dir/ready" ]] && break
   sleep 0.01
 done

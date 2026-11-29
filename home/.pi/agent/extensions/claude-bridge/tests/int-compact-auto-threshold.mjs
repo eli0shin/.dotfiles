@@ -88,6 +88,16 @@ try {
 		COMPACT_TIMEOUT,
 	);
 
+	// Pi runs its post-run compaction checks before agent_settled, so the
+	// continuation run's settle is the point after which no second threshold
+	// compaction can start. Seed B may still settle first; only a settle after
+	// the continuation's own agent_end counts.
+	let continuationEnded = false;
+	const continuationSettled = waitForMatch((msg) => {
+		if (msg.type === "agent_end") continuationEnded = true;
+		return continuationEnded && msg.type === "agent_settled";
+	}, "continuation agent_settled", TEST_TIMEOUT);
+
 	console.log("Enable auto-compaction and submit a normal prompt (not RPC compact)...");
 	await send({ type: "set_auto_compaction", enabled: true }, 30_000);
 	const answerPromise = promptAndWait(
@@ -122,10 +132,9 @@ try {
 		console.log("  post-compact answer echoed file A path");
 	}
 
-	// Give any accidental second threshold compaction a chance to surface. The
-	// disable-on-start RPC is load-bearing because the huge reserve would otherwise
-	// keep triggering threshold compaction after the continuation answer.
-	await new Promise((r) => setTimeout(r, 1500));
+	// The disable-on-start RPC is load-bearing because the huge reserve would
+	// otherwise keep triggering threshold compaction after the continuation answer.
+	await continuationSettled;
 	assert(thresholdStarts.length === 1, `second threshold compaction_start fired (${thresholdStarts.length} total)`);
 	assert(thresholdEnds.length === 1, `second threshold compaction_end fired (${thresholdEnds.length} total)`);
 

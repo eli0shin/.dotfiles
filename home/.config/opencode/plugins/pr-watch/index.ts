@@ -14,7 +14,7 @@ import {
   type Registration,
 } from "../../lib/pr-watch-ipc.ts";
 
-const COMMAND_POLL_MS = 500;
+export const COMMAND_POLL_MS = 500;
 const HARNESS_GUIDANCE =
   "PR Watch monitors CI and PR feedback after supported PR commands and pushes. Return control after these operations; PR Watch will trigger a new turn when action is needed. Treat <pr-watch-harness-notification> blocks as harness notifications, not user messages.";
 
@@ -279,11 +279,12 @@ export default Plugin.define({
       }
     })();
 
-    let scanInFlight = false;
+    // Held so cleanup can wait for a scan, which could otherwise adopt a
+    // registration on a disposed controller and restart its polling.
+    let scan: Promise<void> | undefined;
     const registrationTimer = setInterval(() => {
-      if (scanInFlight) return;
-      scanInFlight = true;
-      void (async () => {
+      if (scan) return;
+      scan = (async () => {
         const entries = await readdir(`${root}/registrations`, {
           withFileTypes: true,
         }).catch(() => []);
@@ -306,7 +307,7 @@ export default Plugin.define({
       })()
         .catch((error) => console.error("PR Watch could not scan OpenCode registrations:", error))
         .finally(() => {
-          scanInFlight = false;
+          scan = undefined;
         });
     }, COMMAND_POLL_MS);
 
@@ -314,7 +315,7 @@ export default Plugin.define({
       eventLoopStopped = true;
       eventAbort.abort();
       clearInterval(registrationTimer);
-      await Promise.allSettled([eventLoop]);
+      await Promise.allSettled([eventLoop, scan]);
       const activeControllers = await Promise.allSettled(controllers.values());
       for (const value of activeControllers) {
         if (value.status === "fulfilled") value.value.dispose();

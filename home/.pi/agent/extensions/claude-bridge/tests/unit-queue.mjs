@@ -68,7 +68,8 @@ async function startQuery(turnToolCallIds) {
 	return { c, callTool: await connectClient(Object.values(servers)[0]) };
 }
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+// Lets the in-memory JSON-RPC exchange run: setImmediate fires only after every queued promise callback.
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 const result = (toolCallId, text, isError) => ({ toolCallId, content: [{ type: "text", text }], isError });
 const deliver = (c, ...results) => __test.deliverToolResults(c, results, null, 4);
 const replyText = (response) => response.result.content[0].text;

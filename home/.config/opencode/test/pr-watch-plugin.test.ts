@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import plugin, { LAUNCH_CLAIM, withOrchestrationEnvironment } from "../plugins/pr-watch/index.ts";
+import plugin, { COMMAND_POLL_MS, LAUNCH_CLAIM, withOrchestrationEnvironment } from "../plugins/pr-watch/index.ts";
 import { atomicWriteJson, readJson, registrationPath, sessionStatePath, stateRoot } from "../lib/pr-watch-ipc.ts";
 
 test("OpenCode shell commands receive only the OpenCode orchestration marker", () => {
@@ -208,7 +208,9 @@ test("the OpenCode adapter adds PR Watch harness guidance to active sessions", a
   }
 });
 
-test("only the OpenCode plugin for a session location starts its PR Watch controller", async () => {
+test("only the OpenCode plugin for a session location starts its PR Watch controller", async (t) => {
+  // Registration scans run only when the test ticks them.
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const root = await mkdtemp(join(tmpdir(), "opencode-pr-watch-plugin-"));
   const firstDirectory = join(root, "first");
   const secondDirectory = join(root, "second");
@@ -263,7 +265,9 @@ test("only the OpenCode plugin for a session location starts its PR Watch contro
     cleanups.push(await (plugin.setup as any)(context(firstDirectory)));
     cleanups.push(await (plugin.setup as any)(context(secondDirectory)));
     await contextHooks.get(firstDirectory)!({ sessionID: "session-one", system: [] });
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    t.mock.timers.tick(COMMAND_POLL_MS);
+    // Cleanup waits for the scans that tick started.
+    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 
     assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1);
   } finally {
@@ -276,7 +280,9 @@ test("only the OpenCode plugin for a session location starts its PR Watch contro
   }
 });
 
-test("a server does not claim another server's session at the same location", async () => {
+test("a server does not claim another server's session at the same location", async (t) => {
+  // Registration scans run only when the test ticks them.
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const root = await mkdtemp(join(tmpdir(), "opencode-pr-watch-plugin-"));
   const bin = join(root, "bin");
   const calls = join(root, "gh-calls");
@@ -330,7 +336,9 @@ test("a server does not claim another server's session at the same location", as
     cleanups.push(await (plugin.setup as any)(context()));
     assert.equal(contextHooks.length, 2);
     await contextHooks[0]!({ sessionID: "session-one", system: [] });
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    t.mock.timers.tick(COMMAND_POLL_MS);
+    // Cleanup waits for the scans that tick started.
+    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 
     assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1);
   } finally {
@@ -343,7 +351,7 @@ test("a server does not claim another server's session at the same location", as
   }
 });
 
-test("one failed OpenCode event does not stop later PR Watch events", async () => {
+test("one failed OpenCode event does not stop later PR Watch events", { timeout: 10_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "opencode-pr-watch-plugin-"));
   const oldStateHome = process.env.XDG_STATE_HOME;
   const oldConsoleError = console.error;
@@ -352,6 +360,8 @@ test("one failed OpenCode event does not stop later PR Watch events", async () =
   const events: any[] = [];
   let wake: (() => void) | undefined;
   let contextCalls = 0;
+  let secondContextCall!: () => void;
+  const secondContext = new Promise<void>((resolve) => { secondContextCall = resolve; });
   const context = {
     location: { directory: root },
     session: {
@@ -361,6 +371,7 @@ test("one failed OpenCode event does not stop later PR Watch events", async () =
       context: async () => {
         contextCalls += 1;
         if (contextCalls === 1) throw new Error("transient context failure");
+        secondContextCall();
         return [];
       },
     },
@@ -398,8 +409,7 @@ test("one failed OpenCode event does not stop later PR Watch events", async () =
     };
     emit(event);
     emit(event);
-    const deadline = Date.now() + 1_000;
-    while (contextCalls < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    await secondContext;
     assert.equal(contextCalls, 2);
   } finally {
     await cleanup?.();

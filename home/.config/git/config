@@ -10,7 +10,6 @@
 [core]
 	editor = nvim
 	pager = delta
-	fsmonitor = true
 
 [delta]
 	navigate = true

@@ -19,12 +19,13 @@ const DELTA = sse({ type: "content_block_delta", index: 0, delta: { type: "text_
 const TAIL = sse({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + sse({ type: "message_stop" });
 
 let upstream, proxy, proxyUrl, out;
-const seen = []; // { path, closedEarly }
+let log = "";
+const seen = []; // { path, closedEarly, closed }
 const gates = new Map(); // test name -> resolve, lets a test hold the upstream mid-stream
 
 before(async () => {
 	upstream = createServer((req, res) => {
-		const record = { path: req.url, closedEarly: false };
+		const record = { path: req.url, closedEarly: false, closed: once(res, "close") };
 		seen.push(record);
 		res.on("close", () => { if (!res.writableFinished) record.closedEarly = true; });
 		req.resume();
@@ -33,7 +34,9 @@ before(async () => {
 			if (test === "reset") {
 				res.writeHead(200, { "content-type": "text/event-stream" });
 				res.write(START);
-				return setTimeout(() => res.destroy(), 30);
+				// Reset only once the client has the start, so the proxy has forwarded it.
+				await new Promise((resolve) => gates.set(test, resolve));
+				return res.destroy();
 			}
 			if (test === "error") {
 				res.writeHead(529, { "content-type": "application/json", "retry-after": "1" });
@@ -55,7 +58,6 @@ before(async () => {
 
 	out = mkdtempSync(join(tmpdir(), "proxy-test-"));
 	proxy = spawn(process.execPath, ["diag/capture-proxy.mjs", "--port", "0", "--out", out, "--upstream", `http://127.0.0.1:${upstream.address().port}`], { stdio: ["ignore", "ignore", "pipe"] });
-	let log = "";
 	proxyUrl = await new Promise((resolve, reject) => {
 		proxy.stderr.on("data", (d) => {
 			log += d;
@@ -75,14 +77,30 @@ after(async () => {
 	rmSync(out, { recursive: true, force: true });
 });
 
+/** Resolves once the proxy's stderr matches; the before() listener appends to `log` first. */
+function logged(pattern, failure) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			proxy.stderr.off("data", check);
+			reject(new Error(failure));
+		}, 5000);
+		const check = () => {
+			if (!pattern.test(log)) return;
+			clearTimeout(timer);
+			proxy.stderr.off("data", check);
+			resolve();
+		};
+		proxy.stderr.on("data", check);
+		check();
+	});
+}
+
+// The proxy logs a request's line only after appending its index row.
 async function indexRow(route) {
-	for (let i = 0; i < 100; i++) {
-		const file = join(out, "index.jsonl");
-		const row = existsSync(file) && readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.route === route);
-		if (row) return row;
-		await new Promise((r) => setTimeout(r, 20));
-	}
-	throw new Error(`no index row for route ${route}`);
+	await logged(new RegExp(`\\(${route}\\) `), `no index row for route ${route}`);
+	const row = readFileSync(join(out, "index.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.route === route);
+	assert.ok(row, `no index row for route ${route}`);
+	return row;
 }
 
 async function readUntil(reader, text) {
@@ -126,13 +144,16 @@ describe("capture proxy", () => {
 		assert.equal(row.terminal, "client-disconnect");
 		assert.equal(row.messageStop, false);
 		assert.deepEqual(row.usage, { input: 3, cacheRead: 1000, cacheWrite: 20 });
-		await new Promise((r) => setTimeout(r, 50));
+		await seen.at(-1).closed;
 		assert.equal(seen.at(-1).closedEarly, true, "upstream response was not cancelled");
 	});
 
 	it("records an upstream reset mid-stream as an upstream error, not a disconnect", async () => {
 		const res = await fetch(`${proxyUrl}/q/qD/v1/messages`, { method: "POST", headers: { "x-test": "reset" }, body: "{}" });
-		await res.text().catch(() => {});
+		const reader = res.body.getReader();
+		await readUntil(reader, "message_start");
+		gates.get("reset")();
+		await readUntil(reader, "never sent").catch(() => {});
 		const row = await indexRow("qD");
 		assert.equal(row.terminal, "upstream-error");
 		assert.equal(row.messageStop, false);

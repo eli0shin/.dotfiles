@@ -19,6 +19,9 @@ readonly fish_ctrl_v_line="FISH_CTRL_V_PASTE_${test_id}_4D1E"
 readonly fish_ctrl_v_ready="FISH_CTRL_V_COPY_READY_${test_id}"
 readonly fish_ctrl_shift_v_line="FISH_CTRL_SHIFT_V_PASTE_${test_id}_6A8F"
 readonly fish_ctrl_shift_v_ready="FISH_CTRL_SHIFT_V_COPY_READY_${test_id}"
+readonly fish_ready="FISH_READY_${test_id}"
+readonly fish_ctrl_v_sync="FISH_CTRL_V_SYNC_${test_id}"
+readonly fish_ctrl_shift_v_sync="FISH_CTRL_SHIFT_V_SYNC_${test_id}"
 
 export HERDR_CONFIG_PATH="$config_file"
 
@@ -108,6 +111,40 @@ wait_for_tmux_line() {
   return 1
 }
 
+wait_for_tmux_text() {
+  local target=$1
+  local expected=$2
+  local screen
+
+  for _ in {1..200}; do
+    screen=$(tmux capture-pane -p -t "$target" -S -100 2>/dev/null || true)
+    if grep -Fq "$expected" <<<"$screen"; then
+      return 0
+    fi
+    sleep 0.05
+  done
+
+  echo "FAIL: Fish never showed $expected" >&2
+  return 1
+}
+
+# Herdr may read the clipboard asynchronously, so wait for the pasted line
+# itself; a line that never shows up within the bound was not inserted.
+pane_shows_text() {
+  local pane_id=$1
+  local expected=$2
+  local screen
+
+  for _ in {1..200}; do
+    screen=$(herdr --session "$herdr_session" pane read "$pane_id" --source visible 2>/dev/null || true)
+    if grep -Fq "$expected" <<<"$screen"; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
 wait_for_file_line() {
   local file=$1
   local expected=$2
@@ -135,13 +172,24 @@ yank_line_in_tmux() {
   wait_for_tmux_line "$target" "$ready_marker"
 }
 
+# One write, as a terminal sends it: split writes would rely on arriving
+# within the reader's escape timeout.
 send_csi_u_key() {
   local target=$1
   local modifier=$2
 
-  tmux send-keys -t "$target" Escape
-  tmux send-keys -l -t "$target" "[118;${modifier}u"
-  sleep 0.25
+  tmux send-keys -l -t "$target" $'\e'"[118;${modifier}u"
+}
+
+# Fish handles keys in order, so once a marker typed after the key is on
+# screen, the key's binding (and any paste it does) has finished.
+press_in_fish() {
+  local modifier=$1
+  local marker=$2
+
+  send_csi_u_key "$fish_session" "$modifier"
+  tmux send-keys -l -t "$fish_session" "$marker"
+  wait_for_tmux_text "$fish_session" "$marker"
 }
 
 mkdir -p "$nvim_state"
@@ -152,19 +200,20 @@ tmux new-session -d -s "$tmux_session" -x 100 -y 30 \
 wait_for_server
 pane_id=$(focused_pane_id)
 
-tmux new-session -d -s "$fish_session" -x 100 -y 30 'exec fish'
-sleep 0.25
+# Fish prints the marker once its config has run, just before it reads input.
+tmux new-session -d -s "$fish_session" -x 100 -y 30 "exec fish -C 'echo $fish_ready'"
+wait_for_tmux_line "$fish_session" "$fish_ready"
 
 yank_line_in_tmux "$fish_session" "$fish_ctrl_v_line" "$fish_ctrl_v_ready"
-send_csi_u_key "$fish_session" 5
+press_in_fish 5 "$fish_ctrl_v_sync"
 fish_ctrl_v_screen=$(tmux capture-pane -p -t "$fish_session" -S -100)
 fish_ctrl_v_inserted=no
 grep -Fq "$fish_ctrl_v_line" <<<"$fish_ctrl_v_screen" && fish_ctrl_v_inserted=yes
+# Keys reach fish in order, and the next yank waits for its own ready marker.
 tmux send-keys -t "$fish_session" C-c
-sleep 0.1
 
 yank_line_in_tmux "$fish_session" "$fish_ctrl_shift_v_line" "$fish_ctrl_shift_v_ready"
-send_csi_u_key "$fish_session" 6
+press_in_fish 6 "$fish_ctrl_shift_v_sync"
 fish_ctrl_shift_v_screen=$(tmux capture-pane -p -t "$fish_session" -S -100)
 fish_ctrl_shift_v_inserted=no
 grep -Fq "$fish_ctrl_shift_v_line" <<<"$fish_ctrl_shift_v_screen" && fish_ctrl_shift_v_inserted=yes
@@ -184,19 +233,19 @@ fi
 # false-positive pane read.
 yank_line "$pane_id" "$ctrl_v_line" "$ctrl_v_ready"
 send_csi_u_key "$tmux_session" 5
-ctrl_v_screen=$(herdr --session "$herdr_session" pane read "$pane_id" --source visible)
 ctrl_v_inserted=no
-grep -Fq "$ctrl_v_line" <<<"$ctrl_v_screen" && ctrl_v_inserted=yes
+pane_shows_text "$pane_id" "$ctrl_v_line" && ctrl_v_inserted=yes
+ctrl_v_screen=$(herdr --session "$herdr_session" pane read "$pane_id" --source visible)
 
-# Cancel any quoted-insert or partial shell input before the second case.
+# Cancel any quoted-insert or partial shell input before the second case. The
+# pane gets it before the next command, whose ready marker the yank waits for.
 herdr --session "$herdr_session" pane send-keys "$pane_id" ctrl+c >/dev/null
-sleep 0.1
 
 yank_line "$pane_id" "$ctrl_shift_v_line" "$ctrl_shift_v_ready"
 send_csi_u_key "$tmux_session" 6
-ctrl_shift_v_screen=$(herdr --session "$herdr_session" pane read "$pane_id" --source visible)
 ctrl_shift_v_inserted=no
-grep -Fq "$ctrl_shift_v_line" <<<"$ctrl_shift_v_screen" && ctrl_shift_v_inserted=yes
+pane_shows_text "$pane_id" "$ctrl_shift_v_line" && ctrl_shift_v_inserted=yes
+ctrl_shift_v_screen=$(herdr --session "$herdr_session" pane read "$pane_id" --source visible)
 
 printf 'Fish Ctrl+V inserted=%s\n' "$fish_ctrl_v_inserted"
 printf 'Fish Ctrl+Shift+V inserted=%s\n' "$fish_ctrl_shift_v_inserted"

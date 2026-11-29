@@ -53,7 +53,8 @@ setup_test_env() {
 # Use as: trap kill_descendants EXIT
 kill_descendants() {
 	pkill -P $$ 2>/dev/null || true
-	sleep 1
+	# Returns once every killed background child has exited, not after a guess.
+	wait 2>/dev/null || true
 }
 
 # Require an environment variable or exit with error.

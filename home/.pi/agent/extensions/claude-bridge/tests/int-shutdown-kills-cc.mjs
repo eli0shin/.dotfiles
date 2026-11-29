@@ -16,10 +16,14 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { execFileSync } from "node:child_process";
-import { basename } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { createRpcHarness } from "./lib/rpc-harness.mjs";
 
 const BRIDGE_MODEL = "claude-bridge/claude-haiku-4-5";
+// Never created: SlowTool stays parked until pi kills it.
+const SLOW_TOOL_ENV = { SLOW_TOOL_RELEASE_FILE: join(mkdtempSync(join(tmpdir(), "slow-tool-")), "release") };
 
 function children(pid) {
 	try {
@@ -53,17 +57,27 @@ function claudeDescendants(pid) {
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-test("abort with a tool call in flight kills the Claude Code subprocess", { timeout: 120_000 }, async () => {
+/** Resolves once every process is gone, or the test times out. A grandchild's
+ *  exit has no event, so this polls the process table; only the test's timeout
+ *  bounds it, so a kill that is slow under load cannot fail the test, while one
+ *  that never happens does. A timed-out test keeps running its body, so stop on
+ *  its signal and let `finally` kill the survivors. */
+async function untilGone(processes, signal) {
+	while (!signal.aborted && processes.some((p) => alive(p.pid))) await sleep(200);
+}
+
+test("abort with a tool call in flight kills the Claude Code subprocess", { timeout: 120_000 }, async (t) => {
 	const harness = createRpcHarness({
 		name: "abort-kills-cc",
 		args: ["-e", "./tests/fixtures/slow-tool-extension.ts", "--model", BRIDGE_MODEL],
+		env: SLOW_TOOL_ENV,
 		defaultTimeout: 60_000,
 	});
 
 	await harness.startAndWait();
 	let cc = [];
 	try {
-		await harness.send({ type: "prompt", message: "Call SlowTool with seconds=60." });
+		await harness.send({ type: "prompt", message: "Call SlowTool." });
 		await harness.waitForEvent("tool_execution_start", 60_000);
 
 		cc = claudeDescendants(harness.pi().pid);
@@ -77,21 +91,19 @@ test("abort with a tool call in flight kills the Claude Code subprocess", { time
 		await harness.send({ type: "abort" });
 		await idle;
 
-		const deadline = Date.now() + 5000;
-		while (Date.now() < deadline && cc.some((p) => alive(p.pid))) await sleep(200);
-
-		const survivors = cc.filter((p) => alive(p.pid));
-		assert.deepEqual(survivors.map((p) => `${p.pid} ${p.command}`), [], "Claude Code outlived the aborted query");
+		// Claude Code outliving the aborted query times the test out.
+		await untilGone(cc, t.signal);
 	} finally {
 		for (const p of cc) { try { process.kill(p.pid, "SIGKILL"); } catch {} }
 		await harness.stop();
 	}
 });
 
-test("pi shutdown with a tool call in flight kills the Claude Code subprocess", { timeout: 120_000 }, async () => {
+test("pi shutdown with a tool call in flight kills the Claude Code subprocess", { timeout: 120_000 }, async (t) => {
 	const harness = createRpcHarness({
 		name: "shutdown-kills-cc",
 		args: ["-e", "./tests/fixtures/slow-tool-extension.ts", "--model", BRIDGE_MODEL],
+		env: SLOW_TOOL_ENV,
 		defaultTimeout: 60_000,
 	});
 
@@ -100,7 +112,7 @@ test("pi shutdown with a tool call in flight kills the Claude Code subprocess", 
 	try {
 		// SlowTool never returns within the test: pi's handler is still waiting when
 		// pi goes down, which is the state CC does not survive on its own.
-		await harness.send({ type: "prompt", message: "Call SlowTool with seconds=60." });
+		await harness.send({ type: "prompt", message: "Call SlowTool." });
 		await harness.waitForEvent("tool_execution_start", 60_000);
 
 		cc = claudeDescendants(harness.pi().pid);
@@ -108,13 +120,9 @@ test("pi shutdown with a tool call in flight kills the Claude Code subprocess", 
 
 		await harness.stop(); // SIGTERM — rpc mode turns this into session_shutdown
 
-		// Grace period: the kill is a signal to another process, not a synchronous
-		// call. Ends as soon as they are all gone.
-		const deadline = Date.now() + 5000;
-		while (Date.now() < deadline && cc.some((p) => alive(p.pid))) await sleep(200);
-
-		const survivors = cc.filter((p) => alive(p.pid));
-		assert.deepEqual(survivors.map((p) => `${p.pid} ${p.command}`), [], "Claude Code outlived pi");
+		// The kill is a signal to another process, not a synchronous call.
+		// Claude Code outliving pi times the test out.
+		await untilGone(cc, t.signal);
 	} finally {
 		// Leaving a survivor behind is the very failure under test, and it bills
 		// API requests until something stops it.

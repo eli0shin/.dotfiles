@@ -3,17 +3,28 @@
 // Uses pi in RPC mode with the bridge + SlowTool test extension.
 // Exercises how the bridge handles messages arriving during tool execution.
 
-import { describe, it, before, after, afterEach } from "node:test";
+import { describe, it, before, beforeEach, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getProjectDir } from "cc-session-io";
 import { createRpcHarness } from "./lib/rpc-harness.mjs";
 
 const TEST_TIMEOUT = 40_000;
 
+// SlowTool returns only while this file exists. Each test starts held and
+// releases once its steer or follow-up is in, so the message always lands
+// while the tool is running.
+const releaseDir = mkdtempSync(join(tmpdir(), "slow-tool-"));
+const releaseFile = join(releaseDir, "release");
+const hold = () => rmSync(releaseFile, { force: true });
+const release = () => writeFileSync(releaseFile, "");
+
 const harness = createRpcHarness({
 	name: "tool-message",
 	args: ["-e", "./tests/fixtures/slow-tool-extension.ts", "--model", "claude-bridge/claude-haiku-4-5"],
+	env: { SLOW_TOOL_RELEASE_FILE: releaseFile },
 	defaultTimeout: TEST_TIMEOUT,
 });
 
@@ -51,6 +62,8 @@ describe("tool-message integration", () => {
 		await startAndWait();
 	});
 
+	beforeEach(hold);
+
 	afterEach(async () => {
 		if (harness.pi().exitCode !== null) {
 			await startAndWait();
@@ -59,6 +72,7 @@ describe("tool-message integration", () => {
 
 	after(async () => {
 		await stop();
+		rmSync(releaseDir, { recursive: true, force: true });
 		console.log(`  RPC log: ${RPC_LOG}`);
 		console.log(`  Debug log: ${DEBUG_LOG}`);
 	});
@@ -66,8 +80,9 @@ describe("tool-message integration", () => {
 	// --- Tests ---
 
 	it("tool call completes normally", { timeout: TEST_TIMEOUT }, async () => {
+		release();
 		const text = await promptAndWait(
-			"Call SlowTool with seconds=1. Then repeat exactly what it returned, nothing else."
+			"Call SlowTool. Then repeat exactly what it returned, nothing else."
 		);
 		assert.match(text.toLowerCase(), /slowtool completed/);
 	});
@@ -76,7 +91,7 @@ describe("tool-message integration", () => {
 		const collector = collectText();
 		await send({
 			type: "prompt",
-			message: "Call SlowTool with seconds=5. Then repeat exactly what it returned.",
+			message: "Call SlowTool. Then repeat exactly what it returned.",
 		});
 		await waitForEvent("tool_execution_start");
 		// followUp is queued by pi until the current turn finishes
@@ -85,7 +100,9 @@ describe("tool-message integration", () => {
 			message: "This is a followUp during tool execution.",
 			streamingBehavior: "followUp",
 		});
-		await waitForEvent("agent_end");
+		const ended = waitForEvent("agent_end");
+		release();
+		await ended;
 		const text = collector.stop();
 		assert.match(text.toLowerCase(), /slowtool completed/);
 	});
@@ -97,7 +114,7 @@ describe("tool-message integration", () => {
 		const collector = collectText();
 		await send({
 			type: "prompt",
-			message: "Call SlowTool with seconds=2. Then repeat exactly what it returned.",
+			message: "Call SlowTool. Then repeat exactly what it returned.",
 		});
 		await waitForEvent("tool_execution_start");
 		await send({
@@ -105,7 +122,9 @@ describe("tool-message integration", () => {
 			message: "This is a steer message during tool execution.",
 			streamingBehavior: "steer",
 		});
-		await waitForEvent("agent_end");
+		const ended = waitForEvent("agent_end");
+		release();
+		await ended;
 		const text = collector.stop();
 		assert.match(text.toLowerCase(), /slowtool completed/);
 	});
@@ -115,7 +134,7 @@ describe("tool-message integration", () => {
 		const mark = logMark();
 		await send({
 			type: "prompt",
-			message: "Call SlowTool three times in parallel: seconds=3, seconds=4, seconds=5. Then list all three results.",
+			message: "Call SlowTool three times in parallel: label=one, label=two, label=three. Then list all three results.",
 		});
 		// Wait for at least one tool to start, then inject steer
 		await waitForEvent("tool_execution_start");
@@ -124,7 +143,9 @@ describe("tool-message integration", () => {
 			message: "This is a steer during parallel tool execution. IMPORTANT: also say the exact word 'PAPAYA' on its own line in your response.",
 			streamingBehavior: "steer",
 		});
-		await waitForEvent("agent_end");
+		const ended = waitForEvent("agent_end");
+		release();
+		await ended;
 		const text = collector.stop();
 		// All three tools should have their results in the response
 		const matches = (text.match(/slowtool completed/gi) || []).length;
@@ -177,7 +198,7 @@ describe("tool-message integration", () => {
 		const mark = logMark();
 		await send({
 			type: "prompt",
-			message: "Call SlowTool with seconds=2. After it returns, repeat exactly what it returned.",
+			message: "Call SlowTool. After it returns, repeat exactly what it returned.",
 		});
 		await waitForEvent("tool_execution_start");
 		await send({
@@ -185,7 +206,9 @@ describe("tool-message integration", () => {
 			message: "IMPORTANT: Also say the exact word 'MANGO' on its own line in your response.",
 			streamingBehavior: "steer",
 		});
-		await waitForEvent("agent_end");
+		const ended = waitForEvent("agent_end");
+		release();
+		await ended;
 		// Structural assert: the steer must reach CC's session. The bug this pins
 		// dropped the trailing user message during tool-result delivery, so Claude
 		// never saw the steer. Model echo is not assertable on CC 2.1.280: the steer
@@ -215,11 +238,14 @@ describe("tool-message integration", () => {
 		const steerText = "STOP. Do not call SlowTool again. Reply with only the word BANANA.";
 		await send({
 			type: "prompt",
-			message: "Call SlowTool with seconds=1 exactly 12 times, strictly one at a time — wait for each result before starting the next. Do not call it twice in the same message.",
+			message: "Call SlowTool exactly 12 times, strictly one at a time — wait for each result before starting the next. Do not call it twice in the same message.",
 		});
 		await waitForEvent("tool_execution_start");
+		// The first call is held, so the steer is in before any tool boundary.
 		await send({ type: "prompt", message: steerText, streamingBehavior: "steer" });
-		await waitForEvent("agent_end");
+		const ended = waitForEvent("agent_end");
+		release();
+		await ended;
 
 		const records = readSessionRecords(sessionIdFrom(logSince(mark)));
 		const steerAt = records.findIndex((r) => r.attachment?.type === "queued_command"
@@ -284,8 +310,9 @@ describe("tool-message integration", () => {
 	it("abort during tool execution recovers cleanly", { timeout: TEST_TIMEOUT }, async () => {
 		await send({
 			type: "prompt",
-			message: "Call SlowTool with seconds=30.",
+			message: "Call SlowTool.",
 		});
+		// Held: the tool is still running when the abort arrives.
 		await waitForEvent("tool_execution_start");
 		const idle = waitForEvent("agent_end");
 		await send({ type: "abort" });

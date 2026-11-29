@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import autoSessionName, { cleanTitle, namingContext, namingModel, namingRequest, parseAnswer } from "../auto-session-name.ts";
+import { cleanTitle, createAutoSessionName, nameHerdrTab, namingContext, namingModel, namingRequest, parseAnswer } from "../auto-session-name.ts";
 
 const model = (id: string, input = 0, output = 0, provider = "test"): Model<Api> => ({
   id, provider, name: id, api: "openai-completions", baseUrl: "https://unused.invalid", reasoning: false,
@@ -15,12 +15,17 @@ const model = (id: string, input = 0, output = 0, provider = "test"): Model<Api>
 delete process.env.HC_TERMINAL_ID;
 
 const main = model("large", 5, 20), small = model("small", 0.2, 1);
-const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+// Naming is deferred with setTimeout(0); fire it on demand, then let the request's
+// promise callbacks finish (setImmediate runs only once they have all run).
+mock.timers.enable({ apis: ["setTimeout"] });
+const drain = () => new Promise(resolve => setImmediate(resolve));
+const tick = async () => { mock.timers.tick(0); await drain(); };
 const answer = (text: string) => ({ content: [{ type: "text", text }], stopReason: "stop" });
 const response = (title: string) => answer(`GOAL: Something the user wants\nTITLE: ${title}`);
 
 type Handler = (event: any, ctx: ExtensionContext) => unknown;
-function harness(manager = SessionManager.inMemory(), mode = "tui") {
+type TabWrite = [terminal: string, name: string];
+function harness(manager = SessionManager.inMemory(), mode = "tui", tabWrites?: TabWrite[]) {
   const handlers = new Map<string, Handler[]>();
   const commands = new Map<string, { handler: Handler }>();
   const calls: { model: Model<Api>; context: any; options: any }[] = [];
@@ -49,7 +54,10 @@ function harness(manager = SessionManager.inMemory(), mode = "tui") {
   async function emit(event: string, data: any = {}) {
     for (const handler of handlers.get(event) ?? []) await handler(data, ctx);
   }
-  autoSessionName(pi);
+  // Without a terminal, the extension never writes a tab name.
+  if (tabWrites) process.env.HC_TERMINAL_ID = "t7";
+  createAutoSessionName(async (terminal, name) => { tabWrites?.push([terminal, name]); })(pi);
+  delete process.env.HC_TERMINAL_ID;
   return {
     manager, pi, ctx, calls, emit,
     start: () => emit("session_start"),
@@ -304,9 +312,8 @@ else {
 }
 `;
 
-type Calls = (count?: number) => Promise<string[]>;
 // Only the selected frontend's CLI is installed, so a call to the other one fails.
-async function withFakeHerdrApp(tabs: unknown[], run: (calls: Calls) => Promise<void>, frontend = "herdr-app") {
+async function withFakeHerdrApp(tabs: unknown[], run: (calls: () => Promise<string[]>) => Promise<void>, frontend = "herdr-app") {
   const root = await mkdtemp(join(tmpdir(), "auto-session-name-"));
   const app = join(root, frontend);
   await writeFile(`${app}.json`, JSON.stringify({ spaces: [{ id: "sp1", tabs }] }));
@@ -319,75 +326,71 @@ async function withFakeHerdrApp(tabs: unknown[], run: (calls: Calls) => Promise<
   const path = process.env.PATH, config = process.env.XDG_CONFIG_HOME;
   process.env.PATH = `${root}:${path}`;
   process.env.XDG_CONFIG_HOME = root;
-  process.env.HC_TERMINAL_ID = "t7";
   try {
-    const read = async () => (await readFile(`${app}.calls`, "utf8").catch(() => "")).split("\n").filter(Boolean);
-    // Each fake call starts node, so wait for the expected count rather than a fixed time.
-    await run(async (count = 0) => {
-      for (let i = 0; i < 100 && (await read()).length < count; i++) await new Promise(resolve => setTimeout(resolve, 50));
-      return read();
-    });
+    await run(async () => (await readFile(`${app}.calls`, "utf8").catch(() => "")).split("\n").filter(Boolean));
   } finally {
     process.env.PATH = path;
     if (config === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = config;
-    delete process.env.HC_TERMINAL_ID;
     await rm(root, { recursive: true, force: true });
   }
 }
-// Long enough for a write that must not happen to have landed.
-const settle = () => new Promise(resolve => setTimeout(resolve, 600));
 const tab = (id: string, name: string, ...terminals: [string, string | null][]) =>
   ({ id, name, terminals: terminals.map(([terminal, app]) => ({ terminal, app })) });
 const rename = (id: string, name: string) => `do tab.rename ${JSON.stringify({ id, name })}`;
 
-test("Pi writes the Herdr app tab name on every name change, replacing the tab's own", async () => {
+test("nameHerdrTab replaces the name of the tab holding the terminal", async () => {
   await withFakeHerdrApp([tab("tb1", "1", ["t2", null]), tab("tb2", "tab 2", ["t7", "pi"])], async (calls) => {
-    const h = harness(); await h.start();
-    await h.user("Fix login redirects");
-    assert.deepEqual(await calls(1), [rename("tb2", "Fix Login Redirects")]);
-    h.pi.setSessionName("Deploy Hotfix");
-    assert.deepEqual((await calls(2)).slice(1), [rename("tb2", "Deploy Hotfix")], "manual names reach the tab too");
-    await h.emit("session_shutdown");
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), [rename("tb2", "Fix Login Redirects")]);
+    await nameHerdrTab("t7", "Deploy Hotfix");
+    assert.deepEqual((await calls()).slice(1), [rename("tb2", "Deploy Hotfix")]);
   });
 });
 
-test("Pi names the tab through herdr-frontend when ~/.config/herdr/frontend selects it", async () => {
+test("nameHerdrTab goes through herdr-frontend when ~/.config/herdr/frontend selects it", async () => {
   await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
-    const h = harness(); await h.start();
-    await h.user("Fix login redirects");
-    assert.deepEqual(await calls(1), [rename("tb1", "Fix Login Redirects")]);
-    await h.emit("session_shutdown");
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), [rename("tb1", "Fix Login Redirects")]);
   }, "herdr-frontend");
+});
+
+test("nameHerdrTab leaves a tab that already matches, and a split tab led by another Pi, alone", async () => {
+  await withFakeHerdrApp([tab("tb1", "Fix Login Redirects", ["t7", "pi"])], async (calls) => {
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), []);
+  });
+  await withFakeHerdrApp([tab("tb1", "1", ["t3", "pi"], ["t7", "pi"])], async (calls) => {
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), [], "a split tab follows its first Pi pane");
+  });
+});
+
+test("Pi writes the tab name on every name change, in order", async () => {
+  const writes: TabWrite[] = [];
+  const h = harness(undefined, "tui", writes); await h.start(); await tick();
+  await h.user("Fix login redirects");
+  h.pi.setSessionName("Deploy Hotfix");
+  await drain();
+  assert.deepEqual(writes, [["t7", "Fix Login Redirects"], ["t7", "Deploy Hotfix"]], "manual names reach the tab too");
+  await h.emit("session_shutdown");
 });
 
 test("a resumed session names its new tab", async () => {
   const first = harness(); await first.start(); await first.user("Fix login redirects");
   await first.emit("session_shutdown");
-  await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
-    const resumed = harness(first.manager); await resumed.start();
-    assert.deepEqual(await calls(1), [rename("tb1", "Fix Login Redirects")]);
-    assert.equal(resumed.calls.length, 0);
-    await resumed.emit("session_shutdown");
-  });
+  const writes: TabWrite[] = [];
+  const resumed = harness(first.manager, "tui", writes); await resumed.start(); await tick();
+  assert.deepEqual(writes, [["t7", "Fix Login Redirects"]]);
+  assert.equal(resumed.calls.length, 0);
+  await resumed.emit("session_shutdown");
 });
 
-test("leaves the tab alone when it already matches, for other Pis in a split and for headless runs", async () => {
-  await withFakeHerdrApp([tab("tb1", "Fix Login Redirects", ["t7", "pi"])], async (calls) => {
-    const h = harness(); await h.start(); await h.user("Fix login redirects"); await settle();
-    await h.emit("session_shutdown");
-    assert.deepEqual(await calls(), []);
-  });
-  await withFakeHerdrApp([tab("tb1", "1", ["t3", "pi"], ["t7", "pi"])], async (calls) => {
-    const h = harness(); await h.start(); await h.user("Fix login redirects"); await settle();
-    assert.equal(h.pi.getSessionName(), "Fix Login Redirects");
-    await h.emit("session_shutdown");
-    assert.deepEqual(await calls(), [], "a split tab follows its first Pi pane");
-  });
-  await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
-    const rpc = harness(undefined, "rpc"); await rpc.start(); await rpc.user("Fix login redirects"); await settle();
-    assert.equal(rpc.pi.getSessionName(), "Fix Login Redirects");
-    await rpc.emit("session_shutdown");
-    assert.deepEqual(await calls(), [], "headless runs share their parent's terminal");
-  });
+test("headless runs never write the tab, which belongs to their parent", async () => {
+  const writes: TabWrite[] = [];
+  const rpc = harness(undefined, "rpc", writes); await rpc.start(); await tick();
+  await rpc.user("Fix login redirects");
+  assert.equal(rpc.pi.getSessionName(), "Fix Login Redirects");
+  await rpc.emit("session_shutdown");
+  assert.deepEqual(writes, []);
 });

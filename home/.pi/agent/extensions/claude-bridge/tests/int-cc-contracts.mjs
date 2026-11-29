@@ -308,7 +308,6 @@ test("a streamed prompt keeps the query open past result until the input generat
 	// closes the CLI's stdin on the first result. That parked generator is what
 	// lets deliverToolResults write a steer mid-turn — and is why consumeQuery
 	// must call promptStream.end() itself or the query never terminates.
-	const HOLD_MS = 5_000;
 	let release;
 	const held = new Promise((resolve) => { release = resolve; });
 	async function* prompt() {
@@ -317,20 +316,19 @@ test("a streamed prompt keeps the query open past result until the input generat
 	}
 
 	const q = query({ prompt: prompt(), options: providerOptions({ maxTurns: 1, persistSession: false }) });
-	let resultAt = null;
-	let exitAt = null;
-	const started = Date.now();
+	let statusAfterResult = null;
 	for await (const message of q) {
-		if (message.type === "result" && resultAt === null) {
-			resultAt = Date.now() - started;
-			setTimeout(release, HOLD_MS);
+		if (message.type === "result" && statusAfterResult === null) {
+			// A control request travels over the CLI's stdin, so it is answered only
+			// if the SDK left stdin open past result. Ending the generator then ends the query.
+			statusAfterResult = await q.mcpServerStatus().catch((error) => {
+				assert.fail(`the SDK closed stdin on its own after result — a streamed prompt no longer parks the query, so steering is dead: ${error}`);
+			});
+			release();
 		}
 	}
-	exitAt = Date.now() - started;
 
-	assert.ok(resultAt !== null, "no result message arrived");
-	assert.ok(exitAt - resultAt >= HOLD_MS * 0.8,
-		`the SDK closed stdin on its own ${exitAt - resultAt}ms after result — a streamed prompt no longer parks the query, so steering is dead`);
+	assert.ok(statusAfterResult, "no result message arrived");
 });
 
 // --- The in-process MCP server ---

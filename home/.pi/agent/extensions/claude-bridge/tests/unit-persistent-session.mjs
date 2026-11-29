@@ -229,15 +229,20 @@ it("retires queued startup input when cancellation precedes its replay acknowled
 	assert.equal(sent, 0);
 	assert.equal(closed, true);
 });
-it("a cancelled warm prompt neither reaches Claude nor disables idle expiry", { timeout: 3000 }, async () => {
-	__test.setIdleTimeout(20);
+// Idle expiry runs on mock timers: it fires when the test ticks the clock.
+const IDLE = 1000;
+it("a cancelled warm prompt neither reaches Claude nor disables idle expiry", { timeout: 3000 }, async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	__test.setIdleTimeout(IDLE);
 	const ask = user("one"),
 		answer = await call([ask]).result();
 	const controller = new AbortController();
 	controller.abort();
 	const output = await call([ask, answer, user("must not be sent")], { signal: controller.signal }).result();
 	assert.equal(output.stopReason, "aborted");
-	await new Promise((resolve) => setTimeout(resolve, 80));
+	await tick();
+	t.mock.timers.tick(IDLE);
+	await tick();
 	assert.equal(launches.length, 1);
 	assert.equal(launches[0].inputs.length, 1);
 	assert.equal(launches[0].closed, true, "cancelled setup must not lose idle cleanup");
@@ -332,13 +337,21 @@ it("does not let a completed request signal kill an idle session", { timeout: 30
 	assert.equal(launches.length, 1);
 	assert.equal(launches[0].interrupted, 0);
 });
-it("expires idle processes, but never times out a tool or permission wait", { timeout: 3000 }, async () => {
-	__test.setIdleTimeout(20);
+it("expires idle processes, but never times out a tool or permission wait", { timeout: 3000 }, async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	__test.setIdleTimeout(IDLE);
 	await call([user("one")]).result();
-	await new Promise((resolve) => setTimeout(resolve, 60));
+	await tick();
+	t.mock.timers.tick(IDLE - 1);
+	await tick();
+	assert.equal(launches[0].closed, false, "not before the idle timeout");
+	t.mock.timers.tick(1);
+	await tick();
 	assert.equal(launches[0].closed, true);
 	await call([user("TOOL")]).result();
-	await new Promise((resolve) => setTimeout(resolve, 60));
+	await tick();
+	t.mock.timers.tick(100 * IDLE);
+	await tick();
 	assert.equal(launches[1].closed, false, "a parked tool is active, not idle");
 });
 it("restarts for changed connection settings", { timeout: 3000 }, async () => {

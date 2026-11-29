@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,11 +19,16 @@ const extension = resolve(import.meta.dirname, "../pr-watch.ts");
 const spawnWorker = resolve(import.meta.dirname, "../../../../.agents/skills/orchestrator/scripts/spawn-worker");
 const script = fileURLToPath(import.meta.url);
 
-function capturePolling(scheduled = false) {
+// git's fsmonitor daemon outlives the repo it watches, so the test repos must not start one.
+const gitConfigIndex = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+process.env[`GIT_CONFIG_KEY_${gitConfigIndex}`] = "core.fsmonitor";
+process.env[`GIT_CONFIG_VALUE_${gitConfigIndex}`] = "false";
+process.env.GIT_CONFIG_COUNT = String(gitConfigIndex + 1);
+
+// PR Watch's poll and inbox intervals never fire on their own; the test runs them.
+function capturePolling() {
   const polls: Array<() => Promise<void>> = [];
   const inboxPolls: Array<() => Promise<void>> = [];
-  const scheduledTimers = new Set<ReturnType<typeof setInterval>>();
-  const running = new Set<Promise<void>>();
   const originalSet = globalThis.setInterval;
   const originalClear = globalThis.clearInterval;
   const timers = new Set<unknown>();
@@ -30,15 +36,6 @@ function capturePolling(scheduled = false) {
     if (ms !== 60_000 && ms !== 5_000) return originalSet(callback, ms, ...args);
     if (ms === 60_000) polls.push(callback);
     if (ms === 5_000) inboxPolls.push(callback);
-    if (scheduled) {
-      const timer = originalSet(() => {
-        const task = callback();
-        running.add(task);
-        void task.finally(() => running.delete(task));
-      }, 25);
-      scheduledTimers.add(timer);
-      return timer;
-    }
     const timer = { unref() {} };
     timers.add(timer);
     return timer;
@@ -49,10 +46,6 @@ function capturePolling(scheduled = false) {
   return {
     polls,
     inboxPolls,
-    async stop() {
-      for (const timer of scheduledTimers) originalClear(timer);
-      await Promise.all(running);
-    },
     restore() {
       globalThis.setInterval = originalSet;
       globalThis.clearInterval = originalClear;
@@ -116,14 +109,6 @@ function watchState(session: AgentSession): any {
   return entry?.type === "custom" ? entry.data : undefined;
 }
 
-async function waitUntil(predicate: () => boolean | Promise<boolean>, message: string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (!(await predicate())) {
-    assert.ok(Date.now() < deadline, message);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-}
-
 async function stopSession(session: AgentSession): Promise<void> {
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   session.dispose();
@@ -136,12 +121,6 @@ if (process.argv[2] === "worker") {
     // The PR does not exist at startup. Exercise both a literal creation
     // command and a wrapped command that needs settlement-time discovery.
     const automatic = process.env.REPRO_AUTOMATIC === "1";
-    if (automatic) {
-      await waitUntil(
-        () => readFile(join(process.env.REPRO_ROOT!, "parent-idle")).then(() => true, () => false),
-        "the parent must settle before the worker opens its PR",
-      );
-    }
     const command = "gh pr create --base main --title test --body test";
     await runCommand(session, automatic ? command : `sh -c '${command}'`);
     assert.deepEqual(watchState(session).watchedPrs.map(({ pr }: any) => pr.number), [104]);
@@ -218,12 +197,12 @@ else print([ok({branch:'main',sha:'main-sha'})]);
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
   for (const automatic of [false, true]) {
-  test(`real Pi worker publishes its PR to an orchestrator on main (${automatic ? "automatic timer, plain command" : "wrapped command"})`, async () => {
+  test(`real Pi worker publishes its PR to an orchestrator on main (${automatic ? "idle parent, plain command" : "wrapped command"})`, { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-pr-watch-integration-"));
     const bin = join(root, "bin"), repo = join(root, "repo"), worker = join(root, "worker");
     const envNames = ["PATH", "REPRO_ROOT", "REPRO_WORKER", "PI_PR_WATCH_STATE_DIR", "PI_ORCHESTRATION_SESSION_ID",
@@ -232,7 +211,7 @@ else print([ok({branch:'main',sha:'main-sha'})]);
       // Run inside the Herdr app, these make spawn-worker drive the real app instead of the stubbed tmux path.
       "HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
     const original = new Map(envNames.map((name) => [name, process.env[name]]));
-    const timer = capturePolling(automatic);
+    const timer = capturePolling();
     let session: AgentSession | undefined;
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const executable = (name: string, content: string) => writeFile(join(bin, name), content, { mode: 0o755 });
@@ -292,7 +271,8 @@ case "$1" in
       for arg in "$@"; do command=$arg; done
       cd "$REPRO_WORKER" || exit
       if [ "$REPRO_AUTOMATIC" = 1 ]; then
-        sh -c "$command" > "$REPRO_ROOT/worker.log" 2>&1 < /dev/null &
+        # The test starts this worker itself once the parent is idle.
+        printf '%s' "$command" > "$REPRO_ROOT/worker-command"
       else
         exec sh -c "$command"
       fi
@@ -304,30 +284,26 @@ esac
       assert.equal(watchState(session).watchedSha, undefined);
       await runCommand(session, JSON.stringify(spawnWorker) + " ticket-one");
       if (automatic) {
-        // Release the worker only after the parent is idle. From this point the
-        // parent receives no user prompt, PR command, or manually invoked poll.
-        await writeFile(join(root, "parent-idle"), "");
-        const parent = session;
-        await waitUntil(
-          () => parent.sessionManager.getBranch().some((entry) =>
-            entry.type === "custom_message" && entry.customType === "pr-watch-harness" &&
-            JSON.stringify(entry.content).includes("CI finished for worker PR #104")),
-          "the idle parent must automatically receive its new worker's passing CI",
-        );
-        await waitUntil(
-          () => readFile(join(root, "worker-done")).then(() => true, () => false),
-          "the worker must finish successfully",
-        );
-        await waitUntil(
-          () => parent.sessionManager.getBranch().some((entry) =>
-            entry.type === "custom_message" && JSON.stringify(entry.content).includes("Message from worker repo@ticket-one:")),
-          "the parent must receive its worker's question through the inbox",
-        );
-      } else {
-        for (const poll of [...timer.polls, ...timer.inboxPolls]) await poll();
+        // The parent is idle. From here it receives no user prompt or PR command,
+        // only its own poll and inbox ticks.
+        const worker = spawn("sh", ["-c", await readFile(join(root, "worker-command"), "utf8")], {
+          cwd: join(root, "worker"), stdio: ["ignore", "pipe", "pipe"],
+        });
+        let output = "";
+        worker.stdout.on("data", (chunk) => { output += chunk; });
+        worker.stderr.on("data", (chunk) => { output += chunk; });
+        const [code] = await once(worker, "exit");
+        assert.equal(code, 0, output);
+        await stat(join(root, "worker-done"));
       }
-      await timer.stop();
+      for (const poll of [...timer.polls, ...timer.inboxPolls]) await poll();
       await session.waitForIdle();
+      if (automatic) {
+        assert.ok(session.sessionManager.getBranch().some((entry) =>
+          entry.type === "custom_message" && entry.customType === "pr-watch-harness" &&
+          JSON.stringify(entry.content).includes("CI finished for worker PR #104")),
+          "the idle parent must receive its new worker's passing CI from its own poll");
+      }
       const state = watchState(session);
       assert.equal(state.watchedSha, undefined);
       assert.deepEqual(state.watchedPrs.map(({ pr }: any) => pr.number), [104]);
@@ -351,14 +327,13 @@ esac
       assert.deepEqual(watchState(session).watchedPrs.map(({ pr }: any) => pr.number), [104]);
       assert.equal(watchState(session).prOverrides["owner/repo#104"], "watch");
     } finally {
-      await timer.stop();
       if (session) await stopSession(session);
       timer.restore();
       for (const [name, value] of original) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
   }

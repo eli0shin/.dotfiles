@@ -34,7 +34,7 @@ function makeRecorder() {
 					}
 					// Ack on a later turn of the event loop: resolving synchronously
 					// would let a caller that forgot to await it still look correct.
-					return new Promise((resolve) => setTimeout(resolve, 5)).then(() => { order.push("ack"); });
+					return new Promise((resolve) => setImmediate(resolve)).then(() => { order.push("ack"); });
 				},
 			};
 		},

@@ -5,7 +5,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
-import { setTimeout as sleep } from "node:timers/promises";
 import { createRpcHarness } from "./lib/rpc-harness.mjs";
 
 const TEST_TIMEOUT = 120_000;
@@ -20,22 +19,10 @@ const harness = createRpcHarness({
 });
 
 describe("native branch summarization", () => {
-	const { startAndWait, stop, send, promptAndWait, DEBUG_LOG } = harness;
+	const { startAndWait, stop, send, promptAndWait, waitForMatch, DEBUG_LOG } = harness;
 
 	before(async () => { await startAndWait(); });
 	after(async () => { await stop(); });
-
-	/** The command returns before the summary finishes, and a slash command emits no
-	 *  agent_end, so wait on the isolated summary's completion log. */
-	async function waitForLog(mark, pattern, timeout = 90_000) {
-		const deadline = Date.now() + timeout;
-		while (Date.now() < deadline) {
-			const slice = readFileSync(DEBUG_LOG, "utf8").slice(mark);
-			if (pattern.test(slice)) return slice;
-			await sleep(500);
-		}
-		return readFileSync(DEBUG_LOG, "utf8").slice(mark);
-	}
 
 	it("summarizes an abandoned branch without routing through the live provider", { timeout: TEST_TIMEOUT }, async () => {
 		// Two turns so rewinding to the first leaves something worth summarizing.
@@ -43,9 +30,17 @@ describe("native branch summarization", () => {
 		await promptAndWait("Reply with exactly the word BETA and nothing else.");
 
 		const mark = statSync(DEBUG_LOG).size;
+		// The command returns before the summary finishes, and a slash command emits no
+		// agent_end. The fixture notifies once navigateTree, summary included, has resolved.
+		const navigated = waitForMatch(
+			(msg) => msg.type === "extension_ui_request" && msg.method === "notify" && msg.message?.startsWith("rewind-summarize:"),
+			"the rewind-summarize notification",
+			90_000,
+		);
 		await send({ type: "prompt", message: "/rewind-summarize" });
+		assert.equal((await navigated).message, "rewind-summarize: cancelled=false");
 
-		const log = await waitForLog(mark, /compact summary: done textLen=[1-9]\d*/);
+		const log = readFileSync(DEBUG_LOG, "utf8").slice(mark);
 
 		assert.doesNotMatch(log, /session_before_tree: takeover/, "bridge must not take over branch summaries");
 		assert.match(log, /provider: one-off summarizer call \(cacheRetention none\) routed to isolated summary/, "native summary must route via the provider marker");

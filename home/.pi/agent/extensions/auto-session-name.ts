@@ -113,7 +113,14 @@ export async function nameHerdrTab(terminal: string, name: string): Promise<void
   await run(app, ["do", "tab.rename", JSON.stringify({ id: tab.id, name })], { timeout: 5000 });
 }
 
-export default function autoSessionName(pi: ExtensionAPI): void {
+/** `writeTabName` is replaceable so tests can observe tab writes without a real Herdr CLI. */
+export function createAutoSessionName(writeTabName = nameHerdrTab): (pi: ExtensionAPI) => void {
+  return (pi) => autoSessionName(pi, writeTabName);
+}
+
+export default createAutoSessionName();
+
+function autoSessionName(pi: ExtensionAPI, writeTabName: typeof nameHerdrTab): void {
   const terminal = process.env.HC_TERMINAL_ID;
   let state: NameState = {};
   let stopped = false;
@@ -129,7 +136,7 @@ export default function autoSessionName(pi: ExtensionAPI): void {
     if (!terminal || !name || ctx.mode !== "tui") return;
     // Serialized so a stale write never lands after a newer one. Without a reachable
     // app, Pi's terminal title still names unnamed tabs.
-    tabWrites = tabWrites.then(() => nameHerdrTab(terminal, name)).catch(() => {});
+    tabWrites = tabWrites.then(() => writeTabName(terminal, name)).catch(() => {});
   }
   function cancel(): void {
     generation++;

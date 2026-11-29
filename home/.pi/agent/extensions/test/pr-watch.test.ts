@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer } from "@earendil-works/pi-coding-agent";
@@ -25,6 +26,17 @@ import prWatch, {
   terminalLabelValue,
 } from "../pr-watch.ts";
 
+// git's fsmonitor daemon outlives the repo it watches, so the test repos must not start one.
+const gitConfigIndex = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+process.env[`GIT_CONFIG_KEY_${gitConfigIndex}`] = "core.fsmonitor";
+process.env[`GIT_CONFIG_VALUE_${gitConfigIndex}`] = "false";
+process.env.GIT_CONFIG_COUNT = String(gitConfigIndex + 1);
+
+// Every temporary directory lives under one root that is removed when the file's tests finish.
+const tempRoot = mkdtempSync(join(tmpdir(), "pr-watch-tests-"));
+after(() => rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5 }));
+const tempDir = (prefix: string) => mkdtempSync(join(tempRoot, prefix));
+
 const humanActivity = { id: 1, user: { login: "reviewer", type: "User" } };
 const botActivity = { id: 2, user: { login: "review-bot[bot]", type: "Bot" } };
 const codexActivity = { id: 3, user: { login: "chatgpt-codex-connector[bot]", type: "Bot" } };
@@ -45,7 +57,7 @@ type PrFixture = {
 };
 
 function createHarness(options: { stateRoot?: string; sessionId?: string; sessionManager?: SessionManager } = {}) {
-  const stateRoot = options.stateRoot ?? mkdtempSync(join(tmpdir(), "pr-watch-test-"));
+  const stateRoot = options.stateRoot ?? tempDir("pr-watch-test-");
   const sessionFile = join(stateRoot, `${options.sessionId ?? "worker-session"}.jsonl`);
   // Most tests model an existing persisted conversation. Durability tests
   // supply a real SessionManager, including Pi's deferred initial writes.
@@ -1031,22 +1043,34 @@ test("the terminal label carries the role, orchestration, ticket, PRs, and pause
   );
 });
 
-test("an interactive Pi in a herdr-core terminal labels it whenever the label changes", async () => {
-  const root = mkdtempSync(join(tmpdir(), "pr-watch-hc-"));
-  const calls = join(root, "calls");
-  writeFileSync(join(root, "hc"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\n`, { mode: 0o755 });
+test("an interactive Pi in a herdr-core terminal labels it whenever the label changes", { timeout: 10_000 }, async () => {
+  const root = tempDir("pr-watch-hc-");
+  const socket = join(root, "hc.sock");
+  // The fake hc reports each call and exits only once the test has recorded it.
+  // PR Watch starts the next label write after the previous hc exits, so calls arrive in order.
+  writeFileSync(join(root, "hc"), `#!/usr/bin/env node
+const connection = require("node:net").connect(${JSON.stringify(socket)}, () => connection.write(process.argv.slice(2).join(" ") + "\\n"));
+connection.on("data", () => connection.end());
+`, { mode: 0o755 });
+  const calls: string[] = [];
+  const waiters: Array<{ count: number; resolve: (calls: string[]) => void }> = [];
+  const server = createServer((connection) => {
+    let text = "";
+    connection.on("data", (chunk) => {
+      text += chunk;
+      if (!text.endsWith("\n")) return;
+      calls.push(text.slice(0, -1));
+      connection.write("ok");
+      for (const waiter of waiters.filter((w) => calls.length >= w.count)) waiter.resolve([...calls]);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socket, resolve));
+  const lines = (count: number) => calls.length >= count
+    ? Promise.resolve([...calls])
+    : new Promise<string[]>((resolve) => waiters.push({ count, resolve }));
   const saved = { PATH: process.env.PATH, HC_TERMINAL_ID: process.env.HC_TERMINAL_ID };
   process.env.PATH = `${root}:${process.env.PATH}`;
   process.env.HC_TERMINAL_ID = "t7";
-  const lines = async (count: number) => {
-    for (let i = 0; i < 100; i++) {
-      const text = await readFile(calls, "utf8").catch(() => "");
-      const found = text.split("\n").filter(Boolean);
-      if (found.length >= count) return found;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.fail(`expected ${count} hc calls`);
-  };
   try {
     const headless = createHarness();
     await headless.startSession();
@@ -1066,6 +1090,7 @@ test("an interactive Pi in a herdr-core terminal labels it whenever the label ch
     ]);
     await harness.shutdown();
   } finally {
+    await new Promise((resolve) => server.close(resolve));
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -2021,7 +2046,7 @@ test("message-worker requires a worker on the ticket branch and a message", asyn
 });
 
 function gitRepo(): { directory: string; commonDir: string } {
-  const directory = mkdtempSync(join(tmpdir(), "pr-watch-repo-"));
+  const directory = tempDir("pr-watch-repo-");
   execFileSync("git", ["init", "-q", directory]);
   const commonDir = execFileSync("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
     encoding: "utf8",
@@ -2075,7 +2100,7 @@ test("orchestrate promotes a running session, keeps its watched PRs, and survive
   const harness = createHarness();
   const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];
   const saved = names.map((name) => process.env[name]);
-  const home = mkdtempSync(join(tmpdir(), "pr-watch-home-"));
+  const home = tempDir("pr-watch-home-");
   const skillPath = join(home, ".agents/skills/orchestrator/SKILL.md");
   await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
   await writeFile(skillPath, "---\nname: orchestrator\n---\n# Orchestrator\n\nCoordinate workers.\n");
@@ -2219,7 +2244,7 @@ test("stop_orchestrating returns the session to an ordinary role and keeps only 
   const harness = createHarness();
   const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];
   const saved = names.map((name) => process.env[name]);
-  const home = mkdtempSync(join(tmpdir(), "pr-watch-home-"));
+  const home = tempDir("pr-watch-home-");
   await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
   await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
   process.env.HOME = home;
@@ -3273,7 +3298,7 @@ test("a direct push pins the local source even when the remote default branch ha
 
 for (const porcelain of [false, true]) {
   test(`a ${porcelain ? "porcelain" : "normal"} push watches the actual commit after switching branches`, async () => {
-    const root = mkdtempSync(join(tmpdir(), "pr-watch-git-"));
+    const root = tempDir("pr-watch-git-");
     const directory = join(root, "repo");
     const remote = join(root, "remote.git");
     await mkdir(directory);
@@ -4169,7 +4194,7 @@ test("version 3 state is not migrated", async () => {
 for (const discovery of ["direct command", "wrapped command", "startup", "poll", "unrelated PR"] as const) {
   test(`orchestrator on main discovers its worker PR via ${discovery}`, async () => {
     const original = { ...process.env };
-    const stateRoot = mkdtempSync(join(tmpdir(), "pr-watch-parent-worker-"));
+    const stateRoot = tempDir("pr-watch-parent-worker-");
     delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
     process.env.PI_ORCHESTRATION_SESSION_ID = "session-123";
     const parent = createHarness({ stateRoot, sessionId: "parent-session" });

@@ -49,6 +49,22 @@ const user = (t) => ({ role: "user", content: t, timestamp: clock++ });
 const toolResult = (id) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "contents" }], isError: false, timestamp: clock++ });
 const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
 
+// Calls a served tool the way Claude Code does; resolves once the bridge answers it.
+async function callServedTool(server, name, toolUseId) {
+	const replies = new Map();
+	const transport = { start: async () => {}, close: async () => {}, send: async (message) => replies.get(message.id)?.(message) };
+	await server.instance.connect(transport);
+	let nextId = 0;
+	const request = (method, params) => new Promise((resolve) => {
+		const id = ++nextId;
+		replies.set(id, resolve);
+		transport.onmessage({ jsonrpc: "2.0", id, method, params });
+	});
+	await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } });
+	transport.onmessage({ jsonrpc: "2.0", method: "notifications/initialized" });
+	return request("tools/call", { name, arguments: { path: "a" }, _meta: { "claudecode/toolUseId": toolUseId } });
+}
+
 let traceDir, spawned, notices;
 beforeEach(() => {
 	resetSharedSession();
@@ -66,9 +82,8 @@ beforeEach(() => {
 			await input.next();
 			yield { type: "system", subtype: "init", session_id: options.sessionId ?? options.resume, claude_code_version: "test" };
 			for (const step of toolUse(`toolu_${n}`)) yield step;
-			// The SDK pulls the next input only after the tool result arrives; the
-			// prompt stream stays open, so wait on the tool handler instead.
-			await new Promise((r) => setTimeout(r, 30));
+			// Like the SDK: call the tool and continue once the bridge answers it.
+			await callServedTool(options.mcpServers["custom-tools"], "read", `toolu_${n}`);
 			for (const step of text) yield step;
 			yield { type: "result", subtype: "success", session_id: options.sessionId ?? options.resume, result: "done", usage: { input_tokens: 1 } };
 		})();

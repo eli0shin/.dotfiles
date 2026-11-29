@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
 	createStallGuardFetch,
 	firstRealEvent,
@@ -14,46 +14,47 @@ const STREAM_INIT = { method: "POST", body: JSON.stringify({ model: "m", stream:
 const PING = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
 const START = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n';
 const STOP = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+const HEADERS = { "content-type": "text/event-stream", "request-id": "req_test" };
 
-type Step = { afterMs: number; text: string };
+/** Lets queued promise callbacks and stream reads run. Not a wall-clock wait. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function abortable<T>(signal: AbortSignal | null | undefined, work: Promise<T>): Promise<T> {
-	return new Promise<T>((resolve, reject) => {
-		if (signal?.aborted) return reject(signal.reason);
-		signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-		work.then(resolve, reject);
-	});
+/** The guard's timers and Date.now move only when the test ticks them. */
+function fakeClock(t: TestContext): (ms: number) => void {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+	return (ms) => t.mock.timers.tick(ms);
 }
 
-/** A fake upstream: optional header delay, then timed SSE chunks; aborts like undici. */
-function upstream(headersAfterMs: number, steps: Step[], status = 200) {
-	return async (init?: RequestInit): Promise<Response> => {
-		const signal = init?.signal;
-		await abortable(signal, sleep(headersAfterMs));
-		let i = 0;
-		const encoder = new TextEncoder();
-		const body = new ReadableStream<Uint8Array>({
-			async pull(controller) {
-				if (i >= steps.length) return controller.close();
-				const step = steps[i++];
-				await abortable(signal, sleep(step.afterMs));
-				controller.enqueue(encoder.encode(step.text));
-			},
-		});
-		return new Response(body, { status, headers: { "content-type": "text/event-stream", "request-id": "req_test" } });
-	};
-}
+type Connection = {
+	init: RequestInit;
+	respond(status?: number): void;
+	send(text: string): void;
+	end(): void;
+};
 
-function fakeFetch(attempts: Array<(init?: RequestInit) => Promise<Response>>) {
-	const calls: RequestInit[] = [];
-	const fn = (async (_input: unknown, init?: RequestInit) => {
-		calls.push(init ?? {});
-		const next = attempts[Math.min(calls.length - 1, attempts.length - 1)];
-		return next(init);
-	}) as typeof fetch;
-	return { fn, calls };
+/** A fake upstream the test drives step by step; aborts like undici. */
+function fakeFetch() {
+	const connections: Connection[] = [];
+	const encoder = new TextEncoder();
+	const fn = ((_input: unknown, init?: RequestInit) =>
+		new Promise<Response>((resolve, reject) => {
+			let stream!: ReadableStreamDefaultController<Uint8Array>;
+			const body = new ReadableStream<Uint8Array>({ start: (controller) => { stream = controller; } });
+			const signal = init?.signal;
+			const onAbort = () => {
+				reject(signal!.reason);
+				try { stream.error(signal!.reason); } catch { /* already closed */ }
+			};
+			if (signal?.aborted) return onAbort();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			connections.push({
+				init: init ?? {},
+				respond: (status = 200) => resolve(new Response(body, { status, headers: HEADERS })),
+				send: (text) => stream.enqueue(encoder.encode(text)),
+				end: () => stream.close(),
+			});
+		})) as typeof fetch;
+	return { fn, connections };
 }
 
 function options(overrides: Partial<StallGuardOptions> = {}) {
@@ -86,77 +87,139 @@ test("finds the first non-ping SSE event only once it is complete", () => {
 	assert.equal(firstRealEvent('event: error\ndata: {"type":"error"}\n\n'), "error");
 });
 
-test("hands back the full stream, pings included, when message_start arrives in time", async () => {
-	const { fn, calls } = fakeFetch([upstream(10, [{ afterMs: 5, text: PING }, { afterMs: 5, text: START }, { afterMs: 5, text: STOP }])]);
+test("hands back the full stream, pings included, when message_start arrives in time", async (t) => {
+	const tick = fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends } = options();
-	const response = await createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
+	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
+	await settle();
+	tick(199);
+	connections[0].respond();
+	connections[0].send(PING);
+	connections[0].send(START);
+	connections[0].send(STOP);
+	connections[0].end();
+	const response = await pending;
+	tick(10_000); // the deadline is disarmed once the first real event arrives
 	assert.equal(await response.text(), PING + START + STOP);
 	assert.equal(response.headers.get("request-id"), "req_test");
-	assert.equal(calls.length, 1);
+	assert.equal(connections.length, 1);
 	assert.deepEqual(resends, []);
 });
 
-test("re-sends when response headers never arrive", async () => {
-	const { fn, calls } = fakeFetch([upstream(10_000, []), upstream(5, [{ afterMs: 5, text: START + STOP }])]);
+test("re-sends when response headers never arrive", async (t) => {
+	const tick = fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends } = options();
-	const response = await createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
-	assert.equal(await response.text(), START + STOP);
-	assert.equal(calls.length, 2);
-	assert.equal(calls[1].body, STREAM_INIT.body);
+	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
+	await settle();
+	tick(199);
+	await settle();
+	assert.equal(connections.length, 1, "nothing is re-sent before the deadline");
+	tick(1);
+	await settle();
+	assert.equal(connections.length, 2);
+	connections[1].respond();
+	connections[1].send(START + STOP);
+	connections[1].end();
+	assert.equal(await (await pending).text(), START + STOP);
+	assert.equal(connections[1].init.body, STREAM_INIT.body);
 	assert.equal(resends.length, 1);
 	assert.equal(resends[0].stage, "headers");
 	assert.equal(resends[0].attempt, 1);
+	assert.equal(resends[0].elapsedMs, 200);
 });
 
-test("re-sends when headers arrive but only pings follow", async () => {
-	const pingsForever = Array.from({ length: 50 }, () => ({ afterMs: 20, text: PING }));
-	const { fn, calls } = fakeFetch([upstream(5, pingsForever), upstream(5, [{ afterMs: 5, text: START + STOP }])]);
+test("re-sends when headers arrive but only pings follow", async (t) => {
+	const tick = fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends } = options();
-	const response = await createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
-	assert.equal(await response.text(), START + STOP);
-	assert.equal(calls.length, 2);
+	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
+	await settle();
+	connections[0].respond();
+	await settle();
+	for (let i = 0; i < 59; i++) {
+		connections[0].send(PING);
+		tick(1);
+		await settle();
+	}
+	assert.equal(connections.length, 1, "pings do not extend the post-headers grace");
+	tick(1);
+	await settle();
+	assert.equal(connections.length, 2);
+	connections[1].respond();
+	connections[1].send(START + STOP);
+	connections[1].end();
+	assert.equal(await (await pending).text(), START + STOP);
 	assert.equal(resends[0].stage, "first_event");
 	assert.equal(resends[0].requestId, "req_test");
-	assert.ok((resends[0].elapsedMs ?? 0) < 200, "post-headers grace fires before the overall deadline");
+	assert.equal(resends[0].elapsedMs, 60, "post-headers grace fires before the overall deadline");
 });
 
-test("gives up with a retryable timeout error after maxResends", async () => {
-	const { fn, calls } = fakeFetch([upstream(10_000, [])]);
+test("gives up with a retryable timeout error after maxResends", async (t) => {
+	const tick = fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends, giveUps } = options({ maxResends: 1, firstEventDeadlineMs: 50 });
-	await assert.rejects(createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT), /timed out/);
-	assert.equal(calls.length, 2);
+	const rejected = assert.rejects(createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT), /timed out/);
+	await settle();
+	tick(50);
+	await settle();
+	tick(50);
+	await rejected;
+	assert.equal(connections.length, 2);
 	assert.equal(resends.length, 1);
 	assert.equal(giveUps.length, 1);
 });
 
-test("a caller abort rejects without re-sending", async () => {
-	const { fn, calls } = fakeFetch([upstream(10_000, [])]);
+test("a caller abort rejects without re-sending", async (t) => {
+	fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends } = options({ firstEventDeadlineMs: 5_000 });
 	const controller = new AbortController();
-	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, { ...STREAM_INIT, signal: controller.signal });
-	setTimeout(() => controller.abort(new Error("user abort")), 20);
-	await assert.rejects(pending, /user abort/);
-	assert.equal(calls.length, 1);
+	const rejected = assert.rejects(
+		createStallGuardFetch(fn, opts)(URL_MESSAGES, { ...STREAM_INIT, signal: controller.signal }),
+		/user abort/,
+	);
+	await settle();
+	controller.abort(new Error("user abort"));
+	await rejected;
+	assert.equal(connections.length, 1);
 	assert.deepEqual(resends, []);
 });
 
-test("a caller abort after hand-off still cancels the stream", async () => {
-	const steps = [{ afterMs: 5, text: START }, ...Array.from({ length: 50 }, () => ({ afterMs: 20, text: PING }))];
-	const { fn } = fakeFetch([upstream(5, steps)]);
+test("a caller abort after hand-off still cancels the stream", async (t) => {
+	fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts } = options();
 	const controller = new AbortController();
-	const response = await createStallGuardFetch(fn, opts)(URL_MESSAGES, { ...STREAM_INIT, signal: controller.signal });
-	setTimeout(() => controller.abort(new Error("user abort")), 30);
-	await assert.rejects(response.text(), /user abort/);
+	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, { ...STREAM_INIT, signal: controller.signal });
+	await settle();
+	connections[0].respond();
+	connections[0].send(START);
+	const response = await pending;
+	const rejected = assert.rejects(response.text(), /user abort/);
+	connections[0].send(PING);
+	await settle();
+	controller.abort(new Error("user abort"));
+	await rejected;
 });
 
-test("error responses and unguarded requests pass through untouched", async () => {
-	const { fn, calls } = fakeFetch([upstream(5, [{ afterMs: 0, text: '{"error":"overloaded"}' }], 529)]);
+test("error responses and unguarded requests pass through untouched", async (t) => {
+	fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts } = options();
 	const guarded = createStallGuardFetch(fn, opts);
-	assert.equal((await guarded(URL_MESSAGES, STREAM_INIT)).status, 529);
-	await guarded("https://example.com/", {});
-	assert.equal(calls.length, 2);
+	const failed = guarded(URL_MESSAGES, STREAM_INIT);
+	await settle();
+	connections[0].respond(529);
+	connections[0].send('{"error":"overloaded"}');
+	connections[0].end();
+	assert.equal((await failed).status, 529);
+	const unguarded = guarded("https://example.com/", {});
+	await settle();
+	connections[1].respond();
+	await unguarded;
+	assert.equal(connections.length, 2);
 });
 
 test("OpenAI requests pass through with the original input, init, signal, and response", async () => {
@@ -177,12 +240,19 @@ test("OpenAI requests pass through with the original input, init, signal, and re
 	assert.deepEqual(giveUps, []);
 });
 
-test("a zero deadline disables the guard", async () => {
-	const { fn, calls } = fakeFetch([upstream(100, [{ afterMs: 0, text: PING }])]);
+test("a zero deadline disables the guard", async (t) => {
+	const tick = fakeClock(t);
+	const { fn, connections } = fakeFetch();
 	const { opts, resends } = options({ firstEventDeadlineMs: 0 });
-	const response = await createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
-	assert.equal(await response.text(), PING);
-	assert.equal(calls.length, 1);
+	const pending = createStallGuardFetch(fn, opts)(URL_MESSAGES, STREAM_INIT);
+	await settle();
+	tick(60_000);
+	await settle();
+	connections[0].respond();
+	connections[0].send(PING);
+	connections[0].end();
+	assert.equal(await (await pending).text(), PING);
+	assert.equal(connections.length, 1);
 	assert.deepEqual(resends, []);
 });
 

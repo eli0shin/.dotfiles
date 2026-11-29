@@ -67,13 +67,17 @@ function fakeQuery({ options, prompt }) {
 		appendFileSync(deferred ? pending : path, JSON.stringify(value) + "\n");
 		return value;
 	};
-	const childCode = `const fs=require('fs'),crypto=require('crypto'); process.on('SIGTERM',()=>{if(${Boolean(script.hang)})return;setTimeout(()=>{const q=${JSON.stringify(pending)};if(fs.existsSync(q)){fs.appendFileSync(${JSON.stringify(path)},fs.readFileSync(q));fs.unlinkSync(q);}if(${Boolean(script.late)}){const p=${JSON.stringify(path)};const r=fs.readFileSync(p,'utf8').trim().split('\\n').map(JSON.parse).filter(r=>r.uuid).at(-1);fs.appendFileSync(p,JSON.stringify({type:'attachment',uuid:crypto.randomUUID(),parentUuid:r.uuid,sessionId:${JSON.stringify(id)},attachment:{type:'interrupted',text:'late-exit-marker'}})+'\\n');}process.exit(0)},${script.late ? 60 : 0})});process.stdout.write('READY\\n');setInterval(()=>{},1000);`;
+	// The fake CLI lives until killed; stdin (which the bridge never touches) keeps it
+	// alive. A "late" CLI makes its late write and exits only once it has both received
+	// SIGTERM and been told to finish by the test (finishExit).
+	const childCode = `const fs=require('fs'),crypto=require('crypto');let terminated=false,released=false;const finish=()=>{const q=${JSON.stringify(pending)};if(fs.existsSync(q)){fs.appendFileSync(${JSON.stringify(path)},fs.readFileSync(q));fs.unlinkSync(q);}if(${Boolean(script.late)}){const p=${JSON.stringify(path)};const r=fs.readFileSync(p,'utf8').trim().split('\\n').map(JSON.parse).filter(r=>r.uuid).at(-1);fs.appendFileSync(p,JSON.stringify({type:'attachment',uuid:crypto.randomUUID(),parentUuid:r.uuid,sessionId:${JSON.stringify(id)},attachment:{type:'interrupted',text:'late-exit-marker'}})+'\\n');}process.exit(0)};process.stdin.on('data',()=>{released=true;if(terminated)finish()});process.on('SIGTERM',()=>{if(${Boolean(script.hang)})return;if(!${Boolean(script.late)})return setImmediate(finish);terminated=true;if(released)finish()});process.stdout.write('READY\\n');`;
 	const child = options.spawnClaudeCodeProcess({ command: process.execPath, args: ["-e", childCode], cwd: root, env: process.env, signal: new AbortController().signal });
 	const ready = once(child.stdout, "data");
 	const exited = once(child, "close");
 	let release, stopped = false;
 	const parked = new Promise((r) => { release = r; });
-	const entry = { options, path, exited, child };
+	child.stdin.on("error", () => {});
+	const entry = { options, path, exited, child, finishExit: () => child.stdin.write("exit\n") };
 	calls.push(entry);
 	const gen = (async function* () {
 		await ready;
@@ -207,6 +211,7 @@ it("quota retries delete each new file only after the child finishes its late wr
 		assert.ok(existsSync(current.path), "iterator settlement must not delete a live child's file");
 		assert.equal(__test.getSharedSession("pi"), null);
 		assert.equal(persisted(), null, "a no-progress failure persists nothing");
+		current.finishExit();
 		await current.exited;
 		await tick();
 		assert.equal(existsSync(current.path), false, "cleanup follows actual exit, including late writes");
@@ -230,6 +235,7 @@ it("a no-progress fork failing before init deletes only its pre-minted target", 
 	assert.notEqual(failed.options.sessionId, prior.ccSessionId);
 	assert.ok(existsSync(failed.path));
 	assert.equal(__test.getSharedSession("pi").ccSessionId, prior.ccSessionId);
+	failed.finishExit();
 	await failed.exited;
 	await tick();
 	assert.equal(existsSync(failed.path), false);
@@ -251,6 +257,7 @@ it("abort commits contiguous tool progress synchronously and waits for exit befo
 	const next = call([ask, tool, toolResult, user("continue")]);
 	await tick();
 	assert.equal(calls.length, 1, "source may not be read or forked before the killed child exits");
+	calls[0].finishExit();
 	await next.result();
 	assert.equal(calls.length, 2);
 	assert.notEqual(calls[1].options.resume, captured.ccSessionId);
@@ -272,6 +279,7 @@ it("abort publishes memory at once but saves the pointer only after exit lands i
 	await tick();
 	assert.doesNotMatch(readFileSync(calls[0].path, "utf8"), toolUuid, "the replayed record is not on disk yet");
 	assert.equal(persisted(), null, "no pointer names an unflushed uuid");
+	calls[0].finishExit();
 	await calls[0].exited;
 	await tick();
 	assert.match(readFileSync(calls[0].path, "utf8"), toolUuid);
@@ -316,6 +324,7 @@ it("a fresh same-session query discards a parked query and retains its progress 
 	assert.equal(parked.discarded, true);
 	assert.equal(__test.getSharedSession("pi").dirtyTail, true);
 	assert.deepEqual(__test.getSharedSession("pi").digests, digestMessages([ask, tool]));
+	calls[0].finishExit();
 	await next.result();
 	assert.equal(__test.getSharedSession("pi").ccSessionId, calls[1].options.resume);
 });
@@ -578,7 +587,6 @@ it("a failed state save ends the turn with that error and is fatal, never retrie
 		});
 		const output = await provider.streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] }, { sessionId: "pi" }).result();
 		console.log(JSON.stringify({ stopReason: output.stopReason, errorMessage: output.errorMessage }));
-		setTimeout(() => console.log("survived"), 200);
 	`;
 	const child = spawn(process.execPath, ["--import", "tsx", "--import", "./tests/lib/setup.mjs", "--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
 	let stdout = "", stderr = "";
@@ -589,7 +597,6 @@ it("a failed state save ends the turn with that error and is fatal, never retrie
 	assert.deepEqual(JSON.parse(lines[0]).stopReason, "error", stdout + stderr);
 	assert.match(JSON.parse(lines[0]).errorMessage, /EISDIR/);
 	assert.notEqual(code, 0, "the failed save is not swallowed");
-	assert.ok(!lines.includes("survived"));
 	assert.match(stderr, /EISDIR/);
 });
 
@@ -617,7 +624,6 @@ it("an unexpected session id ends the turn, commits nothing, and is fatal", asyn
 		});
 		const output = await provider.streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] }, { sessionId: "pi" }).result();
 		console.log(JSON.stringify({ stopReason: output.stopReason, errorMessage: output.errorMessage, state: mod.__test.getSharedSession("pi"), saved: existsSync(file) }));
-		setTimeout(() => console.log("survived"), 200);
 	`;
 	const child = spawn(process.execPath, ["--import", "tsx", "--import", "./tests/lib/setup.mjs", "--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
 	let stdout = "", stderr = "";
@@ -631,6 +637,5 @@ it("an unexpected session id ends the turn, commits nothing, and is fatal", asyn
 	assert.equal(result.state, null, "no state under the wrong target");
 	assert.equal(result.saved, false);
 	assert.notEqual(code, 0, "the protocol violation is not swallowed");
-	assert.ok(!lines.includes("survived"));
 	assert.match(stderr, /unexpected session wrong-session/);
 });
