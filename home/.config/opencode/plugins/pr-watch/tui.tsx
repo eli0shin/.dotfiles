@@ -25,11 +25,14 @@ type Location = { directory: string; workspaceID?: string };
 // role once per process, keep it on globalThis so a module reload sees the
 // same role, and leave the launch variables in the environment so a later
 // setup still sees them. Every root session this TUI registers receives the
-// launch role; child sessions (subagents) do not.
+// launch role; child sessions (subagents) do not. The only launch role is a
+// spawn-worker worker's. No variable makes a session an orchestrator:
+// OPENCODE_ORCHESTRATION_SESSION_ID is only what an orchestrator exports to
+// its own tool shells, so an OpenCode that inherits it, such as one a
+// terminal server restores, ignores it.
 const LAUNCH_CLAIM = Symbol.for("dotfiles.pr-watch.launchClaim");
 const claimLaunchRole: ReturnType<typeof createLaunchRoleClaim> = ((globalThis as any)[LAUNCH_CLAIM] ??=
   createLaunchRoleClaim({
-    orchestrationID: process.env.OPENCODE_ORCHESTRATION_SESSION_ID?.trim() || undefined,
     workerOrchestrationID: process.env.OPENCODE_PARENT_ORCHESTRATION_SESSION_ID?.trim() || undefined,
   }));
 

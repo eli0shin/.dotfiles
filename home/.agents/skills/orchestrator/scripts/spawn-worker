@@ -188,20 +188,34 @@ sys.exit(0 if shown else 1)
 ' "$HC_TERMINAL_ID" 2>/dev/null
 }
 
-# The innermost manager wins: legacy Herdr, then tmux, then the Herdr app.
+# The innermost manager wins: a legacy Herdr pane, then the Herdr app.
 # workspace_manager=herdr-app means either frontend's window ($frontend).
 # Under the Herdr app, repos creates only the worktree (--no-tmux) and this
 # script opens the worker's space; `repos clean` later closes it by its folder.
-workspace_manager=tmux
+# Anywhere else, repos (which no longer drives tmux) opens a legacy Herdr
+# workspace and starts a Herdr server, which restores every session it saved
+# with this shell's environment. Stop instead.
 if [[ ${HERDR_ENV:-} == 1 ]]; then
   workspace_manager=herdr
-elif [[ -z ${TMUX:-} ]] && herdr_app_shows_terminal; then
+  repos_flag=--no-focus
+elif herdr_app_shows_terminal; then
   workspace_manager=herdr-app
-fi
-repos_flag=--no-focus
-if [[ $workspace_manager == herdr-app ]]; then
   repos_flag=--no-tmux
+else
+  echo "spawn-worker must run in a terminal that this computer's $frontend window shows, or in a legacy Herdr pane" >&2
+  exit 2
 fi
+
+# A server or terminal these commands start must not carry this session's
+# orchestration role to the sessions it runs.
+role_variables=(
+  PI_ORCHESTRATION_SESSION_ID PI_PARENT_ORCHESTRATION_SESSION_ID
+  OPENCODE_ORCHESTRATION_SESSION_ID OPENCODE_PARENT_ORCHESTRATION_SESSION_ID
+)
+without_roles=(env)
+for name in "${role_variables[@]}"; do
+  without_roles+=(-u "$name")
+done
 
 # An existing branch or worktree means the worker is being recovered: reuse it
 # with `repos work`, which also reuses or creates its Managed Workspace.
@@ -214,14 +228,14 @@ else
   repos_command=stack
 fi
 if [[ $workspace_manager == herdr-app ]]; then
-  repos_output=$(repos "$repos_command" "$repos_flag" "$branch") || exit
+  repos_output=$("${without_roles[@]}" repos "$repos_command" "$repos_flag" "$branch") || exit
   worktree=${repos_output##*$'\n'}
   if [[ ! -d $worktree ]]; then
     echo "repos did not print the worktree path for $branch" >&2
     exit 1
   fi
 else
-  repos "$repos_command" "$repos_flag" "$branch" || exit
+  "${without_roles[@]}" repos "$repos_command" "$repos_flag" "$branch" || exit
 fi
 
 # repos names the workspace <repo>@<branch>, with "/" in the branch as "-".
@@ -242,7 +256,7 @@ if not panes:
     raise SystemExit(f"no pane in Managed Workspace {label}")
 print(panes[0])
 ' "$worker_identity") || exit
-elif [[ $workspace_manager == herdr-app ]]; then
+else
   # A recovered worker reuses its space; otherwise it gets a new one.
   space_id=$("$frontend" ls | python3 -c '
 import json, sys
@@ -252,9 +266,6 @@ if len(ids) > 1:
     raise SystemExit(f"expected at most one Herdr space named {label}, found {len(ids)}")
 print(ids[0] if ids else "")
 ' "$worker_identity") || exit
-elif ! tmux has-session -t "=$worker_identity:" 2>/dev/null; then
-  echo "repos did not create worker session $worker_identity for $branch" >&2
-  exit 1
 fi
 
 if [[ -n $ticket ]]; then
@@ -275,11 +286,11 @@ launcher=$(mktemp /tmp/pi-worker.XXXXXXXXXX) || exit
 if ! {
   printf '%s\n' 'rm -- "$0" || exit'
   if [[ $orchestration_harness == opencode ]]; then
-    printf '%s\n' 'unset OPENCODE_ORCHESTRATION_SESSION_ID OPENCODE_PARENT_ORCHESTRATION_SESSION_ID PI_ORCHESTRATION_SESSION_ID PI_PARENT_ORCHESTRATION_SESSION_ID'
+    printf '%s\n' "unset ${role_variables[*]}"
     printf 'export OPENCODE_PARENT_ORCHESTRATION_SESSION_ID=%q\n' "$orchestration_session_id"
     printf 'exec opencode --standalone --prompt %q\n' "$prompt"
   else
-    printf '%s\n' 'unset OPENCODE_ORCHESTRATION_SESSION_ID OPENCODE_PARENT_ORCHESTRATION_SESSION_ID PI_ORCHESTRATION_SESSION_ID PI_PARENT_ORCHESTRATION_SESSION_ID'
+    printf '%s\n' "unset ${role_variables[*]}"
     printf 'export PI_PARENT_ORCHESTRATION_SESSION_ID=%q\n' "$orchestration_session_id"
     if [[ -n $model_id ]]; then
       printf 'exec pi --model %q %q\n' "$model_id" "$prompt"
@@ -297,7 +308,7 @@ command="bash $launcher"
 if [[ $workspace_manager == herdr ]]; then
   herdr pane run "$pane_id" "$command"
   launch_status=$?
-elif [[ $workspace_manager == herdr-app ]]; then
+else
   # space.new and tab.new always focus what they open (herdr-app#447). A core
   # terminal labeled with a space and tab id shows up there without focus; an
   # id the app doesn't know becomes a new space or tab. Like the app, run the
@@ -316,7 +327,7 @@ elif [[ $workspace_manager == herdr-app ]]; then
   else
     run_argv=("$shell" -lic 'bash "$1"; exec "$0" -li' "$shell" "$launcher")
   fi
-  hc run --bg --keep --no-parent --cwd "$worktree" \
+  "${without_roles[@]}" hc run --bg --keep --no-parent --cwd "$worktree" \
     --label "herdr.space=$space_id" --label "herdr.tab=$tab_id" \
     -- "${run_argv[@]}" >&2
   launch_status=$?
@@ -338,10 +349,6 @@ sys.exit(0 if any(s["id"] == sys.argv[1] for s in json.load(sys.stdin)["spaces"]
       echo "spawn-worker: launched $worker_identity but could not name its space $space_id" >&2
     fi
   fi
-else
-  tmux send-keys -l -t "$worker_identity:0" -- "$command" &&
-    tmux send-keys -t "$worker_identity:0" Enter
-  launch_status=$?
 fi
 if [[ $launch_status -ne 0 ]]; then
   rm -f -- "$launcher"

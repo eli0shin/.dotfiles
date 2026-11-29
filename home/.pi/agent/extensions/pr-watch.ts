@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -288,6 +288,164 @@ const VALUE_FLAGS = new Set([
   "--merge-method",
 ]);
 const WORKER_ORCHESTRATION_ENV = "PI_PARENT_ORCHESTRATION_SESSION_ID";
+// A session becomes an orchestrator only through orchestrate (the tool or
+// /orchestrate) or its own saved state. PI_ORCHESTRATION_SESSION_ID is only
+// what an orchestrator holding its role exports for its own spawn-worker and
+// message-worker calls. Tool shells, and any server they start, inherit it, so
+// a Pi that finds it at startup, such as one a terminal server restores,
+// ignores it and removes it.
+// Pi loads the extensions again for each session in a process, so the tokens
+// of this process's role holders live on globalThis.
+const ROLE_HOLDERS = Symbol.for("dotfiles.pr-watch.roleHolders");
+
+type ProcessGlobals = typeof globalThis & { [ROLE_HOLDERS]?: Set<string> };
+
+// Tokens of the extension instances in this process that hold a role.
+function roleHolders(): Set<string> {
+  return ((globalThis as ProcessGlobals)[ROLE_HOLDERS] ??= new Set());
+}
+
+// Names the one live Pi process that holds an orchestration role.
+type RoleHolder = {
+  version: 1;
+  pid: number;
+  token: string;
+  sessionId: string;
+  claimedAt: number;
+};
+
+// Names the session an orchestration belongs to. orchestrate writes it; a
+// saved orchestrator role in any other session is not that session's role.
+type OrchestrationOwner = {
+  version: 1;
+  orchestrationId: string;
+  sessionId: string;
+  createdAt: number;
+};
+
+function isOrchestrationOwner(value: unknown): value is OrchestrationOwner {
+  return (
+    isObject(value) && value.version === 1 && typeof value.orchestrationId === "string" &&
+    typeof value.sessionId === "string" && Boolean(value.sessionId) && Number.isSafeInteger(value.createdAt)
+  );
+}
+
+type ClaimFile<T> = { value: T } | { invalid: string } | "missing";
+
+async function readClaimFile<T>(path: string, isValid: (value: unknown) => value is T): Promise<ClaimFile<T>> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return "missing";
+    throw error;
+  }
+  try {
+    const value: unknown = JSON.parse(text);
+    if (isValid(value)) return { value };
+  } catch {
+    // An unreadable claim is identified by its content below.
+  }
+  return { invalid: createHash("sha256").update(text).digest("hex").slice(0, 16) };
+}
+
+// Creates path with content unless it exists. The file appears complete.
+async function createExclusive(path: string, content: string): Promise<boolean> {
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, content, { mode: 0o600 });
+    await link(temporary, path);
+    return true;
+  } catch (error) {
+    if (isObject(error) && error.code === "EEXIST") return false;
+    throw error;
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export type RoleClaim = { held: true } | { held: false; holder?: RoleHolder };
+
+function claimIdentity(claim: { value: RoleHolder } | { invalid: string }): string {
+  return "value" in claim ? claim.value.token : `invalid-${claim.invalid}`;
+}
+
+// Claims the role file at path for holder unless a live holder has it. Only
+// one claimant replaces a given dead or unreadable claim: it first creates a
+// takeover marker named for that claim, and only the marker's creator renames
+// over it. A marker whose creator died is taken over the same way, by a
+// marker named for that creator. Each pass reads the claim back, so a
+// claimant learns who won.
+export async function claimRoleFile(
+  path: string,
+  holder: RoleHolder,
+  isLive: (current: RoleHolder) => boolean,
+): Promise<RoleClaim> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const content = `${JSON.stringify(holder)}\n`;
+  const marker = (identity: string) => `${path}.takeover.${identity}`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await readClaimFile(path, isRoleHolder);
+    if (current === "missing") {
+      await createExclusive(path, content);
+      continue;
+    }
+    if ("value" in current && (current.value.token === holder.token || isLive(current.value))) {
+      return current.value.token === holder.token ? { held: true } : { held: false, holder: current.value };
+    }
+    let replaced = claimIdentity(current);
+    for (let depth = 0; depth < 4; depth += 1) {
+      let replacer = await createExclusive(marker(replaced), content);
+      if (!replacer) {
+        const replacing = await readClaimFile(marker(replaced), isRoleHolder);
+        if (replacing === "missing") break;
+        // This claimant's own marker from an earlier attempt.
+        replacer = "value" in replacing && replacing.value.token === holder.token;
+        if (!replacer) {
+          if ("value" in replacing && isLive(replacing.value)) {
+            // A live claimant is replacing this claim; give it a moment.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            break;
+          }
+          replaced = claimIdentity(replacing);
+          continue;
+        }
+      }
+      const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, content, { mode: 0o600 });
+        await rename(temporary, path);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+      break;
+    }
+  }
+  const final = await readClaimFile(path, isRoleHolder);
+  if (final !== "missing" && "value" in final) {
+    return final.value.token === holder.token ? { held: true } : { held: false, holder: final.value };
+  }
+  return { held: false };
+}
+
+// Removes holder's claim, and the takeover markers of claims it replaced.
+export async function releaseRoleFile(path: string, token: string): Promise<void> {
+  const current = await readClaimFile(path, isRoleHolder).catch(() => "missing" as const);
+  if (current === "missing" || !("value" in current) || current.value.token !== token) return;
+  await rm(path, { force: true }).catch(() => undefined);
+  const prefix = `${basename(path)}.takeover.`;
+  const names = await readdir(dirname(path)).catch(() => [] as string[]);
+  await Promise.all(names.filter((name) => name.startsWith(prefix))
+    .map((name) => rm(join(dirname(path), name), { force: true }).catch(() => undefined)));
+}
+
+function isRoleHolder(value: unknown): value is RoleHolder {
+  return (
+    isObject(value) && value.version === 1 && Number.isSafeInteger(value.pid) && (value.pid as number) > 0 &&
+    typeof value.token === "string" && Boolean(value.token) && typeof value.sessionId === "string" &&
+    Number.isSafeInteger(value.claimedAt)
+  );
+}
 const IGNORED_ACTIVITY_AUTHORS = ["chatgpt-codex-connector[bot]"];
 
 const initialState = (): WatchState => ({
@@ -902,25 +1060,33 @@ export default function prWatch(pi: ExtensionAPI): void {
   const defaultBranches = new Map<string, string>();
   let snapshotPublishQueue = Promise.resolve();
   let workerGitCommonDir: Promise<string | undefined> | undefined;
+  // Identifies this extension instance in the role holder file.
+  const holderToken = randomUUID();
+  // The holder file this instance wrote, removed when it lets the role go.
+  let heldRolePath: string | undefined;
+  // Set while another live Pi process holds this session's role, or while
+  // this session cannot tell whether its saved orchestration is its own.
+  let standby: { holder?: RoleHolder } | undefined;
+  // The saved orchestration this session was confirmed to own.
+  let verifiedOrchestrationId: string | undefined;
 
-  // Exported for spawn-worker and orchestrator.ts. session_shutdown puts back
-  // the value found at session_start, so a launch request carries over to the
-  // next session in this process but a promoted or restored ID does not.
-  let orchestrationEnvironmentAtStart: string | undefined;
-
+  // Exported for spawn-worker, message-worker and orchestrator.ts, only while
+  // this session holds its orchestrator role.
   function exportOrchestrationSessionId(): void {
-    if (state.orchestrationSessionId) process.env.PI_ORCHESTRATION_SESSION_ID = state.orchestrationSessionId;
+    if (state.orchestrationSessionId && !standby) process.env.PI_ORCHESTRATION_SESSION_ID = state.orchestrationSessionId;
     else delete process.env.PI_ORCHESTRATION_SESSION_ID;
   }
 
   // Declares to the model only the coordination tools that fit this session's
-  // role; the tools still check the role when called.
+  // role, and none on standby; the tools still check the role when called.
   function syncRoleTools(): void {
-    const visible = state.orchestrationSessionId
-      ? "stop_orchestrating"
-      : state.workerOrchestrationSessionId ? "ask_orchestrator" : "orchestrate";
+    const visible = standby
+      ? undefined
+      : state.orchestrationSessionId
+        ? "stop_orchestrating"
+        : state.workerOrchestrationSessionId ? "ask_orchestrator" : "orchestrate";
     const active = pi.getActiveTools();
-    const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), visible];
+    const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...(visible ? [visible] : [])];
     if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
   }
   const coordinationRoot =
@@ -987,6 +1153,145 @@ export default function prWatch(pi: ExtensionAPI): void {
     return join(orchestrationDirectory(orchestrationId), "orchestrator-inbox");
   }
 
+  // Snapshot readers list only files, so the holder directory is invisible to them.
+  function roleHolderPath(ctx: ExtensionContext): string | undefined {
+    if (state.orchestrationSessionId) {
+      return join(orchestrationDirectory(state.orchestrationSessionId), "holders", "orchestrator.json");
+    }
+    if (state.workerOrchestrationSessionId) {
+      const worker = `worker-${encodeURIComponent(ctx.sessionManager.getSessionId())}.json`;
+      return join(orchestrationDirectory(state.workerOrchestrationSessionId), "holders", worker);
+    }
+    return undefined;
+  }
+
+  function roleHolderIsLive(holder: RoleHolder): boolean {
+    if (holder.token === holderToken) return true;
+    // Another instance in this process, such as one before a reload, holds
+    // the role only until it shuts down.
+    if (holder.pid === process.pid) return roleHolders().has(holder.token);
+    try {
+      process.kill(holder.pid, 0);
+      return true;
+    } catch (error) {
+      return isObject(error) && error.code === "EPERM";
+    }
+  }
+
+  function orchestrationOwnerPath(orchestrationId: string): string {
+    return join(orchestrationDirectory(orchestrationId), "holders", "owner.json");
+  }
+
+  async function recordOrchestrationOwner(orchestrationId: string, sessionId: string): Promise<boolean> {
+    const owner: OrchestrationOwner = { version: 1, orchestrationId, sessionId, createdAt: Date.now() };
+    const path = orchestrationOwnerPath(orchestrationId);
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    return createExclusive(path, `${JSON.stringify(owner)}\n`);
+  }
+
+  // The orchestrate tool result that created this orchestration in this
+  // session's own transcript. A session that only resumed with an inherited
+  // ID has none.
+  function createdOrchestrationHere(ctx: ExtensionContext, orchestrationId: string): boolean {
+    return ctx.sessionManager.getBranch().some((entry) =>
+      entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "orchestrate" &&
+      textContent(entry.message.content).includes(`orchestration ${orchestrationId}`));
+  }
+
+  // A saved orchestrator role is this session's only if the orchestration
+  // belongs to it. Orchestrations made before owners were recorded get one
+  // from the session whose transcript shows it creating them.
+  async function ownsSavedOrchestration(ctx: ExtensionContext, orchestrationId: string): Promise<boolean | undefined> {
+    const sessionId = ctx.sessionManager.getSessionId();
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const owner = await readClaimFile(orchestrationOwnerPath(orchestrationId), isOrchestrationOwner);
+        if (owner !== "missing") return "value" in owner && owner.value.sessionId === sessionId;
+        if (!createdOrchestrationHere(ctx, orchestrationId)) return false;
+        if (await recordOrchestrationOwner(orchestrationId, sessionId)) return true;
+      }
+      return false;
+    } catch (error) {
+      state.lastError = `Could not read who owns orchestration ${orchestrationId}: ${error instanceof Error ? error.message : String(error)}`;
+      return undefined;
+    }
+  }
+
+  // One live Pi process holds each orchestration role: the orchestrator of an
+  // orchestration, or one worker session. Another process that resolves the
+  // same role, such as a resumed copy of the session, waits on standby. It
+  // has no role tools, prompt or exported ID, reads no inbox, polls nothing,
+  // publishes nothing and delivers nothing, and takes the role only after the
+  // holder exits. The holder checks its claim before each inbox read, so it
+  // notices a lost claim within one interval.
+  async function claimRole(ctx: ExtensionContext): Promise<boolean> {
+    const wasStandby = Boolean(standby);
+    let outcome: RoleClaim = { held: true };
+    const orchestrationId = state.orchestrationSessionId;
+    let owned: boolean | undefined = true;
+    if (orchestrationId && verifiedOrchestrationId !== orchestrationId) {
+      owned = await ownsSavedOrchestration(ctx, orchestrationId);
+      if (disposed) return false;
+      if (owned) verifiedOrchestrationId = orchestrationId;
+      else if (owned === false) {
+        // Such as a session that a terminal server resumed with another
+        // orchestrator's inherited ID. It returns to an ordinary role.
+        dropOrchestratorRole();
+        save();
+        ctx.ui.notify(`Orchestration ${orchestrationId} belongs to another session, so this session is no longer its orchestrator.`, "warning");
+      } else {
+        // With its owner unknown the role stays unclaimed; standby retries.
+        outcome = { held: false };
+      }
+    }
+    const path = roleHolderPath(ctx);
+    if (path !== heldRolePath) await releaseRole();
+    if (path && owned !== undefined) {
+      try {
+        outcome = await claimRoleFile(path, {
+          version: 1,
+          pid: process.pid,
+          token: holderToken,
+          sessionId: ctx.sessionManager.getSessionId(),
+          claimedAt: Date.now(),
+        }, roleHolderIsLive);
+      } catch (error) {
+        outcome = { held: false };
+        state.lastError = `Could not claim this session's orchestration role: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+
+    if (disposed) return false;
+    if (outcome.held) {
+      if (path) {
+        heldRolePath = path;
+        roleHolders().add(holderToken);
+      }
+      standby = undefined;
+    } else {
+      if (heldRolePath === path) heldRolePath = undefined;
+      roleHolders().delete(holderToken);
+      standby = { holder: outcome.holder };
+    }
+    if (wasStandby !== Boolean(standby)) {
+      exportOrchestrationSessionId();
+      syncRoleTools();
+      setStatus(ctx);
+    }
+    return outcome.held;
+  }
+
+  // On reload the claim file stays: this process still runs the session, and
+  // its next extension instance takes the claim over, as the token it names
+  // no longer holds a role here. Another process cannot take it meanwhile.
+  async function releaseRole(options: { keepClaim?: boolean } = {}): Promise<void> {
+    const path = heldRolePath;
+    heldRolePath = undefined;
+    roleHolders().delete(holderToken);
+    if (!path || options.keepClaim) return;
+    await releaseRoleFile(path, holderToken);
+  }
+
   async function validateWorkerMessage(message: CoordinationMessage, orchestrationId: string): Promise<void> {
     const worker = message.worker;
     if (
@@ -1013,7 +1318,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const generation = sessionGeneration;
     const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
-    if (!orchestrationId || !sessionFile || !(state.deliveredMessageIds?.length)) return;
+    if (standby || !orchestrationId || !sessionFile || !(state.deliveredMessageIds?.length)) return;
     const directory = state.orchestrationSessionId
       ? orchestratorInboxDirectory(orchestrationId)
       : workerInboxDirectory(orchestrationId, ctx.sessionManager.getSessionId());
@@ -1044,7 +1349,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   function receiveMessages(ctx: ExtensionContext): Promise<number> {
     const generation = sessionGeneration;
     inboxQueue = inboxQueue.then(async () => {
-      if (generation !== sessionGeneration) return 0;
+      if (generation !== sessionGeneration || standby) return 0;
       const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
       if (!orchestrationId) return 0;
       // stopOrchestrating can change the role during the file reads below.
@@ -1118,7 +1423,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   async function publishWorkerSnapshot(ctx: ExtensionContext, force = false, stopping = false): Promise<void> {
     snapshotPublishQueue = snapshotPublishQueue.then(async () => {
       const orchestrationId = state.workerOrchestrationSessionId;
-      if (!orchestrationId) return;
+      if (!orchestrationId || standby) return;
 
       const quotaWait = stopping ? undefined : pendingQuotaWait(ctx);
       const continuation = latestQuotaContinuation(ctx);
@@ -1382,6 +1687,11 @@ export default function prWatch(pi: ExtensionAPI): void {
     const pendingSuffix = pending > 0 ? ` • ${pending} pending` : "";
 
     if (state.mode === "off") return undefined;
+    if (standby) {
+      const role = state.orchestrationSessionId ? "orchestration" : "worker session";
+      const holder = standby.holder ? `Pi process ${standby.holder.pid}` : "another Pi process";
+      return `PR watch: standby, ${holder} holds this ${role}`;
+    }
     if (state.mode === "paused") return `PR watch: paused${pendingSuffix}`;
     if (!hasTargets() && pending === 0) return undefined;
 
@@ -1419,6 +1729,13 @@ export default function prWatch(pi: ExtensionAPI): void {
     inboxInterval = setInterval(async () => {
       if (disposed || generation !== sessionGeneration) return;
       try {
+        const wasStandby = Boolean(standby);
+        if (!(await claimRole(ctx)) || disposed || generation !== sessionGeneration) return;
+        // The holder exited: start watching as session_start would have.
+        if (wasStandby) {
+          await startWatching(ctx);
+          return;
+        }
         await receiveMessages(ctx);
         if (disposed || generation !== sessionGeneration) return;
         reconcileSteers(ctx);
@@ -2538,7 +2855,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   function flushPending(ctx: ExtensionContext): void {
-    if (disposed || state.mode !== "active") return;
+    if (disposed || standby || state.mode !== "active") return;
     if (!ctx.isIdle()) {
       steerMessages(ctx);
       return;
@@ -2759,7 +3076,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   async function poll(ctx: ExtensionContext): Promise<void> {
-    if (disposed || polling || state.mode === "off" || !hasTargets()) return;
+    if (disposed || standby || polling || state.mode === "off" || !hasTargets()) return;
     polling = true;
 
     try {
@@ -2935,21 +3252,18 @@ export default function prWatch(pi: ExtensionAPI): void {
     deliveryAttemptedId = undefined;
     agentRunning = false;
     lastPublishedMembership = undefined;
-    orchestrationEnvironmentAtStart = process.env.PI_ORCHESTRATION_SESSION_ID;
-    const requestedOrchestrationSessionId = process.env.PI_ORCHESTRATION_SESSION_ID?.trim() || undefined;
+    standby = undefined;
+    // spawn-worker launches a worker with its parent's ID. No variable makes
+    // a session an orchestrator; exportOrchestrationSessionId below replaces
+    // or removes an inherited PI_ORCHESTRATION_SESSION_ID.
     const requestedWorkerOrchestrationSessionId = process.env[WORKER_ORCHESTRATION_ENV]?.trim() || undefined;
-    const shouldEnrollInRequestedOrchestration =
-      (event.reason === "startup" || event.reason === "resume") && Boolean(requestedOrchestrationSessionId);
     delete process.env[WORKER_ORCHESTRATION_ENV];
     const savedEntry = [...ctx.sessionManager.getBranch()]
       .reverse()
       .find((entry) => entry.type === "custom" && entry.customType === CUSTOM_STATE);
     if (savedEntry?.type === "custom" && isWatchState(savedEntry.data)) {
       state = structuredClone(savedEntry.data);
-      if (shouldEnrollInRequestedOrchestration && !state.orchestrationSessionId) {
-        state = initialState();
-        state.orchestrationSessionId = requestedOrchestrationSessionId;
-      } else if (
+      if (
         event.reason === "startup" &&
         requestedWorkerOrchestrationSessionId &&
         !state.orchestrationSessionId &&
@@ -2959,10 +3273,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         state.workerOrchestrationSessionId = requestedWorkerOrchestrationSessionId;
       }
     } else if (event.reason === "startup" || event.reason === "resume") {
-      state.orchestrationSessionId = requestedOrchestrationSessionId;
-      if (!state.orchestrationSessionId) {
-        state.workerOrchestrationSessionId = requestedWorkerOrchestrationSessionId;
-      }
+      state.workerOrchestrationSessionId = requestedWorkerOrchestrationSessionId;
     }
     // Version 4 sessions used direction-specific names before worker replies.
     const legacy = state as WatchState & {
@@ -2979,8 +3290,19 @@ export default function prWatch(pi: ExtensionAPI): void {
       delete delivery.pendingOrchestratorMessages;
     }
     state.pendingWorkerSettlements ??= [];
+    const held = await claimRole(ctx);
     exportOrchestrationSessionId();
     syncRoleTools();
+    if (!held) {
+      // The inbox interval retries the claim and starts watching once it holds.
+      startInboxPolling(ctx);
+      setStatus(ctx);
+      return;
+    }
+    await startWatching(ctx);
+  });
+
+  async function startWatching(ctx: ExtensionContext): Promise<void> {
     reconcileSteers(ctx, true);
     if (state.workerOrchestrationSessionId) await refreshWorkerBranch();
     await receiveMessages(ctx);
@@ -3036,7 +3358,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     setStatus(ctx);
     flushPending(ctx);
     await pruneDeliveredMessages(ctx);
-  });
+  }
 
   pi.on("session_shutdown", async (event, ctx) => {
     disposed = true;
@@ -3046,8 +3368,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (event.reason !== "reload" && state.workerOrchestrationSessionId && pendingQuotaWait(ctx)) {
       await publishWorkerSnapshot(ctx, true, true);
     }
-    if (orchestrationEnvironmentAtStart === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = orchestrationEnvironmentAtStart;
+    await releaseRole({ keepClaim: event.reason === "reload" });
+    // The next session in this process exports its own role, if it has one.
+    delete process.env.PI_ORCHESTRATION_SESSION_ID;
   });
 
   // Tree navigation restores the tool loadout recorded on the target branch.
@@ -3197,8 +3520,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     return `Stopped watching PR ${repo}#${pr.number}. Automatic discovery cannot re-add it until explicit opt-in or /pr-watch reset.`;
   }
 
-  // Runtime counterpart of starting Pi with PI_ORCHESTRATION_SESSION_ID. The
-  // saved state carries the ID, so resume restores the role.
+  // The only way a session becomes an orchestrator. The saved state carries
+  // the ID, so resume restores the role, and the owner record ties the
+  // orchestration to this session.
   async function orchestrate(ctx: ExtensionContext): Promise<string> {
     if (state.workerOrchestrationSessionId) {
       throw new Error("A worker session cannot become an orchestrator");
@@ -3209,6 +3533,15 @@ export default function prWatch(pi: ExtensionAPI): void {
       // session already watched.
       for (const { pr } of state.watchedPrs) (state.prOverrides ??= {})[prIdentityKey(pr)] ??= "watch";
       if (state.mode === "off") state.mode = "active";
+      verifiedOrchestrationId = state.orchestrationSessionId;
+      try {
+        await recordOrchestrationOwner(state.orchestrationSessionId, ctx.sessionManager.getSessionId());
+      } catch (error) {
+        state.lastError = `Could not record this session as the orchestration's owner: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      // A new ID has no holder, so this claim succeeds unless the claim
+      // cannot be written; standby then retries it.
+      await claimRole(ctx);
       await syncWatchedSha(ctx);
       save();
       startPolling(ctx);
@@ -3220,14 +3553,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     return state.orchestrationSessionId;
   }
 
-  // Reverses orchestrate: the session returns to an ordinary role. PRs it
-  // explicitly watched stay; PRs enrolled only through workers are dropped.
-  async function stopOrchestrating(ctx: ExtensionContext): Promise<string> {
-    const orchestrationId = state.orchestrationSessionId;
-    if (!orchestrationId) throw new Error("This session is not an orchestrator");
+  // PRs it explicitly watched stay; PRs enrolled only through workers are dropped.
+  function dropOrchestratorRole(): void {
     state.orchestrationSessionId = undefined;
-    // Keep session_shutdown from handing a stopped launch ID to the next session.
-    if (orchestrationEnvironmentAtStart?.trim() === orchestrationId) orchestrationEnvironmentAtStart = undefined;
+    verifiedOrchestrationId = undefined;
     for (const watched of [...state.watchedPrs]) {
       if (state.prOverrides?.[prIdentityKey(watched.pr)] !== "watch") removePr(watched.pr);
     }
@@ -3239,7 +3568,18 @@ export default function prWatch(pi: ExtensionAPI): void {
     state.resolvedOrchestrationPrUrls = undefined;
     state.resolvedWorkerSettlementIds = undefined;
     state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !message.worker);
+  }
+
+  // Reverses orchestrate: the session returns to an ordinary role. PRs it
+  // explicitly watched stay; PRs enrolled only through workers are dropped.
+  async function stopOrchestrating(ctx: ExtensionContext): Promise<string> {
+    const orchestrationId = state.orchestrationSessionId;
+    if (!orchestrationId) throw new Error("This session is not an orchestrator");
+    dropOrchestratorRole();
     stopInboxPolling();
+    await releaseRole();
+    const wasStandby = Boolean(standby);
+    standby = undefined;
     exportOrchestrationSessionId();
     syncRoleTools();
     save();
@@ -3251,6 +3591,11 @@ export default function prWatch(pi: ExtensionAPI): void {
         if (current) await watchCurrentBranch(ctx, current);
       }
       save();
+    }
+    // A standby copy never started watching; start as session_start would.
+    if (wasStandby) {
+      await startWatching(ctx);
+      return orchestrationId;
     }
     if (!hasTargets()) stopPolling(ctx);
     setStatus(ctx);
@@ -3293,6 +3638,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     async execute(_id, { request, context }, _signal, _onUpdate, ctx) {
       const orchestrationId = state.workerOrchestrationSessionId;
       if (!orchestrationId || state.orchestrationSessionId) throw new Error("ask_orchestrator requires a worker session");
+      if (standby) throw new Error("Another live Pi process holds this worker session; ask_orchestrator works only there");
       if (!request.trim()) throw new Error("ask_orchestrator requires a non-empty request");
       const evidence = context?.trim();
       const text = request.trim() + (evidence ? `\n\nContext:\n${evidence}` : "");

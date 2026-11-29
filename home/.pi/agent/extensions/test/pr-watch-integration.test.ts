@@ -66,7 +66,7 @@ async function startSession(cwd: string, root: string): Promise<AgentSession> {
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const { session } = await createAgentSession({
     cwd, agentDir, settingsManager, resourceLoader,
-    sessionManager: SessionManager.inMemory(cwd), tools: ["bash", "watch_pr", "unwatch_pr", "ask_orchestrator"],
+    sessionManager: SessionManager.inMemory(cwd), tools: ["bash", "watch_pr", "unwatch_pr", "ask_orchestrator", "orchestrate"],
   });
   await session.bindExtensions({ mode: "print", onError: (error) => { throw new Error(JSON.stringify(error)); } });
   return session;
@@ -205,10 +205,10 @@ else print([ok({branch:'main',sha:'main-sha'})]);
   test(`real Pi worker publishes its PR to an orchestrator on main (${automatic ? "idle parent, plain command" : "wrapped command"})`, { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-pr-watch-integration-"));
     const bin = join(root, "bin"), repo = join(root, "repo"), worker = join(root, "worker");
-    const envNames = ["PATH", "REPRO_ROOT", "REPRO_WORKER", "PI_PR_WATCH_STATE_DIR", "PI_ORCHESTRATION_SESSION_ID",
-      "PI_PARENT_ORCHESTRATION_SESSION_ID", "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID", "HERDR_ENV", "REPRO_AUTOMATIC",
+    const envNames = ["PATH", "REPRO_ROOT", "REPRO_WORKER", "PI_PR_WATCH_STATE_DIR",
+      "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID", "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID", "HERDR_ENV", "REPRO_AUTOMATIC",
       "PI_CODING_AGENT_DIR",
-      // Run inside the Herdr app, these make spawn-worker drive the real app instead of the stubbed tmux path.
+      // Run inside the Herdr app, these make spawn-worker drive the real app instead of the stubbed legacy Herdr pane.
       "HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
     const original = new Map(envNames.map((name) => [name, process.env[name]]));
     const timer = capturePolling();
@@ -221,9 +221,9 @@ else print([ok({branch:'main',sha:'main-sha'})]);
       process.env.REPRO_ROOT = root;
       process.env.REPRO_WORKER = worker;
       process.env.PI_PR_WATCH_STATE_DIR = join(root, "state");
-      process.env.PI_ORCHESTRATION_SESSION_ID = "orchestration-123";
-      for (const name of envNames.slice(5)) delete process.env[name];
+      for (const name of envNames.slice(4)) delete process.env[name];
       process.env.REPRO_AUTOMATIC = automatic ? "1" : "0";
+      process.env.HERDR_ENV = "1";
       // Pi's bash tool puts $PI_CODING_AGENT_DIR/bin first on PATH. With the real
       // agent dir, a managed install's `pi` there shadows the stub and starts a real worker.
       process.env.PI_CODING_AGENT_DIR = join(root, "agent");
@@ -263,24 +263,26 @@ else process.exit(2);
 `);
       await executable("tickets", "#!/bin/sh\nexit 0\n");
       await executable("repos", '#!/bin/sh\nexec git worktree add "$REPRO_WORKER" -b "$3"\n');
-      await executable("tmux", `#!/bin/sh
-case "$1" in
-  has-session) exit 0;;
-  send-keys)
-    if [ "$2" = '-l' ]; then
-      for arg in "$@"; do command=$arg; done
-      cd "$REPRO_WORKER" || exit
-      if [ "$REPRO_AUTOMATIC" = 1 ]; then
-        # The test starts this worker itself once the parent is idle.
-        printf '%s' "$command" > "$REPRO_ROOT/worker-command"
-      else
-        exec sh -c "$command"
-      fi
+      // A legacy Herdr pane: the worker's Managed Workspace runs the launch command.
+      await executable("herdr", `#!/bin/sh
+case "$1 $2" in
+  "workspace list") echo '{"result":{"workspaces":[{"workspace_id":"w1","label":"repo@ticket-one"}]}}' ;;
+  "pane list") echo '{"result":{"panes":[{"workspace_id":"w1","pane_id":"w1:p1"}]}}' ;;
+  "pane run")
+    cd "$REPRO_WORKER" || exit
+    if [ "$REPRO_AUTOMATIC" = 1 ]; then
+      # The test starts this worker itself once the parent is idle.
+      printf '%s' "$4" > "$REPRO_ROOT/worker-command"
+    else
+      exec sh -c "$4"
     fi;;
 esac
 `);
       await executable("pi", `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} worker\n`);
       session = await startSession(repo, root);
+      // The parent becomes an orchestrator the only way a session can: the orchestrate tool.
+      await runCommand(session, "", "orchestrate");
+      assert.ok(watchState(session).orchestrationSessionId);
       assert.equal(watchState(session).watchedSha, undefined);
       await runCommand(session, JSON.stringify(spawnWorker) + " ticket-one");
       if (automatic) {
@@ -314,7 +316,8 @@ esac
       assert.equal(questions.length, 1);
       assert.match(JSON.stringify(questions[0]), /Which accepted contract/);
       assert.match(JSON.stringify(questions[0]), /CI still fails after investigation and attempted repairs/);
-      assert.equal(session.messages.filter((message) => message.role === "user").length, 1);
+      // Only the two fixture prompts are user messages; the worker's request is not.
+      assert.equal(session.messages.filter((message) => message.role === "user").length, 2);
       assert.deepEqual(state.pendingMessages, []);
       assert.equal(state.deliveredMessageIds.length, 1);
 

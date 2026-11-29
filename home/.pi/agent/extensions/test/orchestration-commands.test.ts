@@ -5,7 +5,6 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-const functionsDir = resolve(import.meta.dirname, "../../../../.config/fish/functions");
 const spawnWorker = resolve(import.meta.dirname, "../../../../.agents/skills/orchestrator/scripts/spawn-worker");
 for (const name of [
   "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
@@ -22,6 +21,32 @@ test.after(() => rm(process.env.PI_CODING_AGENT_DIR!, { recursive: true, force: 
 async function executable(path: string, content: string): Promise<void> {
   await writeFile(path, content, "utf8");
   await chmod(path, 0o755);
+}
+
+// A legacy Herdr pane (HERDR_ENV=1): once repos has opened the worker's
+// Managed Workspace, spawn-worker runs the launcher in its first pane.
+async function legacyHerdr(
+  fakeBin: string,
+  workspace: { label: string; created: string },
+  record: { calls?: string; command?: string } = {},
+): Promise<void> {
+  const log = record.calls
+    ? `printf 'herdr' >> ${JSON.stringify(record.calls)}
+for arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(record.calls)}; done
+printf '\\n' >> ${JSON.stringify(record.calls)}
+`
+    : "";
+  const command = record.command ? `printf '%s' "$4" > ${JSON.stringify(record.command)}; ` : "";
+  await executable(join(fakeBin, "herdr"), `#!/bin/sh
+${log}case "$1 $2" in
+  "workspace list")
+    if [ -f ${JSON.stringify(workspace.created)} ]; then
+      echo '{"result":{"workspaces":[{"workspace_id":"w1","label":${JSON.stringify(workspace.label)}}]}}'
+    else echo '{"result":{"workspaces":[]}}'; fi ;;
+  "pane list") echo '{"result":{"panes":[{"workspace_id":"w1","pane_id":"w1:p1"}]}}' ;;
+  "pane run") ${command}exit "\${FAIL_DISPATCH:-0}" ;;
+esac
+`);
 }
 
 async function fixture(): Promise<{ root: string; fakeBin: string }> {
@@ -63,90 +88,6 @@ printf '%s' "$1"
   }
 }
 
-test("orchestrate-pi exports a fresh UUID and forwards every Pi argument", async () => {
-  const { root, fakeBin } = await fixture();
-  const output = join(root, "pi-output");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nprintf '123e4567-e89b-12d3-a456-426614174000\\n'\n");
-  await executable(
-    join(fakeBin, "pi"),
-    `#!/bin/sh\nprintf '%s\\n' "$PI_ORCHESTRATION_SESSION_ID" > ${JSON.stringify(output)}\n[ -z "\${OPENCODE_ORCHESTRATION_SESSION_ID+x}" ] || exit 3\n[ -z "\${OPENCODE_PARENT_ORCHESTRATION_SESSION_ID+x}" ] || exit 4\nprintf '%s\\n' "$@" >> ${JSON.stringify(output)}\n`,
-  );
-
-  try {
-    const result = spawnSync(
-      "fish",
-      [
-        "--no-config",
-        "-c",
-        "source $argv[1]; orchestrate-pi $argv[2..-1]",
-        join(functionsDir, "orchestrate-pi.fish"),
-        "--model",
-        "test-model",
-        "hello world",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${fakeBin}:${process.env.PATH}`,
-          OPENCODE_ORCHESTRATION_SESSION_ID: "outer-opencode",
-          OPENCODE_PARENT_ORCHESTRATION_SESSION_ID: "outer-opencode-parent",
-        },
-      },
-    );
-
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr ?? "");
-    assert.equal(
-      await readFile(output, "utf8"),
-      "123e4567-e89b-12d3-a456-426614174000\n--model\ntest-model\nhello world\n",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-opencode exports a fresh UUID and forwards every OpenCode argument", async () => {
-  const { root, fakeBin } = await fixture();
-  const output = join(root, "opencode-output");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nprintf '123e4567-e89b-12d3-a456-426614174000\\n'\n");
-  await executable(
-    join(fakeBin, "opencode"),
-    `#!/bin/sh\nprintf '%s\\n' "$OPENCODE_ORCHESTRATION_SESSION_ID" > ${JSON.stringify(output)}\n[ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3\n[ -z "\${PI_PARENT_ORCHESTRATION_SESSION_ID+x}" ] || exit 4\nprintf '%s\\n' "$@" >> ${JSON.stringify(output)}\n`,
-  );
-
-  try {
-    const result = spawnSync(
-      "fish",
-      [
-        "--no-config",
-        "-c",
-        "source $argv[1]; orchestrate-opencode $argv[2..-1]",
-        join(functionsDir, "orchestrate-opencode.fish"),
-        "--model",
-        "test-model",
-        "hello world",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${fakeBin}:${process.env.PATH}`,
-          PI_ORCHESTRATION_SESSION_ID: "outer-pi",
-          PI_PARENT_ORCHESTRATION_SESSION_ID: "outer-pi-parent",
-        },
-      },
-    );
-
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr ?? "");
-    assert.equal(
-      await readFile(output, "utf8"),
-      "123e4567-e89b-12d3-a456-426614174000\n--standalone\n--model\ntest-model\nhello world\n",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("spawn-worker launches a full-TUI OpenCode worker with only the OpenCode parent marker", async () => {
   const { root, fakeBin } = await fixture();
   const created = join(root, "created");
@@ -163,13 +104,7 @@ case "$*" in
 esac
 `);
   await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-  await executable(join(fakeBin, "tmux"), `#!/bin/sh
-if [ "$1" = list-sessions ]; then
-  if [ -f ${JSON.stringify(created)} ]; then echo repo@ticket-one; fi
-elif [ "$2" = -l ]; then
-  printf '%s' "$6" > ${JSON.stringify(commandFile)}
-fi
-`);
+  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
   await executable(join(fakeBin, "opencode"), `#!/bin/sh
 [ -z "\${OPENCODE_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 4
@@ -182,6 +117,7 @@ printf '%s' "$3" > ${JSON.stringify(received)}
     ...process.env,
     PATH: `${fakeBin}:${process.env.PATH}`,
     TMPDIR: root,
+    HERDR_ENV: "1",
     OPENCODE_ORCHESTRATION_SESSION_ID: "session-123",
   };
 
@@ -195,45 +131,6 @@ printf '%s' "$3" > ${JSON.stringify(received)}
       await readFile(received, "utf8"),
       "/skill:ticket-worker \n\nTicket: ticket-one\nWorker identity: repo@ticket-one\nPR base: main",
     );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-pi does not start Pi when UUID generation fails", async () => {
-  const { root, fakeBin } = await fixture();
-  const piRan = join(root, "pi-ran");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nexit 1\n");
-  await executable(join(fakeBin, "pi"), `#!/bin/sh\ntouch ${JSON.stringify(piRan)}\n`);
-
-  try {
-    const result = spawnSync(
-      "fish",
-      ["--no-config", "-c", "source $argv[1]; orchestrate-pi", join(functionsDir, "orchestrate-pi.fish")],
-      { encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } },
-    );
-
-    assert.notEqual(result.status, 0);
-    await assert.rejects(readFile(piRan));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("orchestrate-opencode does not start OpenCode when UUID generation fails", async () => {
-  const { root, fakeBin } = await fixture();
-  const opencodeRan = join(root, "opencode-ran");
-  await executable(join(fakeBin, "uuidgen"), "#!/bin/sh\nexit 1\n");
-  await executable(join(fakeBin, "opencode"), `#!/bin/sh\ntouch ${JSON.stringify(opencodeRan)}\n`);
-
-  try {
-    const result = spawnSync(
-      "fish",
-      ["--no-config", "-c", "source $argv[1]; orchestrate-opencode", join(functionsDir, "orchestrate-opencode.fish")],
-      { encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } },
-    );
-    assert.notEqual(result.status, 0);
-    await assert.rejects(readFile(opencodeRan));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -254,10 +151,7 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
     join(fakeBin, "repos"),
     `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
   );
-  await executable(
-    join(fakeBin, "tmux"),
-    `#!/bin/sh\nprintf 'tmux' >> ${JSON.stringify(calls)}\nfor arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done\nprintf '\\n' >> ${JSON.stringify(calls)}\nif [ "$1" = "list-sessions" ]; then\n  if [ -f ${JSON.stringify(sessionCreated)} ]; then printf 'configured-repo@042-implement-widget\\n'; fi\n  exit 0\nfi\nif [ "$1" = "has-session" ]; then test -f ${JSON.stringify(sessionCreated)}; fi\n`,
-  );
+  await legacyHerdr(fakeBin, { label: "configured-repo@042-implement-widget", created: sessionCreated }, { calls });
 
   try {
     const result = spawnSync(
@@ -269,6 +163,7 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
+          HERDR_ENV: "1",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -296,10 +191,9 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
         "git ls-remote --exit-code --heads origin refs/heads/042-implement-widget\n" +
         "repos stack --no-focus 042-implement-widget\n" +
         "git rev-parse --path-format=absolute --git-common-dir\n" +
-        "tmux <has-session> <-t> <=configured-repo@042-implement-widget:>\n" +
-        "tmux <send-keys> <-l> <-t> <configured-repo@042-implement-widget:0> <--> " +
-        "<bash LAUNCHER>\n" +
-        "tmux <send-keys> <-t> <configured-repo@042-implement-widget:0> <Enter>\n",
+        "herdr <workspace> <list>\n" +
+        "herdr <pane> <list>\n" +
+        "herdr <pane> <run> <w1:p1> <bash LAUNCHER>\n",
     );
 
     await rm(calls, { force: true });
@@ -313,6 +207,7 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
+          HERDR_ENV: "1",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -407,6 +302,7 @@ echo ${JSON.stringify(worktree)}
 `);
   // The app adopts a labeled core terminal into the space it names.
   await executable(join(fakeBin, "hc"), `#!/bin/sh
+printf '%s' "\${PI_ORCHESTRATION_SESSION_ID-unset}" > ${JSON.stringify(join(root, "hc-role"))}
 printf 'hc' >> ${JSON.stringify(calls)}
 for arg in "$@"; do
   printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}
@@ -475,6 +371,8 @@ printf '%s' "$1" > ${JSON.stringify(received)}
         "herdr-app <do> <space.rename> <--id> <SPACE> <--name> <repo@042-implement-widget>\n",
     );
     assert.doesNotMatch(log, /focus|space\.new|tab\.new/);
+    // The terminal hc opens outlives the worker; it must not inherit the orchestrator's role.
+    assert.equal(await readFile(join(root, "hc-role"), "utf8"), "unset");
     const launched = spawnSync("bash", [launcher], { encoding: "utf8", env });
     assert.equal(launched.status, 0, launched.stderr);
     await assert.rejects(stat(launcher), { code: "ENOENT" });
@@ -511,30 +409,26 @@ printf '%s' "$1" > ${JSON.stringify(received)}
     await writeFile(existingSpace, "");
 
     // A terminal this window doesn't show, such as one on another machine
-    // with the same markers, keeps tmux.
+    // with the same markers, gets no worker. repos would open a legacy Herdr
+    // workspace, and start a Herdr server that inherits this environment.
     await rm(calls);
     const elsewhere = spawnSync(spawnWorker, ["042-implement-widget"], {
       encoding: "utf8", env: { ...env, HC_TERMINAL_ID: "t2" }, input: "",
     });
-    assert.equal(elsewhere.status, 0, elsewhere.stderr);
-    log = await readFile(calls, "utf8");
-    assert.match(log, /^herdr-app <ls>\nrepos work --no-focus 042-implement-widget\ntmux has-session/);
-    const elsewhereLauncher = log.match(/bash (\/tmp\/pi-worker\.[A-Za-z0-9]+)/);
-    assert.ok(elsewhereLauncher, log);
-    await rm(elsewhereLauncher[1]);
+    assert.equal(elsewhere.status, 2, elsewhere.stderr);
+    assert.match(elsewhere.stderr, /must run in a terminal that this computer's herdr-app window shows, or in a legacy Herdr pane/);
+    assert.equal(await readFile(calls, "utf8"), "herdr-app <ls>\n");
 
-    // tmux inside the Herdr app stays the Workspace Manager.
+    // repos no longer drives tmux, so tmux inside the Herdr app opens a space too.
     await rm(calls);
     const inTmux = spawnSync(spawnWorker, ["042-implement-widget"], {
       encoding: "utf8", env: { ...env, TMUX: "/tmp/tmux-1/default,1,0" }, input: "",
     });
     assert.equal(inTmux.status, 0, inTmux.stderr);
     log = await readFile(calls, "utf8");
-    assert.match(log, /^repos work --no-focus 042-implement-widget\ntmux has-session/);
-    assert.doesNotMatch(log, /herdr-app/);
-    const tmuxLauncher = log.match(/bash (\/tmp\/pi-worker\.[A-Za-z0-9]+)/);
-    assert.ok(tmuxLauncher, log);
-    await rm(tmuxLauncher[1]);
+    assert.equal(normalize(log), "herdr-app <ls>\nrepos work --no-tmux 042-implement-widget\nherdr-app <ls>\n" + launch("sp2"));
+    assert.doesNotMatch(log, /tmux (has-session|send-keys)/);
+    await rm(launcherOf(log));
 
     // With herdr-frontend selected, the same flow drives herdr-frontend's CLI.
     await rm(calls);
@@ -567,13 +461,10 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
   await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
   await executable(
     join(fakeBin, "git"),
-    "#!/bin/sh\ncase \"$*\" in\n  \"branch --show-current\") printf 'main\\n' ;;\n  \"rev-parse --abbrev-ref --symbolic-full-name @{upstream}\") printf 'origin/main\\n' ;;\n  \"rev-parse HEAD\"|\"rev-parse @{upstream}\") printf 'abc123\\n' ;;\nesac\n",
+    "#!/bin/sh\ncase \"$*\" in\n  \"branch --show-current\") printf 'main\\n' ;;\n  \"rev-parse --abbrev-ref --symbolic-full-name @{upstream}\") printf 'origin/main\\n' ;;\n  \"rev-parse HEAD\"|\"rev-parse @{upstream}\") printf 'abc123\\n' ;;\n  \"rev-parse --path-format=absolute --git-common-dir\") printf '/work/repo/.git\\n' ;;\nesac\n",
   );
   await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(sessionCreated)}\n`);
-  await executable(
-    join(fakeBin, "tmux"),
-    `#!/bin/sh\nprintf 'tmux' >> ${JSON.stringify(calls)}\nfor arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done\nprintf '\\n' >> ${JSON.stringify(calls)}\nif [ "$1" = "list-sessions" ]; then\n  if [ -f ${JSON.stringify(sessionCreated)} ]; then printf 'repo@ticket-one\\n'; fi\n  exit 0\nfi\n`,
-  );
+  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created: sessionCreated }, { calls });
 
   try {
     const result = spawnSync(
@@ -585,6 +476,7 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
+          HERDR_ENV: "1",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -607,6 +499,7 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
+          HERDR_ENV: "1",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -619,7 +512,7 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
 });
 
 test("spawn-worker delivers long context without sending it through terminal input", async () => {
-  for (const manager of ["tmux", "herdr"]) {
+  for (const input of ["argument", "stdin"] as const) {
     const { root, fakeBin } = await fixture();
     const created = join(root, "created");
     const commandFile = join(root, "command");
@@ -636,26 +529,7 @@ case "$*" in
 esac
 `);
     await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-    await executable(join(fakeBin, "tmux"), `#!/bin/sh
-if [ "$1" = has-session ]; then
-  test -f ${JSON.stringify(created)}
-elif [ "$2" = -l ]; then
-  printf '%s' "$6" > ${JSON.stringify(commandFile)}
-  exit "\${FAIL_DISPATCH:-0}"
-else
-  exit "\${FAIL_ENTER:-0}"
-fi
-`);
-    await executable(join(fakeBin, "herdr"), `#!/bin/sh
-case "$1 $2" in
-  "workspace list")
-    if [ -f ${JSON.stringify(created)} ]; then
-      echo '{"result":{"workspaces":[{"workspace_id":"w1","label":"repo@ticket-one"}]}}'
-    else echo '{"result":{"workspaces":[]}}'; fi ;;
-  "pane list") echo '{"result":{"panes":[{"workspace_id":"w1","pane_id":"w1:p1"}]}}' ;;
-  "pane run") printf '%s' "$4" > ${JSON.stringify(commandFile)}; exit "\${FAIL_DISPATCH:-0}" ;;
-esac
-`);
+    await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
     await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ "$PI_PARENT_ORCHESTRATION_SESSION_ID" = session-123 ] || exit 4
@@ -664,17 +538,17 @@ printf '%s' "$1" > ${JSON.stringify(received)}
 `);
     const env = {
       ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root,
-      PI_ORCHESTRATION_SESSION_ID: "session-123", HERDR_ENV: manager === "herdr" ? "1" : "0",
+      PI_ORCHESTRATION_SESSION_ID: "session-123", HERDR_ENV: "1",
     };
     try {
       // Exercise both context input forms. Run the terminal command only after the
       // spawner exits, as the real pane does during shell startup.
-      const result = spawnSync(spawnWorker, manager === "tmux" ? ["ticket-one", "--context", context] : ["ticket-one"], {
-        encoding: "utf8", env, input: manager === "herdr" ? context : "",
+      const result = spawnSync(spawnWorker, input === "argument" ? ["ticket-one", "--context", context] : ["ticket-one"], {
+        encoding: "utf8", env, input: input === "stdin" ? context : "",
       });
       assert.equal(result.status, 0, result.stderr);
       const command = await readFile(commandFile, "utf8");
-      assert.ok(Buffer.byteLength(command) < 1024, `${manager}: terminal command is ${Buffer.byteLength(command)} bytes`);
+      assert.ok(Buffer.byteLength(command) < 1024, `${input}: terminal command is ${Buffer.byteLength(command)} bytes`);
       assert.match(command, /^bash \/tmp\/pi-worker\.[A-Za-z0-9]+$/);
       const launcher = command.slice("bash ".length);
       assert.equal((await stat(launcher)).mode & 0o777, 0o600);
@@ -684,15 +558,12 @@ printf '%s' "$1" > ${JSON.stringify(received)}
       assert.equal(await readFile(received, "utf8"),
         "/skill:ticket-worker \n\nTicket: ticket-one\nWorker identity: repo@ticket-one\nPR base: main\n\nContext:\n" + context.trim());
 
-      for (const failure of manager === "tmux" ? ["FAIL_DISPATCH", "FAIL_ENTER"] : ["FAIL_DISPATCH"]) {
-        await rm(created);
-        const failed = spawnSync(spawnWorker, ["ticket-one"], {
-          encoding: "utf8", env: { ...env, [failure]: "7" }, input: "",
-        });
-        assert.equal(failed.status, 7, failed.stderr);
-        const failedCommand = await readFile(commandFile, "utf8");
-        await assert.rejects(stat(failedCommand.slice("bash ".length)), { code: "ENOENT" });
-      }
+      const failed = spawnSync(spawnWorker, ["ticket-one"], {
+        encoding: "utf8", env: { ...env, FAIL_DISPATCH: "7" }, input: "",
+      });
+      assert.equal(failed.status, 7, failed.stderr);
+      const failedCommand = await readFile(commandFile, "utf8");
+      await assert.rejects(stat(failedCommand.slice("bash ".length)), { code: "ENOENT" });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -718,10 +589,7 @@ esac
       join(fakeBin, "repos"),
       `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
     );
-    await executable(
-      join(fakeBin, "tmux"),
-      `#!/bin/sh\nprintf 'tmux' >> ${JSON.stringify(calls)}\nfor arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done\nprintf '\\n' >> ${JSON.stringify(calls)}\nif [ "$1" = "has-session" ]; then test -f ${JSON.stringify(sessionCreated)}; fi\n`,
-    );
+    await legacyHerdr(fakeBin, { label: "repo@fcc-1619-pod-identity", created: sessionCreated }, { calls });
 
     try {
       const task = "Make the cache server wait for its Pod Identity association.\nKeep the PR a draft.";
@@ -731,7 +599,7 @@ esac
         {
           encoding: "utf8",
           input: input === "stdin" ? `\n${task}\n` : "Piped text must be ignored.\n",
-          env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, PI_ORCHESTRATION_SESSION_ID: "session-123" },
+          env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123" },
         },
       );
 
@@ -769,16 +637,13 @@ esac
     join(fakeBin, "repos"),
     `#!/bin/sh\nprintf 'repos %s in %s\\n' "$*" "$PWD" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
   );
-  await executable(
-    join(fakeBin, "tmux"),
-    `#!/bin/sh\nprintf 'tmux' >> ${JSON.stringify(calls)}\nfor arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done\nprintf '\\n' >> ${JSON.stringify(calls)}\nif [ "$1" = "has-session" ]; then test -f ${JSON.stringify(sessionCreated)}; fi\n`,
-  );
+  await legacyHerdr(fakeBin, { label: "other-repo@fix-cache", created: sessionCreated }, { calls });
 
   try {
     const result = spawnSync(spawnWorker, ["--branch", "fix-cache", "--repo", otherRepo, "--task", "Fix the cache."], {
       encoding: "utf8",
       cwd: root,
-      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, PI_ORCHESTRATION_SESSION_ID: "session-123" },
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123" },
     });
 
     assert.equal(result.status, 0, result.stderr);
@@ -796,7 +661,7 @@ esac
 test("spawn-worker rejects invalid handoffs before calling dependencies", async () => {
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
-  for (const command of ["git", "tickets", "repos", "tmux"]) {
+  for (const command of ["git", "tickets", "repos", "herdr"]) {
     await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
   }
   const source = spawnWorker;
@@ -848,7 +713,7 @@ test("spawn-worker rejects an unpublished landing branch before creating a worke
     const { root, fakeBin } = await fixture();
     const called = join(root, "called");
     await executable(join(fakeBin, "git"), fixtureCase.git);
-    for (const command of ["tickets", "repos", "tmux"]) {
+    for (const command of ["tickets", "repos", "herdr"]) {
       await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
     }
 
@@ -879,7 +744,7 @@ test("spawn-worker rejects a detached HEAD before creating a worker", async () =
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
   await executable(join(fakeBin, "git"), "#!/bin/sh\nexit 0\n");
-  for (const command of ["tickets", "repos", "tmux"]) {
+  for (const command of ["tickets", "repos", "herdr"]) {
     await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
   }
 
@@ -900,6 +765,80 @@ test("spawn-worker rejects a detached HEAD before creating a worker", async () =
     assert.equal(result.status, 2);
     assert.match(result.stderr, /requires a named current Git branch/);
     await assert.rejects(readFile(called));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// A Herdr server that repos autostarted from an orchestrator's shell
+// restored nine saved sessions with that orchestrator's role.
+test("spawn-worker refuses a terminal outside Herdr instead of letting repos start a Herdr server", async () => {
+  const { root, fakeBin } = await fixture();
+  const called = join(root, "called");
+  await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
+  await executable(join(fakeBin, "git"), `#!/bin/sh
+case "$*" in
+  "branch --show-current") echo main ;;
+  "rev-parse --abbrev-ref --symbolic-full-name @{upstream}") echo origin/main ;;
+  *) echo abc123 ;;
+esac
+`);
+  for (const command of ["repos", "herdr", "hc", "tmux"]) {
+    await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
+  }
+
+  try {
+    for (const extra of [{}, { TMUX: "/tmp/tmux-1/default,1,0" }, { HC_TERMINAL_ID: "t4" }]) {
+      const result = spawnSync(spawnWorker, ["ticket-one"], {
+        encoding: "utf8",
+        input: "",
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_CONFIG_HOME: root, PI_ORCHESTRATION_SESSION_ID: "session-123", ...extra },
+      });
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /must run in a terminal that this computer's herdr-app window shows, or in a legacy Herdr pane/);
+      await assert.rejects(readFile(called));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("spawn-worker gives repos no orchestration role to hand on", async () => {
+  const { root, fakeBin } = await fixture();
+  const created = join(root, "created");
+  const reposEnvironment = join(root, "repos-environment");
+  const names = [
+    "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID",
+    "OPENCODE_ORCHESTRATION_SESSION_ID", "OPENCODE_PARENT_ORCHESTRATION_SESSION_ID",
+  ];
+  await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
+  await executable(join(fakeBin, "git"), `#!/bin/sh
+case "$*" in
+  "branch --show-current") echo main ;;
+  "rev-parse --abbrev-ref --symbolic-full-name @{upstream}") echo origin/main ;;
+  "rev-parse --path-format=absolute --git-common-dir") echo /work/repo/.git ;;
+  show-ref*|ls-remote*) exit 1 ;;
+  *) echo abc123 ;;
+esac
+`);
+  await executable(join(fakeBin, "repos"), `#!/bin/sh
+${names.map((name) => `printf '%s=%s\\n' ${name} "\${${name}-unset}" >> ${JSON.stringify(reposEnvironment)}`).join("\n")}
+touch ${JSON.stringify(created)}
+`);
+  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created });
+
+  try {
+    const result = spawnSync(spawnWorker, ["ticket-one"], {
+      encoding: "utf8",
+      input: "",
+      env: {
+        ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root, HERDR_ENV: "1",
+        ...Object.fromEntries(names.map((name) => [name, name === "PI_ORCHESTRATION_SESSION_ID" ? "session-123" : "inherited"])),
+        OPENCODE_ORCHESTRATION_SESSION_ID: "",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(await readFile(reposEnvironment, "utf8"), names.map((name) => `${name}=unset\n`).join(""));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -939,17 +878,14 @@ case "$*" in
 esac
 `);
     await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-    await executable(join(fakeBin, "tmux"), `#!/bin/sh
-if [ "$1" = has-session ]; then test -f ${JSON.stringify(created)}
-elif [ "$2" = -l ]; then printf '%s' "$6" > ${JSON.stringify(commandFile)}; fi
-`);
+    await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
     await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ "$#" = 3 ] && [ "$1" = --model ] || exit 5
 printf '%s\\n%s' "$2" "$3" > ${JSON.stringify(received)}
 `);
     const env = {
       ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root,
-      PI_ORCHESTRATION_SESSION_ID: "session-123", PI_CODING_AGENT_DIR: agentDir,
+      HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123", PI_CODING_AGENT_DIR: agentDir,
     };
 
     try {
@@ -996,7 +932,7 @@ test("spawn-worker rejects a model that does not name exactly one eligible model
   for (const fixtureCase of cases) {
     const { root, fakeBin } = await fixture();
     const called = join(root, "called");
-    for (const command of ["git", "tickets", "repos", "tmux"]) {
+    for (const command of ["git", "tickets", "repos", "herdr"]) {
       await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
     }
     try {
