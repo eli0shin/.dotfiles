@@ -4,5 +4,5 @@
   "tcpkeepalive": 1,
   "womp": 1,
   "ttyskeepawake": 1,
-  "displaysleep": 60
+  "displaysleep": 0
 }
