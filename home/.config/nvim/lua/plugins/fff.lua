@@ -1,6 +1,6 @@
 return {
-  'dmtrKovalenko/fff.nvim',
-  commit = '9a6d8ca',
+  'dmtrKovalenko/fff',
+  commit = 'eb58401',
   build = function()
     require('fff.download').download_or_build_binary()
   end,
