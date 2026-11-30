@@ -319,13 +319,15 @@ async function withFakeHerdrApp(tabs: unknown[], run: (calls: () => Promise<stri
   await writeFile(`${app}.json`, JSON.stringify({ spaces: [{ id: "sp1", tabs }] }));
   await writeFile(app, FAKE_HERDR_APP);
   await chmod(app, 0o755);
+  // The config home is apart from the fake CLIs: herdr-frontend is both a CLI and a config directory.
+  const configHome = join(root, "config");
   if (frontend !== "herdr-app") {
-    await mkdir(join(root, "herdr"));
-    await writeFile(join(root, "herdr", "frontend"), `${frontend}\n`);
+    await mkdir(join(configHome, "herdr-frontend"), { recursive: true });
+    await writeFile(join(configHome, "herdr-frontend", "frontend"), `${frontend}\n`);
   }
   const path = process.env.PATH, config = process.env.XDG_CONFIG_HOME;
   process.env.PATH = `${root}:${path}`;
-  process.env.XDG_CONFIG_HOME = root;
+  process.env.XDG_CONFIG_HOME = configHome;
   try {
     await run(async () => (await readFile(`${app}.calls`, "utf8").catch(() => "")).split("\n").filter(Boolean));
   } finally {
@@ -348,7 +350,7 @@ test("nameHerdrTab replaces the name of the tab holding the terminal", async () 
   });
 });
 
-test("nameHerdrTab goes through herdr-frontend when ~/.config/herdr/frontend selects it", async () => {
+test("nameHerdrTab goes through herdr-frontend when ~/.config/herdr-frontend/frontend selects it", async () => {
   await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
     await nameHerdrTab("t7", "Fix Login Redirects");
     assert.deepEqual(await calls(), [rename("tb1", "Fix Login Redirects")]);

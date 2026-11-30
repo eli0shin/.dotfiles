@@ -159,14 +159,18 @@ There is no separate default-layout setting in this version; startup reads
 
 ## Herdr app or herdr-frontend
 
-`~/.config/herdr/frontend` (`$XDG_CONFIG_HOME/herdr/frontend` when that is
-set) names the window the tools drive: `herdr-app` or `herdr-frontend`. A
-missing or unreadable file, or any other text, means `herdr-app`. Switching is
-one edit and needs no restart: each tool reads the file on every call, Pi's
-extension on every tab rename.
+`~/.config/herdr-frontend/frontend` (`$XDG_CONFIG_HOME/herdr-frontend/frontend`
+when that is set and not empty) names the window the tools drive: `herdr-app`
+or `herdr-frontend`. A missing or unreadable file, or any other text, means
+`herdr-app`. The file lives in herdr-frontend's own config directory,
+`../herdr-frontend` (with its `settings.json` and `keys.json`), which Stow links
+to `~/.config/herdr-frontend` on every Mac; it is tracked and selects
+`herdr-frontend`. Switching is one edit and needs no restart: each tool reads
+the file on every call, Pi's extension on every tab rename.
 
 ```sh
-echo herdr-frontend > ~/.config/herdr/frontend   # back: rm ~/.config/herdr/frontend
+echo herdr-app > ~/.config/herdr-frontend/frontend        # back to Herdr app
+echo herdr-frontend > ~/.config/herdr-frontend/frontend   # and to herdr-frontend
 ```
 
 `spawn-worker`, `agent-status` and Pi's `auto-session-name.ts` call the
