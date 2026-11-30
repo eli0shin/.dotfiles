@@ -88,12 +88,12 @@ const run = promisify(execFile);
 type HerdrTab = { id: string; name: string; terminals: { terminal: string; app: string | null }[] };
 
 // The window over herdr-core is Herdr app's (herdr-app), or herdr-frontend's when
-// ~/.config/herdr/frontend says so. Both CLIs take the same arguments.
+// ~/.config/herdr-frontend/frontend says so. Both CLIs take the same arguments.
 export function herdrFrontend(): "herdr-app" | "herdr-frontend" {
   const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   try {
     // ASCII whitespace only, as spawn-worker and agent-status trim (trim() also drops a BOM).
-    const selected = readFileSync(join(config, "herdr", "frontend"), "utf8").replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, "");
+    const selected = readFileSync(join(config, "herdr-frontend", "frontend"), "utf8").replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, "");
     return selected === "herdr-frontend" ? "herdr-frontend" : "herdr-app";
   } catch {
     return "herdr-app";

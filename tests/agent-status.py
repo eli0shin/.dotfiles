@@ -96,17 +96,17 @@ class AgentStatusTests(unittest.TestCase):
 
     def test_reads_the_window_of_the_selected_frontend(self):
         config = Path(self.root.name) / "xdg"
-        (config / "herdr").mkdir(parents=True)
-        (config / "herdr" / "frontend").write_text("herdr-frontend\n")
+        (config / "herdr-frontend").mkdir(parents=True)
+        (config / "herdr-frontend" / "frontend").write_text("herdr-frontend\n")
         tui, app = self.signals(XDG_CONFIG_HOME=str(config))
         self.assertEqual((app["manager"], app["terminal"], app["space_id"]), ("herdr-frontend", "t3", "sp1"))
         self.assertIn("herdr-frontend ls", self.calls.read_text())
         self.assertNotIn("herdr-app", self.calls.read_text())
 
         # Anything else, or no file, is Herdr app.
-        (config / "herdr" / "frontend").write_text("herdr-frontends\n")
+        (config / "herdr-frontend" / "frontend").write_text("herdr-frontends\n")
         self.assertEqual(self.signals(XDG_CONFIG_HOME=str(config))[1]["manager"], "herdr-app")
-        (config / "herdr" / "frontend").unlink()
+        (config / "herdr-frontend" / "frontend").unlink()
         self.assertEqual(self.signals(XDG_CONFIG_HOME=str(config))[1]["manager"], "herdr-app")
 
     def test_never_asks_hc_without_evidence_of_a_running_core(self):
@@ -133,12 +133,13 @@ class AgentStatusTests(unittest.TestCase):
         self.assertIn("| app | repo@fix | pi (this session) | — | — |", result.stdout)
 
     def test_the_table_names_herdr_frontend_rows(self):
-        (Path(self.root.name) / ".config/herdr").mkdir(parents=True)
-        (Path(self.root.name) / ".config/herdr/frontend").write_text("herdr-frontend")
+        # An empty XDG_CONFIG_HOME counts as unset: the file is read from ~/.config.
+        (Path(self.root.name) / ".config/herdr-frontend").mkdir(parents=True)
+        (Path(self.root.name) / ".config/herdr-frontend/frontend").write_text("herdr-frontend")
         result = subprocess.run(
             [sys.executable, str(SCRIPT)], capture_output=True, text=True,
             env={**self.env, "HERDR_RUNNING": "false", "SESSION": "", "HC_TERMINAL_ID": "t3",
-                 "PI_SESSION_FILE": str(self.session)},
+                 "PI_SESSION_FILE": str(self.session), "XDG_CONFIG_HOME": ""},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| frontend | repo@fix | pi (this session) | — | — |", result.stdout)

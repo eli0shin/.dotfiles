@@ -311,7 +311,7 @@ done
 printf '\\n' >> ${JSON.stringify(calls)}
 exit "\${FAIL_DISPATCH:-0}"
 `);
-  // Both frontends' CLIs: ~/.config/herdr/frontend picks the one called.
+  // Both frontends' CLIs: ~/.config/herdr-frontend/frontend picks the one called.
   for (const frontend of ["herdr-app", "herdr-frontend"]) await executable(join(fakeBin, frontend), `#!/bin/sh
 printf '%s' "\${0##*/}" >> ${JSON.stringify(calls)}
 for arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done
@@ -433,8 +433,8 @@ printf '%s' "$1" > ${JSON.stringify(received)}
     // With herdr-frontend selected, the same flow drives herdr-frontend's CLI.
     await rm(calls);
     await rm(existingSpace);
-    await import("node:fs/promises").then(({ mkdir }) => mkdir(join(root, "herdr")));
-    await writeFile(join(root, "herdr", "frontend"), "herdr-frontend\n");
+    await import("node:fs/promises").then(({ mkdir }) => mkdir(join(root, "herdr-frontend")));
+    await writeFile(join(root, "herdr-frontend", "frontend"), "herdr-frontend\n");
     const viaFrontend = spawnSync(spawnWorker, ["042-implement-widget"], { encoding: "utf8", env, input: "" });
     assert.equal(viaFrontend.status, 0, viaFrontend.stderr);
     log = await readFile(calls, "utf8");

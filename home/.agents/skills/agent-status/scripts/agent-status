@@ -7,7 +7,7 @@
 Legacy herdr (the TUI) is read when its server is running. The Herdr app is
 read when its window is open or this runs inside herdr-core; only local
 spaces are read. Neither check starts a server. The window is Herdr app's
-(herdr-app), or herdr-frontend's when ~/.config/herdr/frontend says so.
+(herdr-app), or herdr-frontend's when ~/.config/herdr-frontend/frontend says so.
 
 PR watch state is the newest `pr-watch-state` entry on the session's active
 branch, the entry the pr-watch extension restores on resume.
@@ -65,7 +65,7 @@ def herdr_agents():
 
 def herdr_frontend():
     """The CLI of the window over herdr-core: herdr-app unless the file names herdr-frontend."""
-    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "herdr", "frontend")
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "herdr-frontend", "frontend")
     try:
         with open(path) as f:
             selected = f.read().strip(" \t\r\n\f\v")

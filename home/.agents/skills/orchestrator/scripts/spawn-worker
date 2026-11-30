@@ -166,10 +166,10 @@ if [[ -n $ticket ]]; then
 fi
 
 # The window over herdr-core is Herdr app (herdr-app), or herdr-frontend when
-# ~/.config/herdr/frontend says so; missing or unreadable means herdr-app.
+# ~/.config/herdr-frontend/frontend says so; missing or unreadable means herdr-app.
 # Both CLIs take the same ls and do arguments and print the same JSON.
 frontend=herdr-app
-if [[ $(cat -- "${XDG_CONFIG_HOME:-$HOME/.config}/herdr/frontend" 2>/dev/null) =~ ^[[:space:]]*herdr-frontend[[:space:]]*$ ]]; then
+if [[ $(cat -- "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-frontend/frontend" 2>/dev/null) =~ ^[[:space:]]*herdr-frontend[[:space:]]*$ ]]; then
   frontend=herdr-frontend
 fi
 

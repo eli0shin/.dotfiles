@@ -19,6 +19,7 @@ SYMLINKS=(
     "$HOME/.config/opencode"
     "$HOME/.config/ghui"
     "$HOME/.config/review"
+    "$HOME/.config/herdr-frontend"
     "$HOME/.homebrew"
     "$HOME/.agents"
     "$HOME/.claude"
