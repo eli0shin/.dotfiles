@@ -1,8 +1,10 @@
 import { ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { Box, Container, MouseRegion, Spacer, Text, type Component } from "@earendil-works/pi-tui";
+import { displayImage } from "./display-image.ts";
 
-// Pi 1.4 tool metadata. Reuse Pi's actual images: this preserves image IDs,
-// sizing, protocol selection, non-PNG conversion, and the show-images setting.
+// Pi 1.4 tool metadata. Reuse Pi's actual images, sent at their display size:
+// this preserves sizing, protocol selection, non-PNG conversion, and the
+// show-images setting.
 export type ToolState = {
   toolName: string;
   isPartial: boolean;
@@ -115,7 +117,7 @@ export class CompactToolView extends Container {
       } else content.addChild(this.project(state.contentTextRegion));
     }
     this.children = [new Spacer(1), content];
-    for (const image of state.imageComponents ?? []) this.children.push(new Spacer(1), image);
+    for (const image of state.imageComponents ?? []) this.children.push(new Spacer(1), displayImage(image));
     return super.render(width);
   }
 }

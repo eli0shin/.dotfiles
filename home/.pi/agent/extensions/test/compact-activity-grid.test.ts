@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ToolExecutionComponent, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { Container, Image, Text, getCapabilities, getCellDimensions, setCapabilities, setCellDimensions, type TUI } from "@earendil-works/pi-tui";
+import { DisplayImage } from "../compact-activity/display-image.ts";
 import { ImageGrid } from "../compact-activity/image-grid.ts";
 import { installActivityView } from "../compact-activity/index.ts";
 
@@ -23,7 +24,11 @@ function image(color: [number, number, number], width = 2, height = 2, maxWidthC
     return new Image(Buffer.from(raw.get_bytes()).toString("base64"), "image/png", { fallbackColor: (text) => text }, { maxWidthCells });
   } finally { raw.free(); }
 }
-function rowImages(grid: ImageGrid): Image[] { return grid.children.filter((child) => child instanceof Image) as Image[]; }
+// Single images render through a display-size wrapper; these fixtures are
+// already smaller than their cells, so it shows the original itself.
+function rowImages(grid: ImageGrid): Image[] {
+  return grid.children.flatMap((child) => child instanceof DisplayImage ? [child.source] : child instanceof Image ? [child] : []);
+}
 function readPixels(image: Image) {
   const data = (image as unknown as { base64Data: string }).base64Data;
   const decoded = photon.PhotonImage.new_from_byteslice(Buffer.from(data, "base64"));
@@ -150,7 +155,9 @@ test("unknown preview components are retained in their original order", () => {
     const lines = grid.render(42);
     assert.deepEqual(rowImages(grid), [first, last]);
     assert.ok(lines.some((line) => line.includes("CUSTOM PREVIEW")));
-    assert.ok(grid.children.indexOf(separator) > grid.children.indexOf(first));
-    assert.ok(grid.children.indexOf(separator) < grid.children.indexOf(last));
+    const position = (image: Image) => grid.children.findIndex((child) =>
+      child instanceof DisplayImage && child.source === image);
+    assert.ok(grid.children.indexOf(separator) > position(first));
+    assert.ok(grid.children.indexOf(separator) < position(last));
   });
 });
