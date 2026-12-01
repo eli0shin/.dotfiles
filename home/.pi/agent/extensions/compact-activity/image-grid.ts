@@ -1,50 +1,11 @@
-import { createRequire } from "node:module";
-import { join } from "node:path";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { Container, Image, Spacer, getCapabilities, getCellDimensions, type Component } from "@earendil-works/pi-tui";
+import {
+  cellImage, decodeOriented, displayImage, encodePng, getProcessor, imageState,
+  type Dimensions, type ImageState, type PixelImage, type Processor,
+} from "./display-image.ts";
 
-type PixelImage = {
-  get_width(): number;
-  get_height(): number;
-  get_raw_pixels(): Uint8Array;
-  get_bytes(): Uint8Array;
-  free(): void;
-};
-type Photon = {
-  PhotonImage: {
-    new(pixels: Uint8Array, width: number, height: number): PixelImage;
-    new_from_byteslice(bytes: Uint8Array): PixelImage;
-  };
-  resize(image: PixelImage, width: number, height: number, filter: number): PixelImage;
-  SamplingFilter: { Lanczos3: number };
-};
-type Processor = {
-  photon: Photon;
-  orient(photon: Photon, image: PixelImage, bytes: Uint8Array): PixelImage;
-};
-let processor: Processor | null | undefined;
-function getProcessor(): Processor | undefined {
-  if (processor === undefined) {
-    try {
-      // Reuse Pi 1.4's own image dependency and orientation handling; no external
-      // programs or second image-processing dependency are needed.
-      const require = createRequire(join(getPackageDir(), "package.json"));
-      processor = { photon: require("@silvia-odwyer/photon-node"),
-        orient: require("./dist/utils/exif-orientation.js").applyExifOrientation };
-    } catch { processor = null; }
-  }
-  return processor ?? undefined;
-}
-
-// Native Pi Image metadata; original components remain untouched and are still
-// used individually when the group expands or only one image fits on a row.
-type ImageState = {
-  base64Data: string;
-  mimeType: string;
-  pngData?: string;
-  dimensions: { widthPx: number; heightPx: number };
-  options: { maxWidthCells?: number; maxHeightCells?: number };
-};
+// Original components remain untouched; they are still used, at display size,
+// individually when the group expands or only one image fits on a row.
 type Tile = { image: Image; columns: number; widthPx: number; heightPx: number };
 type Thumbnail = { key: string; pixels: Uint8Array };
 type RowCache = { key: string; images: Image[]; sheet?: Image };
@@ -54,33 +15,27 @@ export class ImageGrid extends Container {
   images: readonly Component[] = [];
   private thumbnails = new WeakMap<Image, Thumbnail>();
   private rows = new WeakMap<Image, RowCache>();
-  private orientedDimensions = new WeakMap<Image, ImageState["dimensions"]>();
+  private orientedDimensions = new WeakMap<Image, Dimensions>();
 
-  private dimensions(image: Image, state: ImageState): ImageState["dimensions"] | undefined {
+  private dimensions(image: Image, state: ImageState): Dimensions | undefined {
     if (state.mimeType !== "image/jpeg" && state.mimeType !== "image/webp") return state.dimensions;
     const cached = this.orientedDimensions.get(image);
     if (cached) return cached;
     const tools = getProcessor();
     if (!tools) return undefined;
-    let original: PixelImage | undefined;
     let oriented: PixelImage | undefined;
     try {
-      const bytes = Buffer.from(state.pngData ?? state.base64Data, "base64");
-      original = tools.photon.PhotonImage.new_from_byteslice(bytes);
-      oriented = tools.orient(tools.photon, original, bytes);
+      oriented = decodeOriented(tools, state);
       const dimensions = { widthPx: oriented.get_width(), heightPx: oriented.get_height() };
       this.orientedDimensions.set(image, dimensions);
       return dimensions;
     } catch { return undefined; }
-    finally {
-      if (oriented && oriented !== original) oriented.free();
-      original?.free();
-    }
+    finally { oriented?.free(); }
   }
 
   private tile(image: Image, available: number, cellWidth: number, cellHeight: number): Tile | undefined {
-    const state = image as unknown as ImageState;
-    if (!state.dimensions || !state.options || typeof state.base64Data !== "string") return undefined;
+    const state = imageState(image);
+    if (!state) return undefined;
     const dimensions = this.dimensions(image, state);
     if (!dimensions || dimensions.widthPx <= 0 || dimensions.heightPx <= 0) return undefined;
     const maxColumns = Math.max(1, Math.min(available, state.options.maxWidthCells ?? 60));
@@ -96,21 +51,16 @@ export class ImageGrid extends Container {
     const key = `${tile.widthPx}:${tile.heightPx}`;
     const cached = this.thumbnails.get(tile.image);
     if (cached?.key === key) return cached.pixels;
-    const state = tile.image as unknown as ImageState;
-    const bytes = Buffer.from(state.pngData ?? state.base64Data, "base64");
-    const original = tools.photon.PhotonImage.new_from_byteslice(bytes);
-    let oriented: PixelImage | undefined;
+    const oriented = decodeOriented(tools, tile.image as unknown as ImageState);
     let resized: PixelImage | undefined;
     try {
-      oriented = tools.orient(tools.photon, original, bytes);
       resized = tools.photon.resize(oriented, tile.widthPx, tile.heightPx, tools.photon.SamplingFilter.Lanczos3);
       const pixels = resized.get_raw_pixels();
       this.thumbnails.set(tile.image, { key, pixels });
       return pixels;
     } finally {
       resized?.free();
-      if (oriented && oriented !== original) oriented.free();
-      original.free();
+      oriented.free();
     }
   }
 
@@ -142,9 +92,8 @@ export class ImageGrid extends Container {
       }
       const canvas = new tools.photon.PhotonImage(pixels, widthPx, heightPx);
       try {
-        const data = Buffer.from(canvas.get_bytes()).toString("base64");
-        row.sheet = new Image(data, "image/png", { fallbackColor: (text) => text },
-          { maxWidthCells: columns, maxHeightCells: heightRows });
+        row.sheet = cellImage(encodePng(tools, canvas, widthPx, heightPx), { widthPx, heightPx },
+          columns, heightRows, { fallbackColor: (text) => text });
       } finally { canvas.free(); }
       return row.sheet;
     } catch {
@@ -168,7 +117,7 @@ export class ImageGrid extends Container {
       // remain native, instead of concatenating unsupported image sequences.
       const sheet = tiles.length > 1 ? this.sheet(tiles, cellWidth, cellHeight) : undefined;
       if (sheet) this.children.push(new Spacer(1), sheet);
-      else for (const tile of tiles) this.children.push(new Spacer(1), tile.image);
+      else for (const tile of tiles) this.children.push(new Spacer(1), displayImage(tile.image));
       tiles = [];
       used = 0;
     };
@@ -176,7 +125,7 @@ export class ImageGrid extends Container {
       const tile = image instanceof Image ? this.tile(image, available, cellWidth, cellHeight) : undefined;
       if (!tile) {
         flush();
-        this.children.push(new Spacer(1), image);
+        this.children.push(new Spacer(1), displayImage(image));
         continue;
       }
       const nextWidth = used + (tiles.length ? GAP : 0) + tile.columns;
