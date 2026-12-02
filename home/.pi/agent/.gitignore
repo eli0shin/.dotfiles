@@ -27,3 +27,6 @@ extensions/**/*-local.*
 !roles.base.json
 !roles.personal.json
 !roles.work.json
+!mcp.base.json
+!mcp.personal.json
+!mcp.work.json

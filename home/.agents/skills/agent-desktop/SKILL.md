@@ -1,6 +1,6 @@
 ---
 name: agent-desktop
-description: Automate native desktop apps through accessibility trees with agent-desktop. Use for desktop GUI tasks such as opening apps, reading UI state, clicking controls, filling fields, navigating menus, managing windows, or taking desktop screenshots. Use agent-browser for web pages and its Electron workflows for web content inside Electron apps.
+description: Automate native desktop apps through accessibility trees with agent-desktop. Use for desktop GUI tasks such as opening apps, reading UI state, clicking controls, filling fields, navigating menus, managing windows, or taking desktop screenshots. Use browse for web pages.
 allowed-tools: Bash(agent-desktop:*)
 ---
 

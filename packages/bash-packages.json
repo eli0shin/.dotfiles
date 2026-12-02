@@ -20,6 +20,11 @@
     "update": "opencode upgrade"
   },
   {
+    "command": "browse",
+    "install": "curl -fsSL https://opencode.ai/browse/install | bash -s -- --agent none --no-modify-path",
+    "update": "browse update"
+  },
+  {
     "command": "bun",
     "install": "curl -fsSL https://bun.sh/install | bash",
     "update": "bun upgrade"

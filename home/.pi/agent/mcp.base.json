@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "browse": {
+      "command": "~/.local/bin/browse",
+      "args": ["mcp"],
+      "env": {
+        "OPENCODE_BROWSER_TOOLS": "all"
+      }
+    }
+  }
+}
