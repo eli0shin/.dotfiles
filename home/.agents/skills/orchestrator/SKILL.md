@@ -117,20 +117,13 @@ Classify the event:
 
 Before review, confirm the successful checks belong to the current head. Apply the merge compatibility gate below when the PR is otherwise ready to merge.
 
-In `taskContext`, describe the worker worktree, PR, ticket, triggering CI-finished event, and relevant feedback, with this required return contract:
-
-- reviewed head commit SHA;
-- confirmation that the PR targets the landing branch;
-- ticket and contract compliance;
-- complete actionable findings and unresolved feedback;
-- required-check and generated-output verdict;
-- mergeability verdict.
+In `taskContext`, give the ticket, the PR, and the worker worktree, so the reviewer reviews the worker's change rather than your checkout.
 
 The reviewer inspects the complete diff, files, PR metadata, comments, threads, checks, and actual generated outputs. When multiple PRs become reviewable together, emit one `run_code_review` call per PR in the same response so reviews run concurrently.
 
 Reviews run on the configured review model. Pass `run_code_review`'s `model` only when the user explicitly asks for a reviewer model. When the user asks for reviews from several models, emit one call per model in the same response, and treat the PR as reviewed only when every requested review covers the current head.
 
-A review cycle is complete only when delegated evidence covers the current successfully checked head commit and every item in the return contract. If the result is incomplete, delegate a follow-up review.
+A review cycle is complete only when the review covers the current successfully checked head. If the head moved, review it again.
 
 ## Act on the review
 
@@ -138,7 +131,7 @@ Act as the final authority on review feedback. Assess delegated findings and exi
 
 - If the worker must change code, regenerate outputs, or initiate missing verification, send all accepted actionable findings in one `message-worker` message. Never request review by tagging a bot. Then yield for the worker's update.
 - If no worker action is needed but checks or another external operation are already running, yield for the next event.
-- Merge only when delegated evidence confirms the PR targets the landing branch, the reviewed head satisfies the ticket, checks passed for that head, generated changes are intentional, and actionable findings are resolved. Require current mergeability and the merge compatibility gate below before merging. Squash merge with `gh pr merge <pr> --squash --match-head-commit <reviewed-head-sha>`. A PR in a GitHub stack refuses that command: merge it with `gh api -X PUT repos/<owner>/<repo>/pulls/<pr>/merge-async -f sha=<reviewed-head-sha> -f merge_method=squash -f merge_action=direct_merge`, then read the result from `.../merge-async/<uuid>`. If the head precondition fails, fetch the current PR state and obtain a fresh review before merging.
+- Merge only when the PR targets the landing branch, checks passed for the reviewed head, the review found that head satisfies the ticket, generated changes are intentional, and actionable findings are resolved. Require current mergeability and the merge compatibility gate below before merging. Squash merge with `gh pr merge <pr> --squash --match-head-commit <reviewed-head-sha>`. A PR in a GitHub stack refuses that command: merge it with `gh api -X PUT repos/<owner>/<repo>/pulls/<pr>/merge-async -f sha=<reviewed-head-sha> -f merge_method=squash -f merge_action=direct_merge`, then read the result from `.../merge-async/<uuid>`. If the head precondition fails, fetch the current PR state and obtain a fresh review before merging.
 
 ## Merge compatibility
 

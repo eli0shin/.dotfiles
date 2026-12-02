@@ -34,12 +34,7 @@ import { presentReview } from "./code-review-ui.ts";
 import { eligibleModels, modelName, readRoles, resolveRoleModel } from "./role-models.ts";
 import type { ReviewResult } from "./types.ts";
 
-const TASK_CONTEXT_DESCRIPTION = [
-  "Context for the task that the code change must implement.",
-  "Include the original request, ticket key, requirements, acceptance criteria, and constraints when available.",
-  "This input describes the task; the reviewer determines what to inspect.",
-  "Use only known task details.",
-].join(" ");
+const TASK_CONTEXT_DESCRIPTION = "The ticket key or path for this change.";
 
 function modelDescription(): string {
   const description = [

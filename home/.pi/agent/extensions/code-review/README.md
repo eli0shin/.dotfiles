@@ -54,9 +54,8 @@ its reviewer model. The same file's `worker` role sets the model
 /code-review FCC-114: add retry limits # same review, with task context
 ```
 
-Arguments are treated as optional task context. Include the original request,
-ticket key, requirements, acceptance criteria, and constraints when available.
-The context does not select review areas or establish findings. Scoped review
+Arguments are treated as optional task context: the ticket key or path for the
+change. The context does not select review areas or establish findings. Scoped review
 arguments such as `branch <ref>` and `commit <sha>` are not currently parsed.
 
 ## Review continuation
