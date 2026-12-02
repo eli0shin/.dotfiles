@@ -107,6 +107,15 @@ export function providerExtensionPaths(
   return [path];
 }
 
+export interface StartedReview {
+  sessionId: string;
+  sessionFile?: string;
+  /** The reviewer's provider/model ID. */
+  model?: string;
+  /** Settles with the review result; never rejects. */
+  done: Promise<ReviewResult>;
+}
+
 /**
  * Run a new review or continue an existing review in an isolated, persistent
  * pi session. Review JSONL files use a dedicated directory.
@@ -116,6 +125,18 @@ export async function runReview(
   cwd: string,
   options: RunReviewOptions = {},
 ): Promise<ReviewResult> {
+  return (await startReview(prompt, cwd, options)).done;
+}
+
+/**
+ * Create the review session, then run the review without waiting for it.
+ * Setup failures, such as an unknown review session ID, reject.
+ */
+export async function startReview(
+  prompt: string,
+  cwd: string,
+  options: RunReviewOptions = {},
+): Promise<StartedReview> {
   // Isolated session: discover skills and load only the Exa extension, plus the
   // local extension that provides the model's provider when pi does not. Other user
   // extensions stay disabled so they cannot affect the review process.
@@ -148,6 +169,19 @@ export async function runReview(
     tools: REVIEW_TOOLS,
   });
 
+  return {
+    sessionId: session.sessionId,
+    sessionFile: session.sessionFile,
+    model: session.model && `${session.model.provider}/${session.model.id}`,
+    done: promptReview(session, prompt, options),
+  };
+}
+
+async function promptReview(
+  session: Awaited<ReturnType<typeof createAgentSession>>["session"],
+  prompt: string,
+  options: RunReviewOptions,
+): Promise<ReviewResult> {
   let aborted = false;
   const onAbort = () => {
     aborted = true;

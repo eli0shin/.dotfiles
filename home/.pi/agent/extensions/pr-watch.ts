@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { activeCodeReviews } from "./code-review/state.ts";
 import { orchestratorInstructions } from "./orchestrator.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
 
@@ -1531,6 +1532,9 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   async function captureWorkerSettlement(ctx: ExtensionContext, aborted: boolean): Promise<void> {
     if (!state.workerOrchestrationSessionId || !(await refreshWorkerBranch())) return;
+    // A worker waiting on a background code review has not stopped: the review's
+    // result starts its next run, and that run's settlement is reported instead.
+    if (activeCodeReviews(ctx.sessionManager.getBranch()).length > 0) return;
 
     const entry = [...ctx.sessionManager.getBranch()].reverse().find(
       (candidate) => candidate.type === "message" && candidate.message.role === "assistant",

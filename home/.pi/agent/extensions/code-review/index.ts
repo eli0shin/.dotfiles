@@ -5,9 +5,14 @@
  *   - `/code-review` slash command: runs a review subagent against the current
  *     changes, surfaces findings in a UI overlay, and ONLY sends them to the
  *     main agent if the user chooses "Send to agent".
- *   - `run_code_review` tool: starts a review and returns findings plus its
- *     persistent review session ID.
+ *   - `run_code_review` tool: starts a review and returns its persistent review
+ *     session ID. In interactive sessions the review runs in the background and
+ *     its findings arrive later as a `code-review-result` message; elsewhere the
+ *     tool waits and returns the findings.
  *   - `continue_code_review` tool: reuses that review session for a re-review.
+ *
+ * While background reviews run, the session's `code-review-state` entry lists
+ * them (PR Watch reads it) and the footer shows "reviewing".
  *
  * Reviews run on the "review" role's default model from roles.json, or the
  * caller's model without one. `run_code_review` accepts an eligible model name
@@ -18,23 +23,38 @@
  * code-review skill, and provides a review of the code changes.
  */
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { BorderedLoader } from "@earendil-works/pi-coding-agent";
+import { BorderedLoader, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   buildAdvisoryMessage,
   buildContinuedReviewPrompt,
+  buildFailureMessage,
+  buildResultMessage,
   buildReviewPrompt,
+  buildStartedMessage,
 } from "./code-review-message.ts";
-import { isReviewFailure, reviewSessionModel, runReview } from "./code-review-runner.ts";
+import { isReviewFailure, reviewSessionModel, runReview, startReview } from "./code-review-runner.ts";
 import { presentReview } from "./code-review-ui.ts";
+import { findRunningJob, jobsFor, type ReviewJob, reviewJobs, trackReviewJob } from "./review-jobs.ts";
 import { eligibleModels, modelName, readRoles, resolveRoleModel } from "./role-models.ts";
+import {
+  type ActiveReview,
+  activeCodeReviews,
+  hasDeliveredResult,
+  RESULT_TYPE,
+  type ReviewState,
+  STATE_TYPE,
+} from "./state.ts";
 import type { ReviewResult } from "./types.ts";
 
 const TASK_CONTEXT_DESCRIPTION = "The ticket key or path for this change.";
+const STATUS_KEY = "code-review";
 
 function modelDescription(): string {
   const description = [
@@ -76,7 +96,27 @@ function prepareTaskContextArguments<T>(args: unknown): T {
   return { ...rest, taskContext: focus } as T;
 }
 
+type ReviewRunner = { startReview: typeof startReview; runReview: typeof runReview };
+
+function toActiveReview({ runId, reviewSessionId, model, taskContext, startedAt }: ReviewJob): ActiveReview {
+  return {
+    runId,
+    reviewSessionId,
+    ...(model && { model }),
+    ...(taskContext && { taskContext }),
+    startedAt,
+  };
+}
+
 export default function (pi: ExtensionAPI) {
+  registerCodeReview(pi);
+}
+
+/** Registers the extension. Tests pass a runner that needs no reviewer model. */
+export function registerCodeReview(
+  pi: ExtensionAPI,
+  runner: ReviewRunner = { startReview, runReview },
+): void {
   // -------- /code-review command --------
   pi.registerCommand("code-review", {
     description: "Review the current changes; choose whether to send the findings to the agent",
@@ -99,7 +139,7 @@ export default function (pi: ExtensionAPI) {
         loader.onAbort = () => done(null);
         Promise.resolve()
           .then(() =>
-            runReview(prompt, ctx.cwd, {
+            runner.runReview(prompt, ctx.cwd, {
               signal: loader.signal,
               model: reviewModel(ctx),
               thinkingLevel: pi.getThinkingLevel(),
@@ -144,22 +184,235 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // -------- background reviews --------
+  // Interactive reviews run in the background. The tool records each one as
+  // active in this session's state; the result message, delivered when the
+  // review finishes, clears it. PR Watch reads that state.
+  let currentCtx: ExtensionContext | undefined;
+  let currentSessionId: string | undefined;
+
+  function saveState(active: ActiveReview[]): void {
+    pi.appendEntry<ReviewState>(STATE_TYPE, { active });
+  }
+
+  function updateStatus(): void {
+    if (!currentCtx || !currentSessionId) return;
+    const running = jobsFor(currentSessionId).some((job) => !job.result);
+    currentCtx.ui.setStatus(STATUS_KEY, running ? currentCtx.ui.theme.fg("warning", "reviewing") : undefined);
+  }
+
+  /** The result reached the transcript, so the review is no longer active. */
+  function settle(runId: string): void {
+    reviewJobs().jobs.delete(runId);
+    if (!currentCtx) return;
+    const active = activeCodeReviews(currentCtx.sessionManager.getBranch());
+    if (active.some((review) => review.runId === runId)) {
+      saveState(active.filter((review) => review.runId !== runId));
+    }
+  }
+
+  function deliver(job: ReviewJob, triggerTurn = true): void {
+    const result = job.result;
+    if (!currentCtx || job.ownerSessionId !== currentSessionId || !result || job.sentAt) return;
+    if (hasDeliveredResult(currentCtx.sessionManager.getBranch(), job.runId)) {
+      settle(job.runId);
+      return;
+    }
+    job.sentAt = Date.now();
+    job.queuedInRun = !currentCtx.isIdle();
+    const failed = isReviewFailure(result);
+    const content = failed
+      ? buildFailureMessage(
+          result.error || (result.aborted ? "the review was cancelled" : "no output"),
+          job.reviewSessionId,
+          job.model,
+          job.taskContext,
+        )
+      : buildResultMessage(result.output, job.reviewSessionId, result.model ?? job.model, job.taskContext);
+    pi.sendMessage(
+      {
+        customType: RESULT_TYPE,
+        content,
+        display: true,
+        details: {
+          runId: job.runId,
+          reviewSessionId: job.reviewSessionId,
+          reviewModel: result.model ?? job.model,
+          failed,
+          ...(!failed && { findings: result.output }),
+        },
+      },
+      // Wait for any running work to finish; start a turn when idle.
+      triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: false },
+    );
+  }
+
+  /**
+   * Make this branch record exactly the reviews still active in this process.
+   * That drops reviews that stopped without delivering, such as after Pi quit
+   * or crashed, and restores running reviews a /tree target branch predates.
+   * Then send finished results that have not reached the transcript and that
+   * `retry` selects.
+   */
+  function reconcile(triggerTurn: boolean, retry: (job: ReviewJob) => boolean): void {
+    if (!currentCtx || !currentSessionId) return;
+    const branch = currentCtx.sessionManager.getBranch();
+    const jobs = jobsFor(currentSessionId);
+    const desired = jobs.filter((job) => !hasDeliveredResult(branch, job.runId)).map(toActiveReview);
+    const recorded = activeCodeReviews(branch).map((review) => review.runId).sort().join("\n");
+    if (desired.map((review) => review.runId).sort().join("\n") !== recorded) saveState(desired);
+
+    for (const job of jobs) {
+      if (!job.result || (job.sentAt && !retry(job))) continue;
+      job.sentAt = undefined;
+      deliver(job, triggerTurn);
+    }
+    updateStatus();
+  }
+
+  function onFinished(job: ReviewJob): void {
+    updateStatus();
+    deliver(job);
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    currentCtx = ctx;
+    currentSessionId = ctx.sessionManager.getSessionId();
+    reviewJobs().onFinished = onFinished;
+    // Results that finished, or were sent but never arrived, while another
+    // session or extension instance was bound.
+    reconcile(true, () => true);
+  });
+
+  // The new branch can record reviews as active that no longer run.
+  pi.on("session_tree", async () => {
+    reconcile(false, () => currentCtx?.isIdle() === true);
+  });
+
+  // Escape, dequeue, and tree navigation clear Pi's queue, dropping a result
+  // queued during the run. Resend it; after an abort, add it without a turn.
+  pi.on("agent_settled", async (event) => {
+    reconcile(!event.aborted, (job) => job.queuedInRun === true);
+  });
+
+  pi.on("session_shutdown", async (event) => {
+    const registry = reviewJobs();
+    if (registry.onFinished === onFinished) registry.onFinished = undefined;
+    // Reload and session switches keep reviews running for the next instance.
+    if (event.reason === "quit") {
+      for (const job of registry.jobs.values()) job.controller.abort();
+    }
+    currentCtx = undefined;
+    currentSessionId = undefined;
+  });
+
+  pi.on("message_end", async (event) => {
+    const message = event.message as { role: string; customType?: string; details?: { runId?: unknown } };
+    if (message.role !== "custom" || message.customType !== RESULT_TYPE) return;
+    if (typeof message.details?.runId !== "string") return;
+    settle(message.details.runId);
+    updateStatus();
+  });
+
+  pi.registerMessageRenderer(RESULT_TYPE, (message, { expanded, outputPad }, theme) => {
+    const box = new Box(outputPad, 0);
+    const details = message.details as { failed?: boolean; reviewModel?: string } | undefined;
+    const label = details?.failed ? "code-review-failed" : "code-review-result";
+    const model = details?.reviewModel ? theme.fg("dim", ` · ${modelName(details.reviewModel)}`) : "";
+    box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${label}`) + model, 0, 0));
+    if (expanded) {
+      const text = typeof message.content === "string"
+        ? message.content
+        : message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+      box.addChild(new Markdown(text, 0, 0, getMarkdownTheme(), {
+        color: (text) => theme.fg("customMessageText", text),
+      }));
+    }
+    return box;
+  });
+
+  /**
+   * Start a review. Interactive sessions get a started message now and the
+   * findings later; other modes wait for the findings, because a print run
+   * exits when its turn ends.
+   */
+  async function review(
+    ctx: ExtensionContext,
+    prompt: string,
+    options: { model: ReturnType<typeof reviewModel>; taskContext?: string; sessionId?: string; signal?: AbortSignal },
+  ) {
+    const thinkingLevel = pi.getThinkingLevel();
+    if (ctx.mode !== "tui") {
+      const result = await runner.runReview(prompt, ctx.cwd, {
+        signal: options.signal,
+        model: options.model,
+        thinkingLevel,
+        sessionId: options.sessionId,
+      });
+      if (isReviewFailure(result)) {
+        throw new Error(`Review failed: ${result.error || "no output"}`);
+      }
+      return {
+        content: [{ type: "text" as const, text: buildAdvisoryMessage(result.output, result.sessionId, result.model) }],
+        details: {
+          findings: result.output,
+          reviewSessionId: result.sessionId,
+          reviewSessionFile: result.sessionFile,
+          reviewModel: result.model,
+        },
+      };
+    }
+
+    // The review outlives the tool call, so the turn's abort signal does not stop it.
+    const controller = new AbortController();
+    const started = await runner.startReview(prompt, ctx.cwd, {
+      signal: controller.signal,
+      model: options.model,
+      thinkingLevel,
+      sessionId: options.sessionId,
+    });
+    const taskContext = options.taskContext?.trim() || undefined;
+    const job: ReviewJob = {
+      runId: randomUUID(),
+      reviewSessionId: started.sessionId,
+      ...(started.model && { model: started.model }),
+      ...(taskContext && { taskContext }),
+      startedAt: Date.now(),
+      ownerSessionId: ctx.sessionManager.getSessionId(),
+      controller,
+    };
+    saveState([...activeCodeReviews(ctx.sessionManager.getBranch()), toActiveReview(job)]);
+    trackReviewJob(job, started.done);
+    updateStatus();
+    return {
+      content: [{ type: "text" as const, text: buildStartedMessage(started.sessionId, started.model, taskContext) }],
+      details: {
+        background: true,
+        reviewSessionId: started.sessionId,
+        reviewSessionFile: started.sessionFile,
+        reviewModel: started.model,
+      },
+    };
+  }
+
   // -------- run_code_review tool --------
   pi.registerTool({
     name: "run_code_review",
     label: "Run Code Review",
     description: [
-      "Run a code-review subagent against the current changes and return its findings.",
+      "Run a code-review subagent against the current changes.",
       "The subagent uses the code-review skill and provides a review of the code changes.",
+      "In interactive sessions the review runs in the background: the tool returns its review session ID at once, and the findings arrive later in a code-review-result message.",
       "Use this after completing non-trivial code changes to self-review before finishing.",
       "It reviews with the configured review model unless `model` names another eligible model.",
     ].join(" "),
-    promptSnippet: "Run a code review of the current changes and return findings",
+    promptSnippet: "Start a code review of the current changes; findings arrive later",
     promptGuidelines: [
-      "Use run_code_review after completing non-trivial code changes, before your final response, unless the change is documentation-only, trivial, or the user asked you not to.",
+      "Use run_code_review after completing non-trivial code changes, and act on its findings before your final response, unless the change is documentation-only, trivial, or the user asked you not to.",
+      "run_code_review and continue_code_review return before the review finishes; the findings arrive in a later code-review-result message. Do not wait, sleep, or poll for them; continue other work or end your turn.",
       "Treat run_code_review findings as advisory: verify each against the code and address only valid, in-scope issues.",
       "Omit run_code_review's model to use the configured review model; set it only when the user explicitly asks for a reviewer model.",
-      "For reviews from several models, call run_code_review once per model in the same response so the reviews run in parallel.",
+      "For reviews from several models, call run_code_review once per model.",
     ],
     parameters: Type.Object({
       taskContext: Type.Optional(Type.String({ description: TASK_CONTEXT_DESCRIPTION })),
@@ -170,28 +423,11 @@ export default function (pi: ExtensionAPI) {
       const model = reviewModel(ctx, params.model);
       const reviewer = model ? ` with ${model.id}` : "";
       onUpdate?.({ content: [{ type: "text", text: `Reviewing current changes${reviewer}…` }], details: {} });
-      const result = await runReview(buildReviewPrompt(params.taskContext), ctx.cwd, {
-        signal,
+      return review(ctx, buildReviewPrompt(params.taskContext), {
         model,
-        thinkingLevel: pi.getThinkingLevel(),
+        taskContext: params.taskContext,
+        signal,
       });
-      if (isReviewFailure(result)) {
-        throw new Error(`Review failed: ${result.error || "no output"}`);
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text: buildAdvisoryMessage(result.output, result.sessionId, result.model),
-          },
-        ],
-        details: {
-          findings: result.output,
-          reviewSessionId: result.sessionId,
-          reviewSessionFile: result.sessionFile,
-          reviewModel: result.model,
-        },
-      };
     },
   });
 
@@ -203,10 +439,11 @@ export default function (pi: ExtensionAPI) {
       "Continue a prior code-review subagent session to re-review current changes.",
       "Use the full review session ID returned by run_code_review.",
       "The reviewer retains its prior research, tool calls, and findings, and keeps the model it started with.",
+      "In interactive sessions the re-review runs in the background and its findings arrive later in a code-review-result message.",
     ].join(" "),
     promptSnippet: "Continue a prior code review by its full review session ID",
     promptGuidelines: [
-      "Use continue_code_review only when re-reviewing changes made in response to a prior run_code_review result.",
+      "Use continue_code_review only when re-reviewing changes made in response to a prior code review's findings.",
       "Pass the exact full review session ID returned by run_code_review; never guess or select the latest review.",
       "Treat continued review findings as advisory: verify each against the code and address only valid, in-scope issues.",
     ],
@@ -218,31 +455,19 @@ export default function (pi: ExtensionAPI) {
     }),
     prepareArguments: prepareTaskContextArguments,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      if (findRunningJob(params.reviewSessionId.trim())) {
+        throw new Error(
+          `Review ${params.reviewSessionId} is still running; its findings will arrive in a code-review-result message.`,
+        );
+      }
       onUpdate?.({ content: [{ type: "text", text: "Continuing code review…" }], details: {} });
       const stored = await reviewSessionModel(params.reviewSessionId, ctx.cwd);
-      const result = await runReview(buildContinuedReviewPrompt(params.taskContext), ctx.cwd, {
-        signal,
+      return review(ctx, buildContinuedReviewPrompt(params.taskContext), {
         model: stored ? findModel(ctx.modelRegistry, stored.provider, stored.modelId) : ctx.model,
-        thinkingLevel: pi.getThinkingLevel(),
+        taskContext: params.taskContext,
         sessionId: params.reviewSessionId,
+        signal,
       });
-      if (isReviewFailure(result)) {
-        throw new Error(`Review failed: ${result.error || "no output"}`);
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text: buildAdvisoryMessage(result.output, result.sessionId, result.model),
-          },
-        ],
-        details: {
-          findings: result.output,
-          reviewSessionId: result.sessionId,
-          reviewSessionFile: result.sessionFile,
-          reviewModel: result.model,
-        },
-      };
     },
   });
 }

@@ -9,9 +9,13 @@ Two entry points:
   overlay with **Send to agent / Save to file / Ignore**. Nothing is injected into
   the conversation unless you choose *Send to agent*.
 - **`run_code_review`** — tool the main agent can call to start a self-review.
-  The result includes the findings and a persistent review session ID.
+  In interactive Pi it returns the persistent review session ID at once and the
+  review runs in the background (see [Background reviews](#background-reviews)).
+  In print, JSON, and RPC modes it waits and returns the findings, because a
+  headless run can end before a background result arrives.
 - **`continue_code_review`** — tool the main agent can call with that exact ID to
-  re-review changes in the same reviewer conversation. It has no slash command.
+  re-review changes in the same reviewer conversation. It runs the same way as
+  `run_code_review` and has no slash command.
 
 All entry points present findings to the agent through the same advisory wrapper.
 They use isolated, persistent SDK sessions. Other user extensions stay disabled;
@@ -58,9 +62,42 @@ Arguments are treated as optional task context: the ticket key or path for the
 change. The context does not select review areas or establish findings. Scoped review
 arguments such as `branch <ref>` and `commit <sha>` are not currently parsed.
 
+## Background reviews
+
+A tool-started review no longer blocks the session: an orchestrator can take new
+requests and PR Watch events while reviews run. When a review finishes, its
+findings (or its failure) arrive as a `code-review-result` message that starts a
+turn if the agent is idle, or follows the current run if it is busy. The message
+names the review session ID, reviewer model, and task context, so parallel
+reviews stay distinguishable. It renders as a collapsed `▸ code-review-result`
+(or `▸ code-review-failed`) row; `Ctrl+O` shows the full text.
+
+While any review the session started is running, the footer shows `reviewing`
+in the warning color.
+
+The session's `code-review-state` custom entry lists its active reviews: a
+review is added when the tool starts it and removed when its result message
+reaches the transcript. PR Watch reads this state (`activeCodeReviews` in
+`state.ts`) and does not report a worker's settlement while a review is active,
+so a worker that ends its turn to wait for a review does not look stopped to its
+orchestrator. The run started by the review result settles and reports normally.
+
+Reviews run in the Pi process and survive `/reload` and session switches; a
+review that finishes while its session is not active is delivered when that
+session starts again in the same process. Escape, dequeue, and `/tree` clear
+Pi's message queue, so a result queued behind a running turn can be dropped; it
+is resent when that run settles, and after Escape it is added to the transcript
+without starting a turn. Quitting Pi aborts running reviews. On session start
+and tree navigation, the branch's state is reset to the reviews still running in
+this process: a review that stopped without delivering (after a quit or crash)
+is cleared so it cannot suppress settlements, and a running review that a `/tree`
+target predates is restored.
+There is no cancel command, and the turn's Escape does not stop a background
+review. `continue_code_review` rejects a review session that is still running.
+
 ## Review continuation
 
-`run_code_review` returns a full review session ID. To re-review fixes, call
+`run_code_review` returns a full review session ID, and its result message repeats it. To re-review fixes, call
 `continue_code_review` with that exact ID. The continued reviewer retains its
 prior prompt, research, tool calls, and findings. The continuation prompt tells
 it to retract prior findings when new evidence shows that they were false or out
@@ -75,7 +112,9 @@ an overlay with the markdown-rendered findings and the action choices.
 
 ## Files
 
-- `index.ts` — command + tool registration and orchestration
+- `index.ts` — command + tool registration, background delivery, and footer status
+- `review-jobs.ts` — process-wide registry of running background reviews
+- `state.ts` — the `code-review-state` entry and `code-review-result` message types; PR Watch imports `activeCodeReviews`
 - `code-review-runner.ts` — creates the isolated SDK session, streams output, and reports failures
 - `code-review-message.ts` — builds the review task prompt and the advisory message
 - `code-review-ui.ts` — the overlay and in-progress widget

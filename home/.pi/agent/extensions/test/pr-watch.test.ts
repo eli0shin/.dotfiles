@@ -1339,6 +1339,50 @@ for (const stopReason of ["toolUse", "length", "deferred", "pending"] as const) 
   });
 }
 
+test("associated workers do not publish a settlement while a background code review is active", async () => {
+  const harness = createHarness();
+  const original = process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+  process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = "session-123";
+  harness.setCurrentBranch("009-worker-recovery");
+  const waiting = {
+    type: "message",
+    id: "assistant-waiting",
+    message: { role: "assistant", content: [{ type: "text", text: "Waiting for the review." }], stopReason: "stop" },
+  };
+  const review = { runId: "run-1", reviewSessionId: "review-1", startedAt: 1 };
+
+  try {
+    harness.setBranchEntries([
+      { type: "custom", id: "state-1", customType: "code-review-state", data: { active: [review] } },
+      waiting,
+    ]);
+    await harness.startSession();
+    await harness.settleAgent();
+    assert.equal((await harness.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+
+    // The result message cleared the review; the run it started settles normally.
+    harness.setBranchEntries([
+      { type: "custom", id: "state-1", customType: "code-review-state", data: { active: [review] } },
+      waiting,
+      { type: "custom", id: "state-2", customType: "code-review-state", data: { active: [] } },
+      {
+        type: "message",
+        id: "assistant-done",
+        message: { role: "assistant", content: [{ type: "text", text: "Review addressed." }], stopReason: "stop" },
+      },
+    ]);
+    await harness.settleAgent();
+    assert.deepEqual(
+      (await harness.readWorkerSnapshot("session-123", "worker-session")).latestSettlement,
+      { assistantEntryId: "assistant-done", response: "Review addressed.", hadWatchedPr: false },
+    );
+  } finally {
+    await harness.shutdown();
+    if (original === undefined) delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+    else process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = original;
+  }
+});
+
 test("orchestration delivers each latest no-PR settlement once and suppresses watched-PR settlements", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;

@@ -42,6 +42,48 @@ export function buildContinuedReviewPrompt(taskContext?: string): string {
   return appendTaskContext(CONTINUATION_PROMPT, taskContext);
 }
 
+function reviewIdentity(sessionId: string, model?: string, taskContext?: string): string[] {
+  const context = taskContext?.trim();
+  return [
+    `Review session ID: ${sessionId}`,
+    ...(model ? [`Reviewer model: ${model}`] : []),
+    ...(context ? [`Task context: ${context}`] : []),
+  ];
+}
+
+/** Tool result for a review that continues in the background. */
+export function buildStartedMessage(sessionId: string, model?: string, taskContext?: string): string {
+  return [
+    "The code review is running in the background.",
+    ...reviewIdentity(sessionId, model, taskContext),
+    "",
+    "Its findings arrive later in a code-review-result message, which starts a new turn if you are idle.",
+    "Do not wait, sleep, or poll for them. Continue with other work, or end your turn if you have none.",
+    "Do not treat the change as reviewed, or report it as reviewed, until the findings arrive.",
+  ].join("\n");
+}
+
+/** Message that delivers a finished background review to the agent. */
+export function buildResultMessage(findings: string, sessionId: string, model?: string, taskContext?: string): string {
+  const context = taskContext?.trim();
+  return [
+    "A background code review you started has finished.",
+    ...(context ? [`Task context: ${context}`] : []),
+    "",
+    buildAdvisoryMessage(findings, sessionId, model),
+  ].join("\n");
+}
+
+/** Message that reports a background review that failed or stopped. */
+export function buildFailureMessage(error: string, sessionId: string, model?: string, taskContext?: string): string {
+  return [
+    `A background code review you started failed: ${error}`,
+    ...reviewIdentity(sessionId, model, taskContext),
+    "",
+    "It produced no findings. Start a new review with run_code_review if one is still needed.",
+  ].join("\n");
+}
+
 /** Wrap the findings as an advisory user message for the main agent. */
 export function buildAdvisoryMessage(findings: string, sessionId?: string, model?: string): string {
   return [
