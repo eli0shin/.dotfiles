@@ -37,13 +37,28 @@ printf '%s\n' "<message>" | ~/.agents/skills/orchestrator/scripts/message-worker
 
 Pass `--repo <path>` before the ticket name when workers in different repos share a branch name. The worker receives the message as steering once its in-progress tool calls finish, or as a new turn if it is idle. For feedback that is already on the PR, refer to the comment or review by ID or URL and add only the context the worker needs. Do not copy the feedback into a new PR comment.
 
+## Judge worker reports
+
+A `<worker-message>` carries a worker's `ask_orchestrator` request or its reply to your message. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user: a decision only they can make, a review finding the worker declined, work it left undone. Never settle a user decision yourself, and never let one drop.
+
 ## Establish the run
 
 Read the harness orchestration session ID before doing anything else: `PI_ORCHESTRATION_SESSION_ID` in Pi or `OPENCODE_ORCHESTRATION_SESSION_ID` in OpenCode. Stop clearly if it is absent. The landing branch is the branch checked out in the current directory, or, for a worker in another repo, in the checkout passed with `--repo`. Stop if HEAD is detached and never switch branches. Worker branches stack on their repo's landing branch and worker PRs target it. The user chooses the effort to orchestrate; do not impose a parent or map scope they did not request.
 
 Read repository instructions and the configured tracker instructions, then update each landing branch you spawn onto with a fast-forward-only pull. Before spawning, require it to track a same-named remote branch at exactly the same commit so every PR has a published base. Use the Tickets CLI with concise human-readable output to inspect tickets, assignment, blockers, and status. Never request JSON from Tickets. Use `tickets --help` when command syntax is uncertain.
 
-This step is complete when the requested effort and its executable frontier are known.
+This step is complete when the requested effort, its map ticket, and its executable frontier are known.
+
+## Keep the map
+
+Orchestration is also design: you and the user keep deciding as the work runs. Compaction keeps only a summary of the conversation, so the effort's **map ticket** is where every decision lives. Read the `tickets` skill before creating or editing tickets.
+
+- **Find or create the map:** a container ticket in the repository's Tickets project, tagged `wayfinder-map`, with `Destination`, `Rules every worker follows`, `Decisions so far`, `Not yet specified`, and `Out of scope` sections. Every executable ticket in the effort is its child (`Parent:`).
+- **After each compaction,** write every decision the checkpoint marks `(not in map)` into the map before anything else, then reread the map. The checkpoint names the session transcript; search it for the user's exact words before acting on a decision the checkpoint doesn't quote.
+- **Write decisions down as they are made:** when the user decides something or states ground truth, record it in the map (or in the ticket it governs) in the user's terms before acting on it. Recorded ground truth is settled; never reopen it.
+- **Tickets carry only the user's decisions:** each ticket states what to build and points at the map section it implements.
+- **Guards must be well-founded:** within the scope the user set, a guard, fallback, or constraint the user did not state, whether yours, a worker's, or a reviewer's, needs a clear reason to exist: a recorded decision, a documented contract, or a failure that has actually happened. Lean toward denying it. Accept one that points clearly to such a reason and cite the reason in its ticket; bring anything less clear to the user before it reaches a ticket or a worker. Scope changes always go to the user.
+- **Every plan step is a ticket before its worker starts,** so the frontier shows what is still unbuilt.
 
 ## Advance the frontier
 
@@ -53,8 +68,8 @@ Start all independent frontier tickets without waiting between them. Invoke the 
 
 ```bash
 ~/.agents/skills/orchestrator/scripts/spawn-worker <ticket-name>
-~/.agents/skills/orchestrator/scripts/spawn-worker <ticket-name> --context "Use the accepted A design, not the later draft."
-printf '%s\n' "Use the accepted A design, not the later draft." | ~/.agents/skills/orchestrator/scripts/spawn-worker <ticket-name>
+~/.agents/skills/orchestrator/scripts/spawn-worker <ticket-name> --context "Restarted after a crash; the branch already has the schema commit."
+printf '%s\n' "Restarted after a crash; the branch already has the schema commit." | ~/.agents/skills/orchestrator/scripts/spawn-worker <ticket-name>
 ~/.agents/skills/orchestrator/scripts/spawn-worker --repo ~/code/<other-repo> --branch <branch-name> --task "<task>"
 ```
 
@@ -64,7 +79,7 @@ A worker runs the configured worker model. Pass `--model <name>` before the tick
 
 **Ticket first; context is steering only.** Default to the ticket-name-only command. The script invokes `/skill:ticket-worker` and supplies the ticket, worker identity, and PR base. The worker already has its prompt, skill, and repository instructions; those sources define how it works.
 
-Add context only for a task-specific decision or constraint absent from the ticket. Use one or two short sentences. If the ticket is outside the worker checkout, give its exact path as a reference, not a tracker tutorial. Leave context empty when the ticket is sufficient. Do not repeat the ticket, worker duties, or workflow instructions for claiming, worktrees, tests, review, commits, PRs, or waiting for feedback.
+Add context only for steering that belongs to this one dispatch, such as why a worker is restarting. A decision or constraint absent from the ticket goes into the ticket or the map first. Use one or two short sentences. If the ticket is outside the worker checkout, give its exact path as a reference, not a tracker tutorial. Leave context empty when the ticket is sufficient. Do not repeat the ticket, worker duties, or workflow instructions for claiming, worktrees, tests, review, commits, PRs, or waiting for feedback.
 
 `--context` accepts quoted text; when it is omitted, the script reads piped stdin if present. The script keeps the prompt out of terminal input so context length does not cause terminal truncation; this is not a reason to send more instructions.
 
@@ -72,14 +87,16 @@ Do not claim worker tickets; the worker skill owns that step. This step is compl
 
 ## Spawn a task worker
 
-When the user asks for work that has no ticket, spawn a task worker on a new branch named for the work:
+Work belongs in tickets. When the user asks for work no ticket covers, create its ticket under the effort's map and spawn by ticket name. A task worker is the rare exception: a one-off with nothing to carry forward, such as a research question or a throwaway investigation outside any effort. Plan decisions and constraints never travel in `--task` or `--context`; they go in the ticket, where the reviewer and recovery can read them.
+
+For such a one-off, spawn a task worker on a new branch named for the work:
 
 ```bash
 ~/.agents/skills/orchestrator/scripts/spawn-worker --branch <branch-name> --task "<task>"
 printf '%s\n' "<task>" | ~/.agents/skills/orchestrator/scripts/spawn-worker --branch <branch-name>
 ```
 
-The task is the worker's whole assignment, standing in for a ticket: state the goal and the decisions and constraints settled with the user. The worker already has its skill and repository instructions, so the task carries no workflow. A task PR follows the same dispatch, review, and merge flow as a ticket PR; use the branch name wherever this skill says `<ticket-name>`.
+The task is the one-off's whole assignment: state its goal and whatever the user settled for it. The worker already has its skill and repository instructions, so the task carries no workflow. A task PR follows the same dispatch, review, and merge flow as a ticket PR; use the branch name wherever this skill says `<ticket-name>`.
 
 ## Report PR status
 
@@ -117,7 +134,7 @@ A review cycle is complete only when delegated evidence covers the current succe
 
 ## Act on the review
 
-Act as the final authority on review feedback. Assess delegated findings and existing PR feedback against the ticket, ADRs, designs, and repository contracts using the returned evidence and allowed PR context; do not pass through feedback that conflicts with those sources. Derive the next action from the evidence rather than asking the reviewer for a routing label.
+Act as the final authority on review feedback. Assess delegated findings and existing PR feedback against the map, the ticket, ADRs, designs, and repository contracts using the returned evidence and allowed PR context; do not pass through feedback that conflicts with those sources. Hold every finding that would add a guard, fallback, or constraint to the map's rule on guards. A finding that changes the plan goes to the user before any worker. Derive the next action from the evidence rather than asking the reviewer for a routing label. When the user says they left review comments, read the `review-comments` skill to find them.
 
 - If the worker must change code, regenerate outputs, or initiate missing verification, send all accepted actionable findings in one `message-worker` message. Never request review by tagging a bot. Then yield for the worker's update.
 - If no worker action is needed but checks or another external operation are already running, yield for the next event.
@@ -161,7 +178,7 @@ When worker PRs stack on each other, the stack moves as one unit. Whenever its b
 
 Never use `repos rebase --only` in a stack. Rebasing one branch at a time turns one base change into a waterfall of rebases that can take more than a day to settle.
 
-Link a new stacked PR into its GitHub stack by number as soon as it opens: `gh stack link <stack-number> <pr>`. A PR number pushes nothing, so it's safe while workers are mid-change.
+Read the `stacked-prs` skill before stacking one worker's branch on another's. Link a new stacked PR into its GitHub stack by number as soon as it opens: `gh stack link <stack-number> <pr>`. A PR number pushes nothing, so it's safe while workers are mid-change.
 
 ## Resolve a merge
 

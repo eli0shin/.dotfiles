@@ -515,6 +515,7 @@ function createHarness(options: {
       response: string;
       hadWatchedPr: boolean;
     },
+    replies?: Array<{ assistantEntryId: string; response: string; hadWatchedPr?: boolean }>,
   ): Promise<string> {
     const directory = join(stateRoot, encodeURIComponent(orchestrationId));
     await mkdir(directory, { recursive: true });
@@ -536,6 +537,7 @@ function createHarness(options: {
           branch: settlement?.branch ?? `branch-${workerSessionId}`,
           gitCommonDir: "/work/repos/.git",
           watchedPrs,
+          ...(replies && { replies: replies.map((reply) => ({ hadWatchedPr: true, ...reply })) }),
           ...(settlement
             ? {
                 latestSettlement: {
@@ -1379,11 +1381,105 @@ test("orchestration delivers each latest no-PR settlement once and suppresses wa
     });
     await harness.runPoll();
     assert.equal(harness.sentMessages.length, 2);
+
+    // A reply to the orchestrator arrives even with a PR, and a later CI
+    // settlement in the same snapshot does not replace it.
+    await harness.writeWorkerSnapshot("session-123", "worker-session", [104], {
+      branch: "009-worker-recovery",
+      assistantEntryId: "assistant-five",
+      response: "Fixed the failing check.",
+      hadWatchedPr: true,
+    }, [
+      { assistantEntryId: "assistant-four", response: "Decision for you: keep the empty-ID refusal?" },
+      { assistantEntryId: "assistant-six", response: "Decision for you: rename the column?" },
+    ]);
+    await harness.runPoll();
+    assert.equal(harness.sentMessages.length, 3);
+    assert.match(harness.sentMessages[2] ?? "", /rename the column\?/);
+    assert.match(
+      harness.sentMessages[2] ?? "",
+      /worker 009-worker-recovery replied to your message:\nRepository: \/work\/repos\/\.git\n\nDecision for you: keep the empty-ID refusal\?/,
+    );
+    assert.doesNotMatch(harness.sentMessages[2] ?? "", /Fixed the failing check/);
+    assert.deepEqual(harness.sentMessageDetails[2], { label: "worker-message" });
+    await harness.runPoll();
+    assert.equal(harness.sentMessages.length, 3);
   } finally {
     await harness.shutdown();
     if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
     else process.env.PI_ORCHESTRATION_SESSION_ID = original;
   }
+});
+
+test("a worker with a PR publishes its reply to an orchestrator message apart from later settlements", async () => {
+  await withWorker(async (harness) => {
+    await harness.activate(104);
+    // Pi persists a delivered message only after the run's first turn_start.
+    harness.setMessageDelivery(false);
+    const queued = runMessageWorker(["ticket-one", "Address review 77 on the retry loop."]);
+    assert.equal(queued.status, 0, queued.stderr);
+    await harness.runInboxPoll();
+    assert.equal(harness.sentMessages.length, 1);
+    const delivered = { type: "custom_message", customType: "pr-watch-harness", content: harness.sentMessages[0], display: true };
+    const assistant = (id: string, text: string) =>
+      ({ type: "message", id, message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+
+    harness.setBranchEntries([delivered, assistant("assistant-reply", "Fixed the loop. Decision for you: drop the retry cap?")]);
+    await harness.settleAgent();
+    const reply = { assistantEntryId: "assistant-reply", response: "Fixed the loop. Decision for you: drop the retry cap?", hadWatchedPr: true };
+    let snapshot = await harness.readWorkerSnapshot("session-123", "worker-session");
+    assert.deepEqual(snapshot.replies, [reply]);
+
+    // A later run, such as a CI repair, answers no orchestrator message.
+    harness.setBranchEntries([delivered, assistant("assistant-ci", "Fixed the failing check.")]);
+    await harness.settleAgent();
+    snapshot = await harness.readWorkerSnapshot("session-123", "worker-session");
+    assert.equal(snapshot.latestSettlement.assistantEntryId, "assistant-ci");
+    assert.deepEqual(snapshot.replies, [reply]);
+
+    // A second reply joins the first rather than replacing it.
+    const followUp = runMessageWorker(["ticket-one", "Keep the cap at three."]);
+    assert.equal(followUp.status, 0, followUp.stderr);
+    await harness.runInboxPoll();
+    const second = { type: "custom_message", customType: "pr-watch-harness", content: harness.sentMessages.at(-1), display: true };
+    harness.setBranchEntries([delivered, second, assistant("assistant-second", "Kept it at three.")]);
+    await harness.settleAgent();
+    snapshot = await harness.readWorkerSnapshot("session-123", "worker-session");
+    assert.deepEqual(snapshot.replies, [reply, { assistantEntryId: "assistant-second", response: "Kept it at three.", hadWatchedPr: true }]);
+  });
+});
+
+test("orchestration delivers every reply from a worker without a PR once", async () => {
+  await withOrchestrator(async (parent) => {
+    const second = { assistantEntryId: "assistant-two", response: "Second answer.", hadWatchedPr: false };
+    await parent.writeWorkerSnapshot("session-123", "worker-session", [], { branch: "009-worker-recovery", ...second }, [
+      { assistantEntryId: "assistant-one", response: "First answer.", hadWatchedPr: false },
+      second,
+    ]);
+    await parent.runPoll();
+    assert.equal(parent.sentMessages.length, 1);
+    assert.match(parent.sentMessages[0] ?? "", /replied to your message:[\s\S]*First answer\.[\s\S]*replied to your message:[\s\S]*Second answer\./);
+    assert.doesNotMatch(parent.sentMessages[0] ?? "", /stopped without opening a pr/);
+    await parent.runPoll();
+    assert.equal(parent.sentMessages.length, 1);
+  });
+});
+
+test("a busy orchestrator keeps a queued reply after newer replies push it out of the snapshot", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.startAgent();
+    const reply = (n: number) => ({ assistantEntryId: `assistant-${n}`, response: `Answer ${n}.` });
+    await parent.writeWorkerSnapshot("session-123", "worker-session", [104], undefined, [reply(1)]);
+    await parent.runPoll();
+    await parent.writeWorkerSnapshot("session-123", "worker-session", [104], undefined, [2, 3, 4, 5, 6].map(reply));
+    await parent.runPoll();
+    assert.equal(parent.sentMessages.length, 0);
+
+    parent.setIdle(true);
+    await parent.settleAgent();
+    assert.equal(parent.sentMessages.length, 1);
+    for (const n of [1, 2, 3, 4, 5, 6]) assert.match(parent.sentMessages[0] ?? "", new RegExp(`Answer ${n}\\.`));
+  });
 });
 
 test("resolved worker settlements stay deduplicated after orchestration resume", async () => {

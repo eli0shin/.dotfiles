@@ -78,6 +78,9 @@ type PendingWorkerSettlement = {
   branch: string;
   response: string;
   kind?: "quota-paused" | "quota-resumed";
+  // A reply to an orchestrator message from a worker that has a PR.
+  reply?: true;
+  gitCommonDir?: string;
 };
 
 type CoordinationMessage = {
@@ -116,6 +119,10 @@ type WorkerWatchSnapshot = {
   gitCommonDir?: string;
   watchedPrs: Array<Pick<WatchedPr, "repo" | "number" | "url">>;
   latestSettlement?: WorkerSettlement;
+  // The worker's recent replies to orchestrator messages, oldest first. Kept
+  // apart from latestSettlement so a later run cannot replace an undelivered
+  // reply; the parent delivers each assistant entry once.
+  replies?: WorkerSettlement[];
   quotaWait?: { failureId: string; dueAt: number };
   quotaContinuationId?: string;
 };
@@ -136,6 +143,9 @@ type WatchState = {
   workerOrchestrationSessionId?: string;
   workerBranch?: string;
   latestWorkerSettlement?: WorkerSettlement;
+  // A worker received an orchestrator message that no settlement has answered yet.
+  orchestratorMessageUnanswered?: boolean;
+  workerReplies?: WorkerSettlement[];
   pendingMessages?: CoordinationMessage[];
   deliveredMessageIds?: string[];
   pendingSteers?: PendingSteer[];
@@ -242,6 +252,8 @@ type ShaSyncResult = {
 };
 
 const CUSTOM_STATE = "pr-watch-state";
+// Replies a worker keeps publishing until newer ones displace them.
+const MAX_WORKER_REPLIES = 5;
 const NOTIFICATION_TYPE = "pr-watch-harness";
 // Coordination tools shown only to the session role that can use them.
 const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator"];
@@ -642,6 +654,7 @@ function isWorkerWatchSnapshot(value: unknown): value is WorkerWatchSnapshot {
     Boolean(value.branch) &&
     (value.gitCommonDir === undefined || typeof value.gitCommonDir === "string") &&
     (value.latestSettlement === undefined || isWorkerSettlement(value.latestSettlement)) &&
+    (value.replies === undefined || (Array.isArray(value.replies) && value.replies.every(isWorkerSettlement))) &&
     (value.quotaContinuationId === undefined || typeof value.quotaContinuationId === "string") &&
     (value.quotaWait === undefined || (isObject(value.quotaWait) && typeof value.quotaWait.failureId === "string" &&
       typeof value.quotaWait.dueAt === "number" && Number.isSafeInteger(value.quotaWait.dueAt) &&
@@ -1433,7 +1446,9 @@ export default function prWatch(pi: ExtensionAPI): void {
       const superseded = settlement?.pausedForQuota &&
         (!ctx.isIdle() || settlement.assistantEntryId === continuation?.failureId);
       const latestSettlement = quotaWait || superseded ? undefined : settlement;
-      const fingerprint = JSON.stringify([membershipFingerprint(), latestSettlement?.assistantEntryId, quotaWait?.failureId, continuation?.id]);
+      const fingerprint = JSON.stringify([
+        membershipFingerprint(), latestSettlement?.assistantEntryId, state.workerReplies?.at(-1)?.assistantEntryId, quotaWait?.failureId, continuation?.id,
+      ]);
       if (!force && fingerprint === lastPublishedMembership) return;
 
       const workerSessionId = ctx.sessionManager.getSessionId();
@@ -1457,6 +1472,7 @@ export default function prWatch(pi: ExtensionAPI): void {
           url: pr.url,
         })),
         latestSettlement,
+        replies: state.workerReplies,
         quotaWait: quotaWait && { failureId: quotaWait.failureId, dueAt: quotaWait.dueAt },
         quotaContinuationId: continuation?.id,
       };
@@ -1527,12 +1543,19 @@ export default function prWatch(pi: ExtensionAPI): void {
       entry.message.errorMessage?.trim() ||
       `Assistant stopped with reason: ${entry.message.stopReason}.`;
 
-    state.latestWorkerSettlement = {
+    const pausedForQuota = !aborted && Boolean(pendingQuotaWait(ctx));
+    const settlement: WorkerSettlement = {
       assistantEntryId: entry.id,
       response,
       hadWatchedPr: state.watchedPrs.length > 0,
-      ...(!aborted && pendingQuotaWait(ctx) && { pausedForQuota: true }),
+      ...(pausedForQuota && { pausedForQuota: true }),
     };
+    state.latestWorkerSettlement = settlement;
+    // A quota pause is not published, so the resumed run's settlement answers instead.
+    if (state.orchestratorMessageUnanswered && !pausedForQuota) {
+      state.workerReplies = [...(state.workerReplies ?? []), settlement].slice(-MAX_WORKER_REPLIES);
+      state.orchestratorMessageUnanswered = undefined;
+    }
     save();
   }
 
@@ -1646,7 +1669,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const resolved = new Set(state.resolvedWorkerSettlementIds ?? []);
 
     for (const [workerSessionId, snapshot] of Object.entries(snapshots)) {
-      const { branch, latestSettlement, quotaWait, quotaContinuationId } = snapshot;
+      const { branch, gitCommonDir, latestSettlement, replies, quotaWait, quotaContinuationId } = snapshot;
       const notices: PendingWorkerSettlement[] = [];
       if (quotaContinuationId) notices.push({
         workerSessionId, branch, assistantEntryId: `quota-resumed:${quotaContinuationId}`, kind: "quota-resumed",
@@ -1656,13 +1679,20 @@ export default function prWatch(pi: ExtensionAPI): void {
         workerSessionId, branch, assistantEntryId: `quota-paused:${quotaWait.failureId}`, kind: "quota-paused",
         response: `Worker ${branch} is paused at its Claude usage limit and scheduled to resume at ${new Date(quotaWait.dueAt).toISOString()}. Do not restart it.`,
       });
-      else if (latestSettlement && !latestSettlement.hadWatchedPr) notices.push({
+      else if (latestSettlement && !latestSettlement.hadWatchedPr &&
+        !replies?.some((reply) => reply.assistantEntryId === latestSettlement.assistantEntryId)) notices.push({
         workerSessionId, branch, assistantEntryId: latestSettlement.assistantEntryId, response: latestSettlement.response,
       });
+      for (const reply of replies ?? []) notices.push({
+        workerSessionId, branch, assistantEntryId: reply.assistantEntryId, response: reply.response, reply: true,
+        ...(gitCommonDir && { gitCommonDir }),
+      });
 
+      // Status notices are latest-only; a queued reply stays until delivered,
+      // even after newer replies push it out of the worker's snapshot.
       const currentIds = new Set(notices.map(workerSettlementIdentity));
       state.pendingWorkerSettlements = state.pendingWorkerSettlements.filter(
-        (pending) => pending.workerSessionId !== workerSessionId || currentIds.has(workerSettlementIdentity(pending)),
+        (pending) => pending.workerSessionId !== workerSessionId || pending.reply || currentIds.has(workerSettlementIdentity(pending)),
       );
       const queued = new Set(state.pendingWorkerSettlements.map(workerSettlementIdentity));
       state.pendingWorkerSettlements.push(...notices.filter((notice) => {
@@ -2613,6 +2643,10 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   function buildWorkerSettlementMessage(settlement: PendingWorkerSettlement): string {
     if (settlement.kind) return settlement.response;
+    if (settlement.reply) {
+      const repository = settlement.gitCommonDir ? `\nRepository: ${settlement.gitCommonDir}` : "";
+      return `worker ${settlement.branch} replied to your message:${repository}\n\n${settlement.response}`;
+    }
     return `worker ${settlement.branch} stopped without opening a pr and responded with the following message:\n\n${settlement.response}`;
   }
 
@@ -2848,6 +2882,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   function markMessagesDelivered(ids: Set<string>): void {
+    if (state.workerOrchestrationSessionId && (state.pendingMessages ?? []).some((message) => ids.has(message.id) && !message.worker)) {
+      state.orchestratorMessageUnanswered = true;
+    }
     state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !ids.has(message.id));
     state.deliveredMessageIds = [
       ...new Set([...(state.deliveredMessageIds ?? []), ...ids]),
@@ -3386,6 +3423,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   pi.on("agent_settled", async (event, ctx) => {
     agentRunning = false;
     reconcileSteers(ctx, true);
+    // Pi persists a delivered message after the run's first turn_start, so a
+    // one-turn reply is acknowledged here, before its settlement is captured.
+    reconcileDelivery(ctx);
     if (state.workerOrchestrationSessionId) {
       await discoverWorkerPr(ctx);
       await captureWorkerSettlement(ctx, event.aborted);
@@ -3629,9 +3669,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ask_orchestrator",
     label: "Ask orchestrator",
-    description: "Request the orchestrator's help resolving a blocker or making a decision needed to advance the assigned work. State the help needed and include relevant evidence and attempted remedies. Worker sessions only; sender identity and parent are supplied by the harness.",
+    description: "Send the orchestrator anything it must act on or take to the user: a decision you need, a blocker, a review finding you declined, or work you left undone. Once you have a PR, your final reply reaches the orchestrator only when it answers an orchestrator message; everything else goes through this tool. State what you need and include evidence, attempted remedies, and your recommendation. Worker sessions only; sender identity and parent are supplied by the harness.",
     parameters: Type.Object({
-      request: Type.String({ minLength: 1, maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "The specific help, decision, or intervention you need" }),
+      request: Type.String({ minLength: 1, maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "The decision, help, or report the orchestrator must act on" }),
       context: Type.Optional(Type.String({ maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "Relevant evidence, attempted remedies, alternatives, and your recommendation" })),
     }),
     executionMode: "sequential",

@@ -22,4 +22,6 @@ Do not merge the PR or resolve the ticket; the orchestrator owns that.
 
 Work autonomously within the accepted ticket and repository contracts. Use `ask_orchestrator` when you need help resolving a blocker or making a decision, including checks that remain failing after investigation and attempted repairs. Ask once; follow up when new evidence materially changes the request.
 
+Nobody reads your thread. Once you have a PR, your final reply reaches the orchestrator only when it answers an orchestrator message. In every other turn, such as a CI or conflict repair, send through `ask_orchestrator` anything the orchestrator must act on: a decision you need, a review finding you declined, or work you left undone.
+
 Do not poll the PR or its checks. PR Watch delivers failed CI, merge conflicts, and messages from the orchestrator. It does not deliver passing CI or PR feedback; the orchestrator reviews those and sends you the items to act on. Act on each notification, run the relevant checks and `run_code_review`, then commit and push the fixes.
