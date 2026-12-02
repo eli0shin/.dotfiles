@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run with python3 tests/agent-status.py (fake herdr, herdr-app, herdr-frontend and hc)."""
+"""Run with python3 tests/agent-status.py (fake herdr, herdr-app, horde and hc)."""
 
 import json
 import os
@@ -52,7 +52,7 @@ class AgentStatusTests(unittest.TestCase):
         self.root = tempfile.TemporaryDirectory()
         root = Path(self.root.name)
         (root / "bin").mkdir()
-        for name, body in {"herdr": HERDR, "herdr-app": HERDR_APP, "herdr-frontend": HERDR_APP, "hc": HC}.items():
+        for name, body in {"herdr": HERDR, "herdr-app": HERDR_APP, "horde": HERDR_APP, "hc": HC}.items():
             path = root / "bin" / name
             path.write_text(body)
             path.chmod(0o755)
@@ -96,17 +96,17 @@ class AgentStatusTests(unittest.TestCase):
 
     def test_reads_the_window_of_the_selected_frontend(self):
         config = Path(self.root.name) / "xdg"
-        (config / "herdr-frontend").mkdir(parents=True)
-        (config / "herdr-frontend" / "frontend").write_text("herdr-frontend\n")
+        (config / "horde").mkdir(parents=True)
+        (config / "horde" / "frontend").write_text("herdr-frontend\n")
         tui, app = self.signals(XDG_CONFIG_HOME=str(config))
-        self.assertEqual((app["manager"], app["terminal"], app["space_id"]), ("herdr-frontend", "t3", "sp1"))
-        self.assertIn("herdr-frontend ls", self.calls.read_text())
+        self.assertEqual((app["manager"], app["terminal"], app["space_id"]), ("horde", "t3", "sp1"))
+        self.assertIn("horde ls", self.calls.read_text())
         self.assertNotIn("herdr-app", self.calls.read_text())
 
         # Anything else, or no file, is Herdr app.
-        (config / "herdr-frontend" / "frontend").write_text("herdr-frontends\n")
+        (config / "horde" / "frontend").write_text("herdr-frontends\n")
         self.assertEqual(self.signals(XDG_CONFIG_HOME=str(config))[1]["manager"], "herdr-app")
-        (config / "herdr-frontend" / "frontend").unlink()
+        (config / "horde" / "frontend").unlink()
         self.assertEqual(self.signals(XDG_CONFIG_HOME=str(config))[1]["manager"], "herdr-app")
 
     def test_never_asks_hc_without_evidence_of_a_running_core(self):
@@ -132,17 +132,17 @@ class AgentStatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| app | repo@fix | pi (this session) | — | — |", result.stdout)
 
-    def test_the_table_names_herdr_frontend_rows(self):
+    def test_the_table_names_horde_rows(self):
         # An empty XDG_CONFIG_HOME counts as unset: the file is read from ~/.config.
-        (Path(self.root.name) / ".config/herdr-frontend").mkdir(parents=True)
-        (Path(self.root.name) / ".config/herdr-frontend/frontend").write_text("herdr-frontend")
+        (Path(self.root.name) / ".config/horde").mkdir(parents=True)
+        (Path(self.root.name) / ".config/horde/frontend").write_text("herdr-frontend")
         result = subprocess.run(
             [sys.executable, str(SCRIPT)], capture_output=True, text=True,
             env={**self.env, "HERDR_RUNNING": "false", "SESSION": "", "HC_TERMINAL_ID": "t3",
                  "PI_SESSION_FILE": str(self.session), "XDG_CONFIG_HOME": ""},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("| frontend | repo@fix | pi (this session) | — | — |", result.stdout)
+        self.assertIn("| horde | repo@fix | pi (this session) | — | — |", result.stdout)
 
 
 if __name__ == "__main__":

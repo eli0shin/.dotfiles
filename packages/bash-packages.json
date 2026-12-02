@@ -52,9 +52,9 @@
     "update": ":"
   },
   {
-    "command": "herdr-frontend",
-    "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/herdr-frontend/main/install.sh | bash",
-    "update": "herdr-frontend update"
+    "command": "horde",
+    "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/horde/main/install.sh | bash",
+    "update": "horde update"
   },
   {
     "command": "herdr-navigator-plugin",

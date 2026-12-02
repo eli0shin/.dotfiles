@@ -5,11 +5,11 @@ set -euo pipefail
 # Do not use the normal *.base.json merger here: it would discard that state.
 config_dir="${1:?Usage: configure-herdr-app.sh <herdr-app config directory>}"
 
-# This configures Herdr app's home, which herdr-frontend never reads, and
-# herdr-frontend serves neither layout.switch nor navigator-status.set-shared.
-# So when ~/.config/herdr-frontend/frontend selects herdr-frontend, there is nothing to do.
-if [[ $(cat -- "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-frontend/frontend" 2>/dev/null) =~ ^[[:space:]]*herdr-frontend[[:space:]]*$ ]]; then
-    echo 'Skipped Herdr app setup: ~/.config/herdr-frontend/frontend selects herdr-frontend.'
+# This configures Herdr app's home, which Horde never reads, and Horde
+# serves neither layout.switch nor navigator-status.set-shared. So when
+# ~/.config/horde/frontend selects Horde (the word herdr-frontend), there is nothing to do.
+if [[ $(cat -- "${XDG_CONFIG_HOME:-$HOME/.config}/horde/frontend" 2>/dev/null) =~ ^[[:space:]]*herdr-frontend[[:space:]]*$ ]]; then
+    echo 'Skipped Herdr app setup: ~/.config/horde/frontend selects Horde.'
     exit 0
 fi
 defaults="$config_dir/shared.defaults.json"
