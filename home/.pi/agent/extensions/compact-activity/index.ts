@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { notificationLabelFromDetails } from "../pr-watch.ts";
 import { CompactToolView, type ToolState } from "./tool-view.ts";
+import { trackCellSize } from "./display-image.ts";
 import { ImageGrid } from "./image-grid.ts";
 import { ActivityTrace } from "./trace.ts";
 
@@ -635,8 +636,10 @@ export default function compactActivity(pi: ExtensionAPI): void {
   let installed: ReturnType<typeof installActivityView> | undefined;
   let trace: ActivityTrace | undefined;
   let removeInputListener: (() => void) | undefined;
+  let stopCellTracking: (() => void) | undefined;
   const cleanup = () => {
     removeInputListener?.(); removeInputListener = undefined;
+    stopCellTracking?.(); stopCellTracking = undefined;
     installed?.restore(); installed = undefined;
     trace?.record("session-stop"); trace = undefined;
   };
@@ -657,6 +660,7 @@ export default function compactActivity(pi: ExtensionAPI): void {
           (text) => ctx.ui.theme.fg("muted", text), () => ctx.ui.getToolsExpanded(),
           (text) => ctx.ui.theme.fg("error", text), sessionTrace);
         removeInputListener = observeActivityInput(tui, sessionTrace);
+        stopCellTracking = trackCellSize(tui);
       }
       done();
       return new Container();

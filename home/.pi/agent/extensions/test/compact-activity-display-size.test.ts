@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ToolExecutionComponent, getPackageDir, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Image, Text, getCapabilities, getCellDimensions, setCapabilities, setCellDimensions, type TUI } from "@earendil-works/pi-tui";
-import { MAX_PNG_BYTES } from "../compact-activity/display-image.ts";
+import { MAX_PNG_BYTES, trackCellSize } from "../compact-activity/display-image.ts";
 import { ImageGrid } from "../compact-activity/image-grid.ts";
 import { installActivityView } from "../compact-activity/index.ts";
 
@@ -219,4 +219,27 @@ test("narrowing the terminal resizes the sent image to the new cells", () => {
     assert.equal(control(narrow, "c"), 30);
     assert.equal(narrow.width, 30 * RETINA.widthPx);
   });
+});
+
+test("the cell size is asked for again on every resize, so a pane shown after Pi started gets device pixels", () => {
+  withImages("kitty", RETINA, () => {
+    const writes: string[] = [];
+    const tui = { stopped: false, terminal: { write: (data: string) => { writes.push(data); } } };
+    const stop = trackCellSize(tui as unknown as TUI);
+    try {
+      assert.deepEqual(writes, ["\x1b[16t"], "asks once when installed");
+      process.stdout.emit("resize");
+      assert.deepEqual(writes, ["\x1b[16t", "\x1b[16t"]);
+      tui.stopped = true; // an external editor owns the terminal; its input must not get the reply
+      process.stdout.emit("resize");
+      assert.equal(writes.length, 2);
+    } finally { stop(); }
+    tui.stopped = false;
+    process.stdout.emit("resize");
+    assert.equal(writes.length, 2, "stops listening after cleanup");
+  });
+  const writes: string[] = [];
+  const stop = trackCellSize({ terminal: { write: (data: string) => { writes.push(data); } } } as unknown as TUI);
+  stop();
+  assert.equal(writes.length, getCapabilities().images ? 1 : 0, "no query without image support");
 });

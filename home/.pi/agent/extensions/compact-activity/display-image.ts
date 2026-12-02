@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { Image, getCapabilities, getCellDimensions, type Component } from "@earendil-works/pi-tui";
+import { Image, getCapabilities, getCellDimensions, type Component, type TUI } from "@earendil-works/pi-tui";
 
 export type PixelImage = {
   get_width(): number;
@@ -68,8 +68,27 @@ export function decodeOriented(tools: Processor, state: ImageState): PixelImage 
 // herdr-core drops a viewer's backlog past 4 MiB and repaints it without
 // images, so one large kitty upload can leave a preview blank. Photographs
 // compress poorly as PNG; when one exceeds this, send fewer pixels in the same
-// cells. Screenshots and renders stay at the terminal's full pixel density.
-export const MAX_PNG_BYTES = 512 * 1024;
+// cells. 1 MiB (about 1.4 MiB as base64) keeps most Retina-density screenshots
+// and renders whole while a couple of images still fit the backlog together.
+export const MAX_PNG_BYTES = 1024 * 1024;
+
+/**
+ * Pi asks for the cell size (CSI 16 t) once, at startup. herdr answers a
+ * terminal that is not on screen yet (a background worker, a resumed tab) with
+ * a 1x default, which would halve every image's pixels for the whole session.
+ * herdr updates the size just before the resize that shows the pane, so ask
+ * again on every resize; Pi's input handler applies the reply and re-renders.
+ */
+export function trackCellSize(tui: TUI): () => void {
+  if (typeof tui.terminal?.write !== "function") return () => {};
+  const query = () => {
+    // A stopped TUI has handed the terminal to another program (an external editor).
+    if (getCapabilities().images && !(tui as unknown as { stopped?: boolean }).stopped) tui.terminal.write("\x1b[16t");
+  };
+  query();
+  process.stdout.on("resize", query);
+  return () => { process.stdout.off("resize", query); };
+}
 
 export type EncodedPng = { data: string; widthPx: number; heightPx: number };
 
