@@ -313,17 +313,18 @@ else {
 `;
 
 // Only the selected frontend's CLI is installed, so a call to the other one fails.
-async function withFakeHerdrApp(tabs: unknown[], run: (calls: () => Promise<string[]>) => Promise<void>, frontend = "herdr-app") {
+async function withFakeHerdrApp(tabs: unknown[], run: (calls: () => Promise<string[]>) => Promise<void>, frontend: "herdr-app" | "horde" = "herdr-app") {
   const root = await mkdtemp(join(tmpdir(), "auto-session-name-"));
   const app = join(root, frontend);
   await writeFile(`${app}.json`, JSON.stringify({ spaces: [{ id: "sp1", tabs }] }));
   await writeFile(app, FAKE_HERDR_APP);
   await chmod(app, 0o755);
-  // The config home is apart from the fake CLIs: herdr-frontend is both a CLI and a config directory.
+  // The config home is apart from the fake CLIs: horde is both a CLI and a config directory.
+  // The file's word for Horde is still herdr-frontend.
   const configHome = join(root, "config");
-  if (frontend !== "herdr-app") {
-    await mkdir(join(configHome, "herdr-frontend"), { recursive: true });
-    await writeFile(join(configHome, "herdr-frontend", "frontend"), `${frontend}\n`);
+  if (frontend === "horde") {
+    await mkdir(join(configHome, "horde"), { recursive: true });
+    await writeFile(join(configHome, "horde", "frontend"), "herdr-frontend\n");
   }
   const path = process.env.PATH, config = process.env.XDG_CONFIG_HOME;
   process.env.PATH = `${root}:${path}`;
@@ -350,11 +351,11 @@ test("nameHerdrTab replaces the name of the tab holding the terminal", async () 
   });
 });
 
-test("nameHerdrTab goes through herdr-frontend when ~/.config/herdr-frontend/frontend selects it", async () => {
+test("nameHerdrTab goes through horde when ~/.config/horde/frontend selects herdr-frontend", async () => {
   await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
     await nameHerdrTab("t7", "Fix Login Redirects");
     assert.deepEqual(await calls(), [rename("tb1", "Fix Login Redirects")]);
-  }, "herdr-frontend");
+  }, "horde");
 });
 
 test("nameHerdrTab leaves a tab that already matches, and a split tab led by another Pi, alone", async () => {

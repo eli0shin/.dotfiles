@@ -25,10 +25,10 @@ on-window-detected = [
         if = "test %{app-bundle-id} = com.apple.systempreferences",
         run = "layout tiling",
     },
-    # herdr-frontend draws a borderless window without a full-screen button.
+    # Horde draws a borderless window without a full-screen button.
     # AeroSpace floats such windows unless the app is on its built-in list.
     {
-        if = "test %{app-bundle-id} = dev.herdr.frontend",
+        if = "test %{app-bundle-id} = com.eli0shin.horde",
         run = "layout tiling",
     },
 ]

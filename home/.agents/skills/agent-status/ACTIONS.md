@@ -17,9 +17,9 @@ Take the session's `manager`, IDs, cwd, and session file from a fresh `scripts/a
   3. The resume is complete when `herdr agent get <pane_id>` reports that same session file.
 - **Close when done:** run `herdr agent wait <pane_id> --until idle --until done --until blocked --timeout 600000`, then confirm the result with `herdr agent read <pane_id>`, then close the pane. If the read shows a question or a failure, report it to Eli and leave the pane open.
 
-## Herdr app (`manager: herdr-app` or `herdr-frontend`)
+## Herdr app (`manager: herdr-app` or `horde`)
 
-The app arranges spaces and tabs; herdr-core (`hc`) talks to the terminals. `<manager>` below is the app's CLI, `herdr-app` or `herdr-frontend`: both take the same arguments.
+The app arranges spaces and tabs; herdr-core (`hc`) talks to the terminals. `<manager>` below is the app's CLI, `herdr-app` or `horde`: both take the same arguments.
 
 - **Close:** `<manager> do pane.close --pane <pane_id>`.
 - **Focus:** `<manager> do agent.focus --terminal <terminal>`.

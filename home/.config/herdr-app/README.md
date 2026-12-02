@@ -101,7 +101,7 @@ Pi's `auto-session-name.ts` extension generates the session name and
 reassesses it after the second and third user prompts. Whenever Pi's name
 changes (automatic or `/name`), and when a named session starts or resumes, the
 extension writes it as the real tab name with `herdr-app do tab.rename`
-(or `herdr-frontend do tab.rename`, see “Herdr app or herdr-frontend”),
+(or `horde do tab.rename`, see “Herdr app or Horde”),
 replacing whatever name the tab has. It writes only from interactive Pi and only
 from a tab's first Pi pane, and does nothing when Pi's machine has no reachable
 app.
@@ -157,32 +157,32 @@ and [startup layout selection](https://github.com/herdrdev/herdr-app/blob/v0.1.1
 There is no separate default-layout setting in this version; startup reads
 `shared.json`, which is why stow needs the small preference adapter.
 
-## Herdr app or herdr-frontend
+## Herdr app or Horde
 
-`~/.config/herdr-frontend/frontend` (`$XDG_CONFIG_HOME/herdr-frontend/frontend`
-when that is set and not empty) names the window the tools drive: `herdr-app`
-or `herdr-frontend`. A missing or unreadable file, or any other text, means
-`herdr-app`. The file lives in herdr-frontend's own config directory,
-`../herdr-frontend` (with its `settings.json` and `keys.json`), which Stow links
-to `~/.config/herdr-frontend` on every Mac; it is tracked and selects
-`herdr-frontend`. Switching is one edit and needs no restart: each tool reads
-the file on every call, Pi's extension on every tab rename.
+`~/.config/horde/frontend` (`$XDG_CONFIG_HOME/horde/frontend` when that is set
+and not empty) names the window the tools drive: `herdr-app`, or
+`herdr-frontend` for Horde (the app's old name, kept as the file's word). A
+missing or unreadable file, or any other text, means `herdr-app`. The file
+lives in Horde's own config directory, `../horde` (with its `settings.json`
+and `keys.json`), which Stow links to `~/.config/horde` on every Mac; it is
+tracked and selects Horde. Switching is one edit and needs no restart: each
+tool reads the file on every call, Pi's extension on every tab rename.
 
 ```sh
-echo herdr-app > ~/.config/herdr-frontend/frontend        # back to Herdr app
-echo herdr-frontend > ~/.config/herdr-frontend/frontend   # and to herdr-frontend
+echo herdr-app > ~/.config/horde/frontend        # back to Herdr app
+echo herdr-frontend > ~/.config/horde/frontend   # and to Horde
 ```
 
 `spawn-worker`, `agent-status` and Pi's `auto-session-name.ts` call the
-selected app's CLI directly (`herdr-frontend ls | do` takes the same arguments
-and prints the same JSON as `herdr-app`, per herdr-frontend's `docs/cli.md`).
-Both apps adopt terminals labeled `herdr.space`/`herdr.tab`, so `hc run` opens
-worker and resumed tabs in either. With herdr-frontend selected, `dot stow`
-skips Herdr app's setup: herdr-frontend never reads this home, keeps its
-settings in its own, has no layout to switch and serves no `navigator-status`
-commands. After switching back, run `dot stow` once more. The PR review
-notification's click (`scripts/open-herdr-review.sh`) still opens Herdr app's
-review pane; herdr-frontend serves no command for it.
+selected app's CLI directly (`horde ls | do` takes the same arguments and
+prints the same JSON as `herdr-app`, per Horde's `docs/cli.md`). Both apps
+adopt terminals labeled `herdr.space`/`herdr.tab`, so `hc run` opens worker
+and resumed tabs in either. With Horde selected, `dot stow` skips Herdr app's
+setup: Horde never reads this home, keeps its settings in its own, has no
+layout to switch and serves no `navigator-status` commands. After switching
+back, run `dot stow` once more. The PR review notification's click
+(`scripts/open-herdr-review.sh`) still opens Herdr app's review pane; Horde
+serves no command for it.
 
 ## Resuming Pi after a reboot
 

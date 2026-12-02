@@ -1,6 +1,0 @@
-# Keep herdr-frontend's configuration only; its state lives in ~/.local/state/herdr-frontend.
-/*
-!/.gitignore
-!/frontend
-!/keys.json
-!/settings.json
