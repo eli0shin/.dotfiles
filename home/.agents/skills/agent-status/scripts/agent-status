@@ -97,8 +97,14 @@ def layout_agents():
                     ids = {"space_id": space.get("id"), "tab_id": tab.get("id"), "pane_id": block.get("id")}
                     placed.append((term, ids, space, tab.get("name") or str(t_index + 1), (s_index, t_index)))
 
+    # Agents, plus the first terminal of their spaces, which names an unnamed space.
+    wanted = {term["address"] for term, *_ in placed}
+    for _, _, space, _, _ in placed:
+        first = next((t for tab in space.get("tabs", []) for t in map(terminal_of, blocks(tab.get("root") or {})) if t), None)
+        if first in listed:
+            wanted.add(first)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        details = dict(zip(listed, pool.map(hc_terminal, listed))) if placed else {}
+        details = dict(zip(wanted, pool.map(hc_terminal, wanted)))
 
     def folder_of(address):
         detail = details.get(address) or {}
