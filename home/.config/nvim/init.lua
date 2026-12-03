@@ -1,7 +1,7 @@
 require 'nvim-config'
 require 'motions'
 require 'autocommands'
-require('herdr-app-navigator').setup()
+require('horde-navigator').setup()
 require 'lazy-setup'
 
 --  To check the current status of your plugins, run
@@ -25,8 +25,6 @@ require('lazy').setup({
   require 'plugins.cspell',
   require 'plugins.diffview',
   require 'plugins.diff_review_comments',
-  require 'plugins.tmux',
-  require 'plugins.herdr',
   require 'plugins.logsitter',
   require 'plugins.oil',
   require 'plugins.arrow',

@@ -12,7 +12,6 @@ BACKUP_DIR="$HOME/.dotfiles-backup"
 SYMLINKS=(
     "$HOME/.config/nvim"
     "$HOME/.config/fish"
-    "$HOME/.config/tmux"
     "$HOME/.config/ghostty"
     "$HOME/.config/git"
     "$HOME/.config/omf"

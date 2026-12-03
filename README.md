@@ -48,7 +48,6 @@ dot link              # Install dot to /usr/local/bin
 │   ├── .config/
 │   │   ├── nvim/
 │   │   ├── fish/
-│   │   ├── tmux/
 │   │   ├── ghostty/
 │   │   ├── opencode/
 │   │   ├── git/
@@ -141,56 +140,51 @@ Test without changing your desktop:
 bash tests/keyboard.sh
 ```
 
-## Share work-Mac Herdr through devbox
+## Share work-Mac herdr-core through devbox
 
 On the Mac, keep this script running in a dedicated terminal/pane:
 
 ```bash
 ~/.dotfiles/home/.local/bin/herdr-share
-# Optional alternate relay / named Herdr session:
-~/.dotfiles/home/.local/bin/herdr-share elioshinsky@omarchy work
-```
-
-After SSHing into the receiving host from your iPhone, run:
-
-```fish
-work-herdr
+# Optional alternate relay:
+~/.dotfiles/home/.local/bin/herdr-share elioshinsky@omarchy
 ```
 
 The default relay is `ssh://elioshinsky@devbox.home.arpa:2222`. On the home
 LAN, the LAN Ingress Boundary forwards that port to devbox SSH on port 22,
 without requiring Tailscale on the Mac. Your iPhone keeps its usual devbox
 connection on port 22. For a directly reachable relay, pass its normal SSH
-target explicitly.
-Both machines need Herdr; the Mac also needs SSH and jq. Install the Fish
-function through the usual `dot stow`, or load it without stowing:
+target explicitly. The Mac needs a running herdr-core and SSH; the script never
+starts a core. Set `HERDR_SHARE_HC_SOCKET` to share a non-default core socket.
 
-```fish
-source ~/.dotfiles/home/.config/fish/functions/work-herdr.fish
-```
-
-The Mac initiates outbound SSH and reverse-forwards Herdr's API and client
-Unix sockets. It does **not** enable macOS Remote Login, run an SSH server,
-open a TCP listener on the Mac, or start a second Herdr session. The receiver
-runs Herdr's existing client-only mode, so a missing/disconnected tunnel cannot
-silently start a local session. This uses Herdr's low-level socket overrides;
-it is not the standard `herdr --remote` transport.
+The Mac initiates outbound SSH and reverse-forwards herdr-core's Unix socket.
+It does **not** enable macOS Remote Login, run an SSH server, or open a TCP
+listener on the Mac. On the relay, `herdr-work-bridge` is the SSH forced
+command that core clients (the official iOS app, Heeler, `hc connect`) reach:
+it relays them to the forwarded socket and answers their probes with the work
+Mac's facts, so a missing or disconnected tunnel fails instead of starting a
+core on the relay.
 
 Each tunnel gets an owner-only directory under `~/.cache/herdr-work/` on the
 relay. `current` points to the most recently connected tunnel; concurrent
-older tunnels do not overwrite its sockets. Ctrl-C (or closing the pane) stops
+older tunnels do not overwrite its socket. Ctrl-C (or closing the pane) stops
 sharing, leaving Mac agents running. Remote cleanup occurs on exit or within roughly 15 seconds
 of noticing a disconnected channel. A connection that fails before the remote
 cleanup handler starts may leave a private unused directory. If the SSH
 connection drops (e.g. a broken pipe), the script reconnects with a fresh
 tunnel directory, backing off up to 30 seconds between attempts, until you
-stop it; `work-herdr` clients need to be restarted after a reconnect. Remote
-script errors (such as a symlinked cache directory) stop it instead. No
-persistent service is installed.
+stop it; clients need to reconnect after that. Remote script errors (such as a
+symlinked cache directory) stop it instead. No persistent service is installed.
 
-Access to the relay account grants control of the shared Herdr session,
+Access to the relay account grants control of the shared herdr-core,
 including starting commands on the Mac. Use this only where that remote control
 and work-data relay are permitted. Agent/X11 forwarding is disabled.
+
+Test both scripts without an SSH server:
+
+```bash
+python3 tests/herdr-work-bridge.py
+```
 
 ## Adding New Configs
 

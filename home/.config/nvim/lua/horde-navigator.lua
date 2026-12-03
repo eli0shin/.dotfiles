@@ -1,18 +1,15 @@
--- Neovim half of the Herdr app navigator, after vim-tmux-navigator. While
--- Neovim is in front, the app hands it Ctrl+H/J/K/L straight over its RPC
--- server; only a move at a window edge requests a pane change via the core.
+-- Neovim half of Horde's navigator, after vim-tmux-navigator. While Neovim is
+-- in front, Horde hands it Ctrl+H/J/K/L straight over its RPC server; only a
+-- move at a window edge requests a pane change via herdr-core.
 local M = {}
 local directions = { left = 'h', down = 'j', up = 'k', right = 'l' }
--- This editor's server, where the app sends the keys. Set only while it is
+-- This editor's server, where Horde sends the keys. Set only while it is
 -- in front: cleared on suspend, :detach and exit, restored on resume.
 local EDITOR_LABEL = 'dotfiles.navigator.editor'
 local failure_notified = false
 
 function M.active()
-  return vim.env.HC_TERMINAL_ID ~= nil
-    and vim.env.HC_TERMINAL_ID ~= ''
-    and vim.env.HERDR_ENV ~= '1'
-    and (vim.env.TMUX == nil or vim.env.TMUX == '')
+  return vim.env.HC_TERMINAL_ID ~= nil and vim.env.HC_TERMINAL_ID ~= ''
 end
 
 local function notify_failure(message)
@@ -21,7 +18,7 @@ local function notify_failure(message)
       return
     end
     failure_notified = true
-    vim.notify('Herdr app navigation: ' .. message, vim.log.levels.ERROR)
+    vim.notify('Horde navigation: ' .. message, vim.log.levels.ERROR)
   end)
 end
 
@@ -63,7 +60,7 @@ function M.navigate(direction)
   end
 
   -- Unique on every press, including repeated attempts at the same edge.
-  -- The app consumes the label only while this terminal still has focus.
+  -- Horde consumes the label only while this terminal still has focus.
   local token = string.format('%d:%.0f:%s', vim.fn.getpid(), vim.uv.hrtime(), direction)
   label('dotfiles.navigator=' .. token, 'could not request pane navigation')
 end
@@ -75,14 +72,14 @@ function M.setup()
   for direction, key in pairs(directions) do
     vim.keymap.set('n', '<C-' .. key .. '>', function()
       M.navigate(direction)
-    end, { silent = true, desc = 'Go to window / Herdr app pane ' .. direction })
+    end, { silent = true, desc = 'Go to window / Horde pane ' .. direction })
   end
-  -- Inside a Neovim :terminal the outer editor owns the Herdr terminal.
+  -- Inside a Neovim :terminal the outer editor owns the herdr-core terminal.
   if vim.env.NVIM ~= nil and vim.env.NVIM ~= '' then
     return
   end
   claim()
-  local group = vim.api.nvim_create_augroup('herdr-app-navigator', { clear = true })
+  local group = vim.api.nvim_create_augroup('horde-navigator', { clear = true })
   vim.api.nvim_create_autocmd('VimResume', { group = group, callback = claim })
   vim.api.nvim_create_autocmd('VimSuspend', {
     group = group,

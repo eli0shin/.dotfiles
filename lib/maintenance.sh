@@ -51,13 +51,6 @@ cmd_doctor() {
         warn "Neovim: not installed"
     fi
 
-    # Check tmux
-    if has tmux; then
-        success "tmux: installed"
-    else
-        warn "tmux: not installed"
-    fi
-
     # Check symlinks
     info "Checking symlinks..."
 

@@ -28,7 +28,6 @@ set --global fish_color_autosuggestion 858585
 # Add local_functions to fish function path for lazy loading
 set -p fish_function_path ~/.config/fish/local_functions
 
-alias tmux "tmux -u"
 alias dvo "nvim +DiffviewOpen"
 
 set -gx NVM_DIR $HOME/.nvm

@@ -1,7 +1,5 @@
--- Run from the repo root: nvim --headless -u NONE -l tests/herdr-app-navigation.lua
+-- Run from the repo root: nvim --headless -u NONE -l tests/horde-navigation.lua
 vim.opt.rtp:prepend(vim.fn.getcwd() .. '/home/.config/nvim')
-vim.env.HERDR_ENV = nil
-vim.env.TMUX = nil
 vim.env.HC_TERMINAL_ID = 'test-navigation'
 vim.env.NVIM = nil
 local requests = {}
@@ -18,7 +16,7 @@ vim.system = function(argv, _, callback)
   }
 end
 
-local navigator = require 'herdr-app-navigator'
+local navigator = require 'horde-navigator'
 assert(navigator.active())
 -- Headless: no screen, so no claim on the terminal.
 navigator.setup()
@@ -30,7 +28,7 @@ vim.api.nvim_list_uis = function()
 end
 navigator.setup()
 
--- Claim the terminal with this editor's server, so the app sends it the keys
+-- Claim the terminal with this editor's server, so Horde sends it the keys
 -- directly; release it while suspended and on exit.
 local claim = 'dotfiles.navigator.editor=' .. vim.v.servername
 assert(vim.v.servername ~= '')
@@ -55,7 +53,7 @@ end
 local function expect_edge(direction)
   local count = #requests
   press(directions[direction])
-  assert(#requests == count + 1, direction .. ' edge must hand off to Herdr')
+  assert(#requests == count + 1, direction .. ' edge must hand off to Horde')
   local request = requests[#requests]
   assert(request[1] == 'hc' and request[2] == 'label' and request[3] == 'test-navigation')
   assert(request[4]:match('^dotfiles%.navigator=%d+:%d+:' .. direction .. '$'))
@@ -98,13 +96,7 @@ navigator.setup()
 assert(#requests == count, 'a Neovim inside a Neovim :terminal must not claim the outer terminal')
 vim.env.NVIM = nil
 
-vim.env.TMUX = '/tmp/test-tmux'
-assert(not navigator.active(), 'nested tmux must retain its own navigator')
-vim.env.TMUX = nil
-vim.env.HERDR_ENV = '1'
-assert(not navigator.active(), 'legacy Herdr must retain its existing plugin')
-vim.env.HERDR_ENV = nil
 vim.env.HC_TERMINAL_ID = nil
 assert(not navigator.active(), 'ordinary terminals must remain unchanged')
-print('PASS: real Neovim Ctrl+H/J/K/L mappings cross splits, hand off only at edges, and preserve other environments')
+print('PASS: real Neovim Ctrl+H/J/K/L mappings cross splits, hand off only at edges, and leave ordinary terminals alone')
 vim.cmd 'qa!'

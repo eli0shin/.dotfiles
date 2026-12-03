@@ -64,6 +64,28 @@ vim.keymap.set('n', '<C-l>', '<C-w><C-l>', { desc = 'Move focus to the right win
 vim.keymap.set('n', '<C-j>', '<C-w><C-j>', { desc = 'Move focus to the lower window', remap = true })
 vim.keymap.set('n', '<C-k>', '<C-w><C-k>', { desc = 'Move focus to the upper window', remap = true })
 
+-- Use ALT+<hjkl> to move the current window's edge that way by 10 cells. A
+-- window on the right or bottom edge has no edge there to move, so it grows or
+-- shrinks instead, matching tmux.nvim's resize outside tmux.
+local resize_step = 10
+local resizes = {
+  h = { name = 'left', edge = 'l', border = 'vertical resize +', separator = -resize_step },
+  j = { name = 'down', edge = 'j', border = 'resize -', statusline = resize_step },
+  k = { name = 'up', edge = 'j', border = 'resize +', statusline = -resize_step },
+  l = { name = 'right', edge = 'l', border = 'vertical resize -', separator = resize_step },
+}
+for key, resize in pairs(resizes) do
+  vim.keymap.set({ 'n', 'x', 'o', 'v' }, '<M-' .. key .. '>', function()
+    if vim.fn.winnr() == vim.fn.winnr('1' .. resize.edge) then
+      vim.cmd(resize.border .. resize_step)
+    elseif resize.separator then
+      vim.fn.win_move_separator(0, resize.separator)
+    else
+      vim.fn.win_move_statusline(0, resize.statusline)
+    end
+  end, { desc = 'Resize window ' .. resize.name })
+end
+
 -- Split windows
 vim.keymap.set('n', '<Leader>h', ':split<CR>', { silent = true, desc = 'Split window horizontally' })
 vim.keymap.set('n', '<Leader>v', ':vsplit<CR>', { silent = true, desc = 'Split window vertically' })

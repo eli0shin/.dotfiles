@@ -3,8 +3,8 @@ set -euo pipefail
 
 USER_REVIEW_QUERY='is:pr state:open -is:draft archived:false user-review-requested:@me -author:@me'
 TEAM_REVIEW_QUERY='is:pr state:open -is:draft archived:false team-review-requested:fanatics-gaming/ffs-engineering -author:@me'
-# Clicking the notification shows the review pane in Herdr.
-OPEN_REVIEW="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/open-herdr-review.sh"
+# Clicking the notification raises Horde, where Cmd+R shows the review view.
+HORDE_BUNDLE_ID="com.eli0shin.horde"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/github-pr-review-notifier"
 STATE_FILE="$STATE_DIR/pr-ids.txt"
 TMP_FILE="$STATE_DIR/pr-ids.current.txt"
@@ -54,5 +54,5 @@ if [[ "$new_count" -gt 0 ]]; then
     -title "GitHub Reviews" \
     -message "$message" \
     -group "com.dotfiles.github-pr-review-notifier" \
-    -execute "$(printf '%q' "$OPEN_REVIEW")" >/dev/null 2>&1 || true
+    -activate "$HORDE_BUNDLE_ID" >/dev/null 2>&1 || true
 fi

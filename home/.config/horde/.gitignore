@@ -1,6 +1,5 @@
 # Keep Horde's configuration only; its state lives in ~/.local/state/horde.
 /*
 !/.gitignore
-!/frontend
 !/keys.json
 !/settings.json

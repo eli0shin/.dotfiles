@@ -77,7 +77,7 @@ To customize this configuration:
 - **CSpell**: Spell checking for code and documentation
 - **Rest.nvim**: HTTP client for API testing
 - **Diffview**: Enhanced git diff viewer
-- **Tmux Integration**: Seamless tmux navigation
+- **Horde Navigation**: Ctrl+H/J/K/L moves across Neovim windows and Horde panes
 
 ## License
 
