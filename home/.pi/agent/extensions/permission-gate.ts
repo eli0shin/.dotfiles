@@ -54,7 +54,7 @@ function compilePatterns(patterns: string[] | undefined): RegExp[] {
   return (patterns ?? []).map((pattern) => new RegExp(pattern, "i"));
 }
 
-type Token = {
+export type Token = {
   value: string;
   quoted: boolean;
   expandable: boolean;
@@ -62,7 +62,7 @@ type Token = {
   escaped: boolean;
   start: number;
 };
-type Segment = { tokens: Token[]; separatorAfter?: string; subshellDepth: number };
+export type Segment = { tokens: Token[]; separatorAfter?: string; subshellDepth: number };
 type RmDecision = "allow" | "ask" | "block";
 
 type SafetyPath = {
@@ -82,7 +82,7 @@ const DEFAULT_RM_POLICY: Required<RmPolicySettings> = {
 // etc.). Each token tracks whether any of its characters came from inside
 // quotes so callers can ignore quoted data when matching dangerous patterns.
 // Returns undefined only when the input cannot be parsed (unterminated quote).
-function parseSegments(command: string): Segment[] | undefined {
+export function parseSegments(command: string): Segment[] | undefined {
   const segments: Segment[] = [];
   let tokens: Token[] = [];
   let value = "";
