@@ -4144,6 +4144,30 @@ test("bot-authored reviews trigger feedback for the correct branch", async () =>
   assert.match(harness.sentMessages[0] ?? "", /review:4689083037 by review-bot\[bot\]/);
 });
 
+test("author feedback asks for findings to be checked, not obeyed", async () => {
+  const harness = createHarness();
+  await harness.activate(104);
+  harness.reviews.set(104, [{ id: 4689083037, user: { login: "review-bot[bot]", type: "Bot" } }]);
+
+  await harness.runPoll();
+  await harness.shutdown();
+
+  assert.match(harness.sentMessages[0] ?? "", /Treat each item as a claim to check/);
+  assert.match(harness.sentMessages[0] ?? "", /Never undo or weaken something the user asked for/);
+  assert.doesNotMatch(harness.sentMessages[0] ?? "", /@ffs-sparky-bot re-review/);
+});
+
+test("Sparky's feedback names the bot login for a re-review", async () => {
+  const harness = createHarness();
+  await harness.activate(104);
+  harness.reviews.set(104, [{ id: 4689083038, user: { login: "ffs-sparky-bot[bot]", type: "Bot" } }]);
+
+  await harness.runPoll();
+  await harness.shutdown();
+
+  assert.match(harness.sentMessages[0] ?? "", /comment `@ffs-sparky-bot re-review` on the PR, never `@sparky`/);
+});
+
 test("pending author feedback remains deliverable after a later gh output contains its id", async () => {
   const harness = createHarness();
   await harness.activate(104);
