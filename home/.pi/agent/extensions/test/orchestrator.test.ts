@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import orchestratorExtension, { ORCHESTRATOR_COMPACT_TOKENS, ORCHESTRATOR_SUMMARY_PROMPT } from "../orchestrator.ts";
+import orchestratorExtension, { ORCHESTRATOR_SUMMARY_PROMPT } from "../orchestrator.ts";
 
 test("orchestrator system instructions follow the current environment, not conversation history", async () => {
   const home = await mkdtemp(join(tmpdir(), "orchestrator-prompt-"));
@@ -66,79 +66,6 @@ test("orchestrator system instructions follow the current environment, not conve
       if (saved[index] === undefined) delete process.env[name];
       else process.env[name] = saved[index];
     });
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test("orchestrators compact past the orchestrator threshold and hold new runs until it finishes", async () => {
-  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
-  const originalHome = process.env.HOME;
-  const home = await mkdtemp(join(tmpdir(), "orchestrator-compact-"));
-  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
-  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "Role\n");
-  process.env.HOME = home;
-  const handlers = new Map<string, (event: unknown, ctx?: unknown) => unknown>();
-  orchestratorExtension({
-    on(name: string, handler: (event: unknown, ctx?: unknown) => unknown) {
-      handlers.set(name, handler);
-    },
-  } as unknown as ExtensionAPI);
-  const settled = handlers.get("agent_settled");
-  const beforeStart = handlers.get("before_agent_start");
-  assert.ok(settled && beforeStart);
-
-  let tokens: number | null = ORCHESTRATOR_COMPACT_TOKENS;
-  const calls: Array<{ customInstructions?: string; onComplete?: () => void; onError?: (error: Error) => void }> = [];
-  const notices: string[] = [];
-  const ctx = {
-    hasUI: true,
-    ui: { notify: (message: string) => notices.push(message) },
-    getContextUsage: () => ({ tokens }),
-    compact: (options: (typeof calls)[number]) => calls.push(options),
-  };
-  const tick = () => new Promise((resolve) => setImmediate(resolve));
-  try {
-    // Workers and ordinary sessions keep Pi's own threshold.
-    delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    settled({}, ctx);
-    assert.equal(calls.length, 0);
-
-    process.env.PI_ORCHESTRATION_SESSION_ID = "orchestration-id";
-    tokens = ORCHESTRATOR_COMPACT_TOKENS - 1;
-    settled({}, ctx);
-    tokens = null;
-    settled({}, ctx);
-    assert.equal(calls.length, 0);
-
-    tokens = ORCHESTRATOR_COMPACT_TOKENS;
-    settled({}, ctx);
-    assert.equal(calls.length, 1);
-    // The session_before_compact hook writes the orchestrator summary itself.
-    assert.equal(calls[0]!.customInstructions, undefined);
-
-    // A compaction in flight is not started twice, and a new run waits for it.
-    settled({}, ctx);
-    assert.equal(calls.length, 1);
-    let started = false;
-    const run = Promise.resolve(beforeStart({ systemPromptOptions: { sections: {} } })).then(() => (started = true));
-    await tick();
-    assert.equal(started, false);
-
-    calls[0]!.onError?.(new Error("summary failed"));
-    await run;
-    assert.deepEqual(notices, ["Orchestrator compaction failed: summary failed"]);
-    await tick();
-    settled({}, ctx);
-    assert.equal(calls.length, 2);
-    calls[1]!.onComplete?.();
-    await tick();
-    settled({}, ctx);
-    assert.equal(calls.length, 3);
-  } finally {
-    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
-    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
     await rm(home, { recursive: true, force: true });
   }
 });

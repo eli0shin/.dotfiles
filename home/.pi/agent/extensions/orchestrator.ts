@@ -4,13 +4,6 @@ import { join } from "node:path";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 
-// Pi's own threshold sits near the full 1M window. Orchestrators run for days, so
-// they compact sooner; their durable record lives in the effort's map ticket.
-export const ORCHESTRATOR_COMPACT_TOKENS = 500_000;
-
-// A run that starts mid-compaction waits at most this long, so a stuck summary cannot wedge the session.
-const COMPACTION_WAIT_MS = 10 * 60_000;
-
 // Room for the checkpoint with margin; a length stop falls back to Pi's own summary.
 const SUMMARY_MAX_TOKENS = 16_384;
 
@@ -154,44 +147,16 @@ async function orchestratorCompaction(event: SessionBeforeCompactEvent, ctx: Ext
 }
 
 export default function orchestratorExtension(pi: ExtensionAPI): void {
-  let compaction: Promise<void> | undefined;
-
   pi.on("before_agent_start", async (event) => {
-    // Pi does not hold extension-started runs for a manual compaction, so a
-    // PR Watch delivery would otherwise stream while history is replaced.
-    if (compaction) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([compaction, new Promise((resolve) => (timer = setTimeout(resolve, COMPACTION_WAIT_MS)))]);
-      clearTimeout(timer);
-    }
     if (!isOrchestrator()) return;
 
     event.systemPromptOptions.sections.orchestrator = await orchestratorInstructions();
   });
 
-  // Every orchestrator compaction, whether this extension's, Pi's threshold, or /compact.
+  // Every orchestrator compaction, whether Pi's threshold or /compact. Pi's
+  // threshold is set per model in settings (500K for the 1M models).
   pi.on("session_before_compact", async (event, ctx) => {
     if (!isOrchestrator()) return undefined;
     return orchestratorCompaction(event, ctx);
-  });
-
-  // Settling is the one point where no run is active; runs triggered while
-  // agent_settled handlers run are deferred until they finish.
-  pi.on("agent_settled", (_event, ctx) => {
-    if (!isOrchestrator() || compaction) return;
-    const tokens = ctx.getContextUsage()?.tokens;
-    if (tokens == null || tokens < ORCHESTRATOR_COMPACT_TOKENS) return;
-
-    compaction = new Promise<void>((resolve) => {
-      ctx.compact({
-        onComplete: () => resolve(),
-        onError: (error) => {
-          if (ctx.hasUI) ctx.ui.notify(`Orchestrator compaction failed: ${error.message}`, "error");
-          resolve();
-        },
-      });
-    }).finally(() => {
-      compaction = undefined;
-    });
   });
 }
