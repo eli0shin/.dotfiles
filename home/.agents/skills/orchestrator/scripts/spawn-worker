@@ -165,44 +165,12 @@ if [[ -n $ticket ]]; then
   tickets show "$ticket" || exit
 fi
 
-# The window over herdr-core is Herdr app (herdr-app), or Horde (horde) when
-# ~/.config/horde/frontend says herdr-frontend; missing or unreadable means herdr-app.
-# Both CLIs take the same ls and do arguments and print the same JSON.
-frontend=herdr-app
-if [[ $(cat -- "${XDG_CONFIG_HOME:-$HOME/.config}/horde/frontend" 2>/dev/null) =~ ^[[:space:]]*herdr-frontend[[:space:]]*$ ]]; then
-  frontend=horde
-fi
-
-# herdr-core also runs terminals on machines the app reaches over SSH, with
-# the same markers, so this computer's open window must show this terminal.
-herdr_app_shows_terminal() {
-  [[ -n ${HC_TERMINAL_ID:-} ]] && command -v "$frontend" >/dev/null &&
-    "$frontend" ls 2>/dev/null | python3 -c '
-import json, sys
-terminal = sys.argv[1]
-shown = any(
-    not space.get("machine") and terminal in (t["terminal"] for tab in space["tabs"] for t in tab["terminals"])
-    for space in json.load(sys.stdin)["spaces"]
-)
-sys.exit(0 if shown else 1)
-' "$HC_TERMINAL_ID" 2>/dev/null
-}
-
-# The innermost manager wins: a legacy Herdr pane, then the Herdr app.
-# workspace_manager=herdr-app means either frontend's window ($frontend).
-# Under the Herdr app, repos creates only the worktree (--no-tmux) and this
-# script opens the worker's space; `repos clean` later closes it by its folder.
-# Anywhere else, repos (which no longer drives tmux) opens a legacy Herdr
-# workspace and starts a Herdr server, which restores every session it saved
-# with this shell's environment. Stop instead.
-if [[ ${HERDR_ENV:-} == 1 ]]; then
-  workspace_manager=herdr
-  repos_flag=--no-focus
-elif herdr_app_shows_terminal; then
-  workspace_manager=herdr-app
-  repos_flag=--no-tmux
-else
-  echo "spawn-worker must run in a terminal that this computer's $frontend window shows, or in a legacy Herdr pane" >&2
+# Horde keeps its layout in herdr-core (hc-layout reads and edits it), so the
+# window need not be open and its CLI is never called. repos creates only the
+# worktree (--no-tmux); this script opens the worker's space, and
+# `repos clean` later closes it by its folder.
+if [[ -z ${HC_TERMINAL_ID:-} ]] || ! hc-layout find "$HC_TERMINAL_ID" >/dev/null 2>&1; then
+  echo "spawn-worker must run in a herdr-core terminal in Horde's layout" >&2
   exit 2
 fi
 
@@ -218,8 +186,7 @@ for name in "${role_variables[@]}"; do
 done
 
 # An existing branch or worktree means the worker is being recovered: reuse it
-# with `repos work`, which also reuses or creates its Managed Workspace.
-# repos prints the worktree path as the last line of stdout.
+# with `repos work`. repos prints the worktree path as the last line of stdout.
 remote=${upstream%%/*}
 if git show-ref --verify --quiet "refs/heads/$branch" ||
   git ls-remote --exit-code --heads "$remote" "refs/heads/$branch" >/dev/null 2>&1; then
@@ -227,15 +194,11 @@ if git show-ref --verify --quiet "refs/heads/$branch" ||
 else
   repos_command=stack
 fi
-if [[ $workspace_manager == herdr-app ]]; then
-  repos_output=$("${without_roles[@]}" repos "$repos_command" "$repos_flag" "$branch") || exit
-  worktree=${repos_output##*$'\n'}
-  if [[ ! -d $worktree ]]; then
-    echo "repos did not print the worktree path for $branch" >&2
-    exit 1
-  fi
-else
-  "${without_roles[@]}" repos "$repos_command" "$repos_flag" "$branch" || exit
+repos_output=$("${without_roles[@]}" repos "$repos_command" --no-tmux "$branch") || exit
+worktree=${repos_output##*$'\n'}
+if [[ ! -d $worktree ]]; then
+  echo "repos did not print the worktree path for $branch" >&2
+  exit 1
 fi
 
 # repos names the workspace <repo>@<branch>, with "/" in the branch as "-".
@@ -243,30 +206,15 @@ common_dir=$(git rev-parse --path-format=absolute --git-common-dir) || exit
 repo_name=$(basename "$(dirname "$common_dir")")
 worker_identity="$repo_name@${branch//\//-}"
 
-if [[ $workspace_manager == herdr ]]; then
-  pane_id=$(python3 -c '
-import json, subprocess, sys
-label = sys.argv[1]
-herdr = lambda *args: json.loads(subprocess.check_output(["herdr", *args]))["result"]
-ids = [w["workspace_id"] for w in herdr("workspace", "list")["workspaces"] if w["label"] == label]
-if len(ids) != 1:
-    raise SystemExit(f"expected one Managed Workspace labeled {label}, found {len(ids)}")
-panes = [p["pane_id"] for p in herdr("pane", "list")["panes"] if p["workspace_id"] == ids[0]]
-if not panes:
-    raise SystemExit(f"no pane in Managed Workspace {label}")
-print(panes[0])
-' "$worker_identity") || exit
-else
-  # A recovered worker reuses its space; otherwise it gets a new one.
-  space_id=$("$frontend" ls | python3 -c '
+# A recovered worker reuses its space; otherwise it gets a new one.
+space_id=$(hc-layout get | python3 -c '
 import json, sys
 label = sys.argv[1]
-ids = [s["id"] for s in json.load(sys.stdin)["spaces"] if s["name"] == label and not s.get("machine")]
+ids = [s["id"] for s in json.load(sys.stdin)["value"].get("spaces", []) if s.get("name") == label]
 if len(ids) > 1:
-    raise SystemExit(f"expected at most one Herdr space named {label}, found {len(ids)}")
+    raise SystemExit(f"expected at most one space named {label}, found {len(ids)}")
 print(ids[0] if ids else "")
 ' "$worker_identity") || exit
-fi
 
 if [[ -n $ticket ]]; then
   printf -v prompt '%s \n\nTicket: %s\nWorker identity: %s\nPR base: %s' \
@@ -279,9 +227,8 @@ else
     '/skill:ticket-worker' "$branch" "$worker_identity" "$landing_branch" "$text"
 fi
 
-# A new pane can still have canonical terminal input enabled. Long commands
-# can overflow that input buffer, including the final Enter. Send only a path.
-# mktemp creates a private file; /tmp keeps the command short and shell-neutral.
+# The worker's command is a launcher file, so the prompt never passes through
+# shell quoting in the login shell that runs it. mktemp creates a private file.
 launcher=$(mktemp /tmp/pi-worker.XXXXXXXXXX) || exit
 if ! {
   printf '%s\n' 'rm -- "$0" || exit'
@@ -303,52 +250,35 @@ if ! {
   exit 1
 fi
 
-# The pane owns the file after dispatch. It removes the file before starting Pi.
-command="bash $launcher"
-if [[ $workspace_manager == herdr ]]; then
-  herdr pane run "$pane_id" "$command"
-  launch_status=$?
+# The terminal owns the file after dispatch. It removes the file before starting Pi.
+# The worker's terminal goes into the layout without taking focus: labels
+# tell a window where to adopt it, and hc-layout places it right away, so
+# the space exists, named, even with no window open. Like Horde, run the
+# agent in a login shell that stays open after it exits. Tabs start unnamed:
+# Pi's auto-session-name extension names them after the session.
+new_id() { python3 -c 'import uuid; print(uuid.uuid4().hex)'; }
+new_space=
+if [[ -z $space_id ]]; then
+  space_id=sp$(new_id) || exit
+  new_space=1
+fi
+tab_id=tb$(new_id) || exit
+shell=${SHELL:-/bin/bash}
+if [[ ${shell##*/} == fish ]]; then
+  run_argv=("$shell" -lic 'command $argv[2..]; exec $argv[1] -li' "$shell" bash "$launcher")
 else
-  # space.new and tab.new always focus what they open (herdr-app#447). A core
-  # terminal labeled with a space and tab id shows up there without focus; an
-  # id the app doesn't know becomes a new space or tab. Like the app, run the
-  # agent in a login shell that stays open after it exits. Tabs start unnamed:
-  # Pi's auto-session-name extension names them after the session.
-  new_id() { python3 -c 'import uuid; print(uuid.uuid4().hex)'; }
-  new_space=
-  if [[ -z $space_id ]]; then
-    space_id=sp$(new_id) || exit
-    new_space=1
-  fi
-  tab_id=tb$(new_id) || exit
-  shell=${SHELL:-/bin/bash}
-  if [[ ${shell##*/} == fish ]]; then
-    run_argv=("$shell" -lic 'command $argv[2..]; exec $argv[1] -li' "$shell" bash "$launcher")
-  else
-    run_argv=("$shell" -lic 'bash "$1"; exec "$0" -li' "$shell" "$launcher")
-  fi
-  "${without_roles[@]}" hc run --bg --keep --no-parent --cwd "$worktree" \
-    --label "herdr.space=$space_id" --label "herdr.tab=$tab_id" \
-    -- "${run_argv[@]}" >&2
-  launch_status=$?
-  # A new space is unnamed until the app adopts the terminal; then give it the
-  # worker identity, which recovery and repos match.
-  if [[ $launch_status -eq 0 && -n $new_space ]]; then
-    renamed=
-    for _ in {1..50}; do
-      if "$frontend" ls | python3 -c '
-import json, sys
-sys.exit(0 if any(s["id"] == sys.argv[1] for s in json.load(sys.stdin)["spaces"]) else 1)
-' "$space_id" 2>/dev/null; then
-        "$frontend" do space.rename --id "$space_id" --name "$worker_identity" >/dev/null && renamed=1
-        break
-      fi
-      sleep 0.1
-    done
-    if [[ -z $renamed ]]; then
-      echo "spawn-worker: launched $worker_identity but could not name its space $space_id" >&2
-    fi
-  fi
+  run_argv=("$shell" -lic 'bash "$1"; exec "$0" -li' "$shell" "$launcher")
+fi
+started=$("${without_roles[@]}" hc run --bg --keep --no-parent --json --cwd "$worktree" \
+  --label "herdr.space=$space_id" --label "herdr.tab=$tab_id" \
+  -- "${run_argv[@]}")
+launch_status=$?
+printf '%s\n' "$started" >&2
+if [[ $launch_status -eq 0 ]]; then
+  address=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["address"])' <<<"$started") &&
+    hc-layout place "$address" --space "$space_id" --tab "$tab_id" --folder "$worktree" \
+      ${new_space:+--space-name "$worker_identity"} >/dev/null ||
+    echo "spawn-worker: launched $worker_identity but could not place it in space $space_id" >&2
 fi
 if [[ $launch_status -ne 0 ]]; then
   rm -f -- "$launcher"

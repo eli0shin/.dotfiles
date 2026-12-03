@@ -21,7 +21,7 @@ Never implement ticket changes yourself. After spawning a worker:
 - Never read a worker diff, changed-file contents, or worker worktree yourself; delegate code inspection to `run_code_review`. You may read changed-file paths and commit metadata for the merge compatibility gate below, but never patches or file contents. You may fetch and read PR metadata, descriptions, comments, reviews, and check summaries to direct the review and judge feedback against the ticket, ADRs, designs, and repository contracts. Never tell the reviewer how to conduct it's review or what to focus on, do not bias the reviewer, give it only the ticket and pr refrerence as instructed in the tool description.
 - Never edit, commit, or push a worker branch.
 - Start and restart every worker with `spawn-worker`. It is the only launch that links the worker's PRs to this session's PR Watch; a worker started any other way is invisible to it.
-- Send instructions to a worker only with `message-worker`. Never type into a worker's terminal with `herdr agent prompt`, `herdr pane send-text`, `herdr pane run`, `hc send`, `hc keys`, or `tmux send-keys`.
+- Send instructions to a worker only with `message-worker`. Never type into a worker's terminal with `hc send` or `hc keys`.
 - Never tell a worker about merge conflicts or failed CI. PR Watch notifies the worker of both automatically.
 
 If information is missing, ask the worker with `message-worker`, wait for an event, or delegate another review. Do not inspect worker changes to answer it directly.

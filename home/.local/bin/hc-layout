@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Read and edit the window layout herdr-core keeps, without the window.
+
+Horde and the Herdr app keep spaces, tabs, and splits in herdr-core's
+`herdr-app` document (one per machine) and mirror it live, so edits here show
+in whichever window is open. Only focus stays in the window: use its CLI for
+that.
+
+  hc-layout get                         {"version": N, "value": {...}}
+  hc-layout find <terminal>             its space, tab, and pane; exit 1 if no tab shows it
+  hc-layout rename-space <space> <name>
+  hc-layout rename-tab <tab> <name>
+  hc-layout place <terminal> --space <id> [--tab <id>] [--space-name N] [--folder F]
+  hc-layout close-space <space>         kill its terminals, then remove it
+
+Options: --on <machine> for another machine's layout; --doc <name> for a
+scratch document in tests.
+
+Writes are compare-and-set at the version read, retried on conflict. Edits
+touch only the fields they change, so fields this script doesn't know survive.
+"""
+
+import argparse
+import json
+import secrets
+import subprocess
+import sys
+
+DOCUMENT = "herdr-app"
+RETRIES = 8
+
+
+class Failure(Exception):
+    pass
+
+
+class Core:
+    """One `hc connect` session in plain JSON-RPC mode, one request at a time."""
+
+    def __init__(self):
+        try:
+            self.proc = subprocess.Popen(
+                ["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
+            )
+        except FileNotFoundError:
+            raise Failure("hc is not on PATH")
+        self.next_id = 0
+
+    def call(self, method, **params):
+        self.next_id += 1
+        request = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
+        self.proc.stdin.write(json.dumps(request) + "\n")
+        self.proc.stdin.flush()
+        for line in self.proc.stdout:
+            reply = json.loads(line)
+            if reply.get("id") != self.next_id:
+                continue  # an event, or a reply nobody waits for
+            if "error" in reply:
+                error = reply["error"]
+                raise CoreError((error.get("data") or {}).get("kind", "error"), f"{method}: {error.get('message')}")
+            return reply["result"]
+        raise Failure(f"hc connect ended before answering {method}")
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(timeout=5)
+
+
+class CoreError(Failure):
+    def __init__(self, kind, message):
+        super().__init__(f"{message} ({kind})")
+        self.kind = kind
+
+
+def read(core, doc, on):
+    result = core.call("doc.get", name=doc, on=on)
+    value = result.get("value")
+    return (value if isinstance(value, dict) else {"spaces": []}), result["version"]
+
+
+def edit(core, doc, on, change):
+    """Apply `change(value)` and write it at the version read; retry on conflict.
+
+    `change` edits the value in place and returns what to report, or raises
+    Failure. Unchanged values are not written."""
+    for _ in range(RETRIES):
+        value, version = read(core, doc, on)
+        before = json.dumps(value, sort_keys=True)
+        outcome = change(value)
+        if json.dumps(value, sort_keys=True) == before:
+            return outcome
+        try:
+            core.call("doc.set", name=doc, on=on, value=value, version=version)
+            return outcome
+        except CoreError as error:
+            if error.kind != "conflict":
+                raise
+    raise Failure(f"the layout kept changing; gave up after {RETRIES} tries")
+
+
+def fresh(prefix):
+    return prefix + secrets.token_hex(16)
+
+
+def blocks(node):
+    """Every block node under `node`, in layout order."""
+    if node.get("type") == "block":
+        yield node
+    for child in node.get("children") or []:
+        yield from blocks(child)
+
+
+def terminal_of(block):
+    content = block.get("content")
+    return content.get("terminal") if isinstance(content, dict) else None
+
+
+def locate(value, terminal):
+    for space in value.get("spaces", []):
+        for tab in space.get("tabs", []):
+            for block in blocks(tab.get("root") or {}):
+                if terminal_of(block) == terminal:
+                    return space, tab, block
+    return None
+
+
+def space_by_id(value, space_id):
+    return next((s for s in value.get("spaces", []) if s.get("id") == space_id), None)
+
+
+def tab_by_id(value, tab_id):
+    return next((t for s in value.get("spaces", []) for t in s.get("tabs", []) if t.get("id") == tab_id), None)
+
+
+def find(core, args):
+    value, _ = read(core, args.doc, args.on)
+    found = locate(value, args.terminal)
+    if not found:
+        return 1
+    space, tab, block = found
+    print(json.dumps({
+        "space": {"id": space.get("id"), "name": space.get("name", ""), "folder": space.get("folder", "")},
+        "tab": {"id": tab.get("id"), "name": tab.get("name", "")},
+        "pane": block.get("id"),
+        "terminals": [t for t in map(terminal_of, blocks(tab.get("root") or {})) if t],
+    }))
+    return 0
+
+
+def rename(kind, lookup):
+    def run(core, args):
+        def change(value):
+            target = lookup(value, args.id)
+            if target is None:
+                raise Failure(f"no {kind} {args.id} in the layout")
+            target["name"] = args.name
+
+        edit(core, args.doc, args.on, change)
+        return 0
+
+    return run
+
+
+def place(core, args):
+    def change(value):
+        found = locate(value, args.terminal)
+        if found:
+            # A window adopted it first, under its labels. Name a space it opened.
+            space = found[0]
+            if args.space_name and space.get("id") == args.space and not space.get("name"):
+                space["name"] = args.space_name
+            return "shown"
+        pane = {"id": fresh("p"), "type": "block", "content": {"terminal": args.terminal}}
+        space = space_by_id(value, args.space)
+        if space is None:
+            space = {"id": args.space, "name": args.space_name or "", "folder": args.folder or "", "tabs": []}
+            value.setdefault("spaces", []).append(space)
+        tab = next((t for t in space["tabs"] if t.get("id") == args.tab), None) if args.tab else None
+        if tab is not None:
+            root = tab.setdefault("root", {"id": tab["id"], "type": "row", "children": []})
+            root.setdefault("children", []).append(pane)
+            return "split"
+        tab_id = args.tab or fresh("tb")
+        space["tabs"].append({"id": tab_id, "name": "", "root": {"id": tab_id, "type": "row", "children": [pane]}})
+        return "tab"
+
+    print(edit(core, args.doc, args.on, change))
+    return 0
+
+
+def close_space(core, args):
+    value, _ = read(core, args.doc, args.on)
+    space = space_by_id(value, args.id)
+    if space is None:
+        return 0
+    # Kill first: a live terminal still labeled with this space would be
+    # adopted back into a new space with the same id.
+    for tab in space.get("tabs", []):
+        for terminal in filter(None, map(terminal_of, blocks(tab.get("root") or {}))):
+            address = f"{args.on}/{terminal}" if args.on else terminal
+            try:
+                core.call("terminal.kill", terminal=address)
+            except CoreError as error:
+                if error.kind not in ("not_found", "finished"):
+                    raise
+
+    def change(value):
+        value["spaces"] = [s for s in value.get("spaces", []) if s.get("id") != args.id]
+
+    edit(core, args.doc, args.on, change)
+    return 0
+
+
+def get(core, args):
+    value, version = read(core, args.doc, args.on)
+    print(json.dumps({"version": version, "value": value}))
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="hc-layout", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--on", default=None, help="another machine's layout")
+    parser.add_argument("--doc", default=DOCUMENT, help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("get").set_defaults(run=get)
+    p = commands.add_parser("find")
+    p.add_argument("terminal")
+    p.set_defaults(run=find)
+    for name, kind, lookup in (("rename-space", "space", space_by_id), ("rename-tab", "tab", tab_by_id)):
+        p = commands.add_parser(name)
+        p.add_argument("id")
+        p.add_argument("name")
+        p.set_defaults(run=rename(kind, lookup))
+    p = commands.add_parser("place")
+    p.add_argument("terminal")
+    p.add_argument("--space", required=True)
+    p.add_argument("--tab")
+    p.add_argument("--space-name")
+    p.add_argument("--folder")
+    p.set_defaults(run=place)
+    p = commands.add_parser("close-space")
+    p.add_argument("id")
+    p.set_defaults(run=close_space)
+    args = parser.parse_args(argv)
+
+    core = None
+    try:
+        core = Core()
+        return args.run(core, args)
+    except Failure as error:
+        print(f"hc-layout: {error}", file=sys.stderr)
+        return 2
+    finally:
+        if core:
+            core.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

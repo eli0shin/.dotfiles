@@ -585,7 +585,7 @@ export function prStatusIdentity(
   return `${repoName}#${pr.number}`;
 }
 
-// The Herdr app's Agents list reads this herdr-core terminal label to nest
+// Horde's Agents list reads this herdr-core terminal label to nest
 // workers under their orchestrator and list each session's watched PRs.
 export const TERMINAL_LABEL = "dotfiles.pi_pr_watch";
 

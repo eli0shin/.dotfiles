@@ -1,7 +1,4 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -85,32 +82,30 @@ export function cleanTitle(value: string): string | undefined {
 }
 
 const run = promisify(execFile);
-type HerdrTab = { id: string; name: string; terminals: { terminal: string; app: string | null }[] };
+type LayoutTab = { tab: { id: string; name: string }; terminals: string[] };
 
-// The window over herdr-core is Herdr app's (herdr-app), or Horde's (horde) when
-// ~/.config/horde/frontend says herdr-frontend. Both CLIs take the same arguments.
-export function herdrFrontend(): "herdr-app" | "horde" {
-  const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-  try {
-    // ASCII whitespace only, as spawn-worker and agent-status trim (trim() also drops a BOM).
-    const selected = readFileSync(join(config, "horde", "frontend"), "utf8").replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, "");
-    return selected === "herdr-frontend" ? "horde" : "herdr-app";
-  } catch {
-    return "herdr-app";
-  }
-}
-
-// The Herdr app shows Pi's terminal title only on unnamed tabs, so Pi writes the
-// tab's real name itself, replacing whatever name the tab has.
+// Horde and the Herdr app show Pi's terminal title only on unnamed tabs, so Pi
+// writes the tab's real name itself, replacing whatever name the tab has. The
+// layout lives in herdr-core; hc-layout edits it whether or not a window is open.
 export async function nameHerdrTab(terminal: string, name: string): Promise<void> {
-  const app = herdrFrontend();
-  const { stdout } = await run(app, ["ls"], { timeout: 5000 });
-  const tabs: HerdrTab[] = JSON.parse(stdout).spaces.flatMap((space: { tabs: HerdrTab[] }) => space.tabs);
-  const tab = tabs.find(t => t.terminals.some(x => x.terminal === terminal));
+  let found: LayoutTab;
+  try {
+    found = JSON.parse((await run("hc-layout", ["find", terminal], { timeout: 5000 })).stdout);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return; // no tab shows this terminal
+    throw error;
+  }
   // A split tab follows its first Pi pane, so other Pis in it don't fight over the name.
-  const lead = tab?.terminals.find(x => x.app === "pi")?.terminal ?? terminal;
-  if (!tab || lead !== terminal || tab.name === name) return;
-  await run(app, ["do", "tab.rename", JSON.stringify({ id: tab.id, name })], { timeout: 5000 });
+  let lead = terminal;
+  if (found.terminals.length > 1) {
+    const { stdout } = await run("hc", ["ls", "--json"], { timeout: 5000 });
+    const pis = new Set(
+      (JSON.parse(stdout).terminals as { address: string; agent?: string }[]).filter(t => t.agent === "pi").map(t => t.address),
+    );
+    lead = found.terminals.find(t => pis.has(t)) ?? terminal;
+  }
+  if (lead !== terminal || found.tab.name === name) return;
+  await run("hc-layout", ["rename-tab", found.tab.id, name], { timeout: 5000 });
 }
 
 /** `writeTabName` is replaceable so tests can observe tab writes without a real Herdr CLI. */

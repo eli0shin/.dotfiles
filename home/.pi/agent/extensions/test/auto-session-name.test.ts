@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -298,52 +298,51 @@ test("the request restates the task after the conversation, and answers parse st
   assert.equal(parseAnswer("GOAL: x\nTITLE: Fix Login\nSHORT: Login"), "Fix Login", "a valid TITLE wins over SHORT");
 });
 
-// A fake app that applies renames, so later `ls` calls see them.
-const FAKE_HERDR_APP = `#!/usr/bin/env node
+// Fake hc-layout and hc over one space's tabs. hc-layout applies renames, so
+// later finds see them; hc ls reports which terminals run Pi.
+const FAKE_HC_LAYOUT = `#!/usr/bin/env node
 const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
-const [, script, command, rename, args] = process.argv;
-const ls = script + ".json";
-if (command === "ls") process.stdout.write(readFileSync(ls, "utf8"));
-else {
-  appendFileSync(script + ".calls", [command, rename, args].join(" ") + "\\n");
-  const { id, name } = JSON.parse(args), state = JSON.parse(readFileSync(ls, "utf8"));
-  for (const tab of state.spaces[0].tabs) if (tab.id === id) tab.name = name;
-  writeFileSync(ls, JSON.stringify(state));
+const [, script, command, id, name] = process.argv;
+const file = require("node:path").join(require("node:path").dirname(script), "tabs.json");
+const tabs = JSON.parse(readFileSync(file, "utf8"));
+if (command === "find") {
+  const tab = tabs.find(t => t.terminals.some(x => x.terminal === id));
+  if (!tab) process.exit(1);
+  process.stdout.write(JSON.stringify({ tab: { id: tab.id, name: tab.name }, terminals: tab.terminals.map(x => x.terminal) }));
+} else {
+  appendFileSync(file + ".calls", [command, id, name].join(" ") + "\\n");
+  for (const tab of tabs) if (tab.id === id) tab.name = name;
+  writeFileSync(file, JSON.stringify(tabs));
 }
 `;
+const FAKE_HC = `#!/usr/bin/env node
+const tabs = JSON.parse(require("node:fs").readFileSync(require("node:path").join(__dirname, "tabs.json"), "utf8"));
+const terminals = tabs.flatMap(t => t.terminals).map(x => ({ address: x.terminal, agent: x.app ?? "fish" }));
+process.stdout.write(JSON.stringify({ terminals }));
+`;
 
-// Only the selected frontend's CLI is installed, so a call to the other one fails.
-async function withFakeHerdrApp(tabs: unknown[], run: (calls: () => Promise<string[]>) => Promise<void>, frontend: "herdr-app" | "horde" = "herdr-app") {
+async function withFakeLayout(tabs: unknown[], run: (calls: () => Promise<string[]>) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "auto-session-name-"));
-  const app = join(root, frontend);
-  await writeFile(`${app}.json`, JSON.stringify({ spaces: [{ id: "sp1", tabs }] }));
-  await writeFile(app, FAKE_HERDR_APP);
-  await chmod(app, 0o755);
-  // The config home is apart from the fake CLIs: horde is both a CLI and a config directory.
-  // The file's word for Horde is still herdr-frontend.
-  const configHome = join(root, "config");
-  if (frontend === "horde") {
-    await mkdir(join(configHome, "horde"), { recursive: true });
-    await writeFile(join(configHome, "horde", "frontend"), "herdr-frontend\n");
+  await writeFile(join(root, "tabs.json"), JSON.stringify(tabs));
+  for (const [name, script] of [["hc-layout", FAKE_HC_LAYOUT], ["hc", FAKE_HC]]) {
+    await writeFile(join(root, name), script);
+    await chmod(join(root, name), 0o755);
   }
-  const path = process.env.PATH, config = process.env.XDG_CONFIG_HOME;
+  const path = process.env.PATH;
   process.env.PATH = `${root}:${path}`;
-  process.env.XDG_CONFIG_HOME = configHome;
   try {
-    await run(async () => (await readFile(`${app}.calls`, "utf8").catch(() => "")).split("\n").filter(Boolean));
+    await run(async () => (await readFile(join(root, "tabs.json.calls"), "utf8").catch(() => "")).split("\n").filter(Boolean));
   } finally {
     process.env.PATH = path;
-    if (config === undefined) delete process.env.XDG_CONFIG_HOME;
-    else process.env.XDG_CONFIG_HOME = config;
     await rm(root, { recursive: true, force: true });
   }
 }
 const tab = (id: string, name: string, ...terminals: [string, string | null][]) =>
   ({ id, name, terminals: terminals.map(([terminal, app]) => ({ terminal, app })) });
-const rename = (id: string, name: string) => `do tab.rename ${JSON.stringify({ id, name })}`;
+const rename = (id: string, name: string) => `rename-tab ${id} ${name}`;
 
 test("nameHerdrTab replaces the name of the tab holding the terminal", async () => {
-  await withFakeHerdrApp([tab("tb1", "1", ["t2", null]), tab("tb2", "tab 2", ["t7", "pi"])], async (calls) => {
+  await withFakeLayout([tab("tb1", "1", ["t2", null]), tab("tb2", "tab 2", ["t7", "pi"])], async (calls) => {
     await nameHerdrTab("t7", "Fix Login Redirects");
     assert.deepEqual(await calls(), [rename("tb2", "Fix Login Redirects")]);
     await nameHerdrTab("t7", "Deploy Hotfix");
@@ -351,21 +350,25 @@ test("nameHerdrTab replaces the name of the tab holding the terminal", async () 
   });
 });
 
-test("nameHerdrTab goes through horde when ~/.config/horde/frontend selects herdr-frontend", async () => {
-  await withFakeHerdrApp([tab("tb1", "1", ["t7", "pi"])], async (calls) => {
-    await nameHerdrTab("t7", "Fix Login Redirects");
-    assert.deepEqual(await calls(), [rename("tb1", "Fix Login Redirects")]);
-  }, "horde");
-});
-
-test("nameHerdrTab leaves a tab that already matches, and a split tab led by another Pi, alone", async () => {
-  await withFakeHerdrApp([tab("tb1", "Fix Login Redirects", ["t7", "pi"])], async (calls) => {
+test("nameHerdrTab leaves a terminal no tab shows alone", async () => {
+  await withFakeLayout([tab("tb1", "1", ["t2", "pi"])], async (calls) => {
     await nameHerdrTab("t7", "Fix Login Redirects");
     assert.deepEqual(await calls(), []);
   });
-  await withFakeHerdrApp([tab("tb1", "1", ["t3", "pi"], ["t7", "pi"])], async (calls) => {
+});
+
+test("nameHerdrTab leaves a tab that already matches, and a split tab led by another Pi, alone", async () => {
+  await withFakeLayout([tab("tb1", "Fix Login Redirects", ["t7", "pi"])], async (calls) => {
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), []);
+  });
+  await withFakeLayout([tab("tb1", "1", ["t3", "pi"], ["t7", "pi"])], async (calls) => {
     await nameHerdrTab("t7", "Fix Login Redirects");
     assert.deepEqual(await calls(), [], "a split tab follows its first Pi pane");
+  });
+  await withFakeLayout([tab("tb1", "1", ["t3", null], ["t7", "pi"])], async (calls) => {
+    await nameHerdrTab("t7", "Fix Login Redirects");
+    assert.deepEqual(await calls(), [rename("tb1", "Fix Login Redirects")], "a shell pane doesn't lead");
   });
 });
 

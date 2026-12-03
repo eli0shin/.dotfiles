@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-// herdr-core does not know which session a Pi terminal runs, unlike legacy
-// herdr's agent_session. agent-status reads this label instead, and the fish
+// herdr-core does not know which session a Pi terminal runs. agent-status
+// reads this label instead, and the fish
 // hook conf.d/hc-pi-resume.fish resumes it when the terminal is reopened.
 export const SESSION_LABEL = "dotfiles.pi_session";
 // The token of the fish shell Pi runs under. A reopened terminal starts a

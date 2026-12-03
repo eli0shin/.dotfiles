@@ -7,8 +7,7 @@ import test from "node:test";
 
 const spawnWorker = resolve(import.meta.dirname, "../../../../.agents/skills/orchestrator/scripts/spawn-worker");
 for (const name of [
-  "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
-  "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "TMUX",
+  "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE",
 ]) {
   delete process.env[name];
 }
@@ -23,28 +22,31 @@ async function executable(path: string, content: string): Promise<void> {
   await chmod(path, 0o755);
 }
 
-// A legacy Herdr pane (HERDR_ENV=1): once repos has opened the worker's
-// Managed Workspace, spawn-worker runs the launcher in its first pane.
-async function legacyHerdr(
+// herdr-core and Horde's layout: hc-layout says this terminal (t4) is in the
+// layout and lists `spaces`; hc starts the worker's terminal as t9, or exits
+// with FAIL_DISPATCH. `calls` logs both; `command` gets `bash <launcher>`.
+async function fakeCore(
   fakeBin: string,
-  workspace: { label: string; created: string },
-  record: { calls?: string; command?: string } = {},
+  record: { calls?: string; command?: string; spaces?: unknown[] } = {},
 ): Promise<void> {
-  const log = record.calls
-    ? `printf 'herdr' >> ${JSON.stringify(record.calls)}
+  const log = (name: string) => record.calls
+    ? `printf '${name}' >> ${JSON.stringify(record.calls)}
 for arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(record.calls)}; done
 printf '\\n' >> ${JSON.stringify(record.calls)}
 `
     : "";
-  const command = record.command ? `printf '%s' "$4" > ${JSON.stringify(record.command)}; ` : "";
-  await executable(join(fakeBin, "herdr"), `#!/bin/sh
-${log}case "$1 $2" in
-  "workspace list")
-    if [ -f ${JSON.stringify(workspace.created)} ]; then
-      echo '{"result":{"workspaces":[{"workspace_id":"w1","label":${JSON.stringify(workspace.label)}}]}}'
-    else echo '{"result":{"workspaces":[]}}'; fi ;;
-  "pane list") echo '{"result":{"panes":[{"workspace_id":"w1","pane_id":"w1:p1"}]}}' ;;
-  "pane run") ${command}exit "\${FAIL_DISPATCH:-0}" ;;
+  const command = record.command ? `for last; do :; done; printf 'bash %s' "$last" > ${JSON.stringify(record.command)}; ` : "";
+  await executable(join(fakeBin, "hc"), `#!/bin/sh
+${log("hc")}case "$1" in
+  run) ${command}[ "\${FAIL_DISPATCH:-0}" = 0 ] || exit "$FAIL_DISPATCH"; echo '{"address":"t9"}' ;;
+esac
+`);
+  const layout = JSON.stringify({ version: 1, value: { spaces: record.spaces ?? [] } });
+  await executable(join(fakeBin, "hc-layout"), `#!/bin/sh
+${log("hc-layout")}case "$1" in
+  find) [ "$2" = t4 ] ;;
+  get) printf '%s\\n' '${layout}' ;;
+  place) echo tab ;;
 esac
 `);
 }
@@ -57,7 +59,7 @@ async function fixture(): Promise<{ root: string; fakeBin: string }> {
 }
 
 async function readInitialPrompt(calls: string): Promise<string> {
-  const match = calls.match(/<bash (\/tmp\/pi-worker\.[A-Za-z0-9]+)>/);
+  const match = calls.match(/<(\/tmp\/pi-worker\.[A-Za-z0-9]+)>/);
   assert.ok(match, "Pi launch command must contain only a short launcher path");
   const launcher = match[1];
   const { root, fakeBin } = await fixture();
@@ -103,8 +105,8 @@ case "$*" in
   *) echo abc123 ;;
 esac
 `);
-  await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
+  await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\npwd\n`);
+  await fakeCore(fakeBin, { command: commandFile });
   await executable(join(fakeBin, "opencode"), `#!/bin/sh
 [ -z "\${OPENCODE_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 4
@@ -117,7 +119,7 @@ printf '%s' "$3" > ${JSON.stringify(received)}
     ...process.env,
     PATH: `${fakeBin}:${process.env.PATH}`,
     TMPDIR: root,
-    HERDR_ENV: "1",
+    HC_TERMINAL_ID: "t4",
     OPENCODE_ORCHESTRATION_SESSION_ID: "session-123",
   };
 
@@ -149,9 +151,9 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
   );
   await executable(
     join(fakeBin, "repos"),
-    `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
+    `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\npwd\n`,
   );
-  await legacyHerdr(fakeBin, { label: "configured-repo@042-implement-widget", created: sessionCreated }, { calls });
+  await fakeCore(fakeBin, { calls });
 
   try {
     const result = spawnSync(
@@ -163,7 +165,8 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
-          HERDR_ENV: "1",
+          SHELL: "/bin/bash",
+          HC_TERMINAL_ID: "t4",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -180,20 +183,23 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
       "Avoid migrations.";
     const log = await readFile(calls, "utf8");
     assert.equal(await readInitialPrompt(log), prompt);
+    const cwd = process.cwd();
     assert.equal(
-      log.replace(/<bash \/tmp\/pi-worker\.[A-Za-z0-9]+>/, "<bash LAUNCHER>"),
+      log.replace(/\/tmp\/pi-worker\.[A-Za-z0-9]+/, "LAUNCHER").replace(/sp[0-9a-f]{32}/g, "SPACE").replace(/tb[0-9a-f]{32}/g, "TAB"),
       "git branch --show-current\n" +
         "git rev-parse --abbrev-ref --symbolic-full-name @{upstream}\n" +
         "git rev-parse HEAD\n" +
         "git rev-parse @{upstream}\n" +
         "tickets show 042-implement-widget\n" +
+        "hc-layout <find> <t4>\n" +
         "git show-ref --verify --quiet refs/heads/042-implement-widget\n" +
         "git ls-remote --exit-code --heads origin refs/heads/042-implement-widget\n" +
-        "repos stack --no-focus 042-implement-widget\n" +
+        "repos stack --no-tmux 042-implement-widget\n" +
         "git rev-parse --path-format=absolute --git-common-dir\n" +
-        "herdr <workspace> <list>\n" +
-        "herdr <pane> <list>\n" +
-        "herdr <pane> <run> <w1:p1> <bash LAUNCHER>\n",
+        "hc-layout <get>\n" +
+        `hc <run> <--bg> <--keep> <--no-parent> <--json> <--cwd> <${cwd}> <--label> <herdr.space=SPACE> <--label> <herdr.tab=TAB> ` +
+        '<--> </bin/bash> <-lic> <bash "$1"; exec "$0" -li> </bin/bash> <LAUNCHER>\n' +
+        `hc-layout <place> <t9> <--space> <SPACE> <--tab> <TAB> <--folder> <${cwd}> <--space-name> <configured-repo@042-implement-widget>\n`,
     );
 
     await rm(calls, { force: true });
@@ -207,7 +213,7 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
-          HERDR_ENV: "1",
+          HC_TERMINAL_ID: "t4",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -219,67 +225,11 @@ test("spawn-worker adds explicit context to the exact ticket handoff", async () 
   }
 });
 
-test("spawn-worker launches Pi in the new Herdr Managed Workspace", async () => {
-  const { root, fakeBin } = await fixture();
-  const calls = join(root, "calls");
-  const workspaceCreated = join(root, "workspace-created");
-  const ticket = "042-implement-widget";
-
-  await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
-  await executable(
-    join(fakeBin, "git"),
-    "#!/bin/sh\ncase \"$*\" in\n  \"branch --show-current\") printf 'main\\n' ;;\n  \"rev-parse --abbrev-ref --symbolic-full-name @{upstream}\") printf 'origin/main\\n' ;;\n  \"rev-parse HEAD\"|\"rev-parse @{upstream}\") printf 'abc123\\n' ;;\n  \"rev-parse --path-format=absolute --git-common-dir\") printf '/work/repo/.git\\n' ;;\nesac\n",
-  );
-  await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(workspaceCreated)}\n`);
-  await executable(
-    join(fakeBin, "herdr"),
-    `#!/bin/sh
-printf 'herdr' >> ${JSON.stringify(calls)}
-for arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done
-printf '\n' >> ${JSON.stringify(calls)}
-if [ "$1 $2" = "workspace list" ]; then
-  if [ -f ${JSON.stringify(workspaceCreated)} ]; then
-    printf '%s\n' '{"id":"test","result":{"type":"workspace_list","workspaces":[{"workspace_id":"w2","label":"repo@main"},{"workspace_id":"w3","label":"repo@042-implement-widget"}]}}'
-  else
-    printf '%s\n' '{"id":"test","result":{"type":"workspace_list","workspaces":[{"workspace_id":"w2","label":"repo@main"}]}}'
-  fi
-fi
-if [ "$1 $2" = "pane list" ]; then
-  printf '%s\n' '{"id":"test","result":{"type":"pane_list","panes":[{"workspace_id":"w2","pane_id":"w2:p1"},{"workspace_id":"w3","pane_id":"w3:p1"}]}}'
-fi
-`,
-  );
-
-  try {
-    const result = spawnSync(spawnWorker, [ticket, "--context", "Keep API stable."], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: `${fakeBin}:${process.env.PATH}`,
-        HERDR_ENV: "1",
-        PI_ORCHESTRATION_SESSION_ID: "session-123",
-      },
-    });
-
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr ?? "");
-    const log = await readFile(calls, "utf8");
-    assert.match(log, /herdr <workspace> <list>/);
-    assert.doesNotMatch(log, /--json/);
-    assert.match(log, /herdr <pane> <run> <w3:p1>/);
-    assert.match(log, /<w3:p1> <bash \/tmp\/pi-worker\./);
-    assert.equal(await readInitialPrompt(log), "/skill:ticket-worker \n\nTicket: 042-implement-widget\nWorker identity: repo@042-implement-widget\nPR base: main\n\nContext:\nKeep API stable.");
-    assert.doesNotMatch(log, /tmux/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("spawn-worker launches Pi in a Herdr app space without changing focus", async () => {
+test("spawn-worker places Pi in Horde's layout without changing focus", async () => {
   const { root, fakeBin } = await fixture();
   const calls = join(root, "calls");
   const received = join(root, "received");
-  const existingSpace = join(root, "existing-space");
-  const adopted = join(root, "adopted");
+  const existingBranch = join(root, "existing-branch");
   const worktree = join(root, "repo-042-implement-widget");
   await import("node:fs/promises").then(({ mkdir }) => mkdir(worktree));
 
@@ -289,7 +239,7 @@ case "$*" in
   "branch --show-current") echo main ;;
   "rev-parse --abbrev-ref --symbolic-full-name @{upstream}") echo origin/main ;;
   "rev-parse --path-format=absolute --git-common-dir") echo /work/repo/.git ;;
-  show-ref*) test -f ${JSON.stringify(existingSpace)} ;;
+  show-ref*) test -f ${JSON.stringify(existingBranch)} ;;
   ls-remote*) exit 1 ;;
   *) echo abc123 ;;
 esac
@@ -300,37 +250,6 @@ echo "Creating worktree..." >&2
 echo "setup output"
 echo ${JSON.stringify(worktree)}
 `);
-  // The app adopts a labeled core terminal into the space it names.
-  await executable(join(fakeBin, "hc"), `#!/bin/sh
-printf '%s' "\${PI_ORCHESTRATION_SESSION_ID-unset}" > ${JSON.stringify(join(root, "hc-role"))}
-printf 'hc' >> ${JSON.stringify(calls)}
-for arg in "$@"; do
-  printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}
-  case "$arg" in herdr.space=*) printf '%s' "\${arg#herdr.space=}" > ${JSON.stringify(adopted)} ;; esac
-done
-printf '\\n' >> ${JSON.stringify(calls)}
-exit "\${FAIL_DISPATCH:-0}"
-`);
-  // Both frontends' CLIs: ~/.config/horde/frontend picks the one called.
-  for (const frontend of ["herdr-app", "horde"]) await executable(join(fakeBin, frontend), `#!/bin/sh
-printf '%s' "\${0##*/}" >> ${JSON.stringify(calls)}
-for arg in "$@"; do printf ' <%s>' "$arg" >> ${JSON.stringify(calls)}; done
-printf '\\n' >> ${JSON.stringify(calls)}
-case "$1 $2" in
-  "ls ")
-    extra=
-    if [ -f ${JSON.stringify(adopted)} ] && [ -z "\${FAIL_DISPATCH:-}" ]; then
-      extra=",{\\"id\\":\\"$(cat ${JSON.stringify(adopted)})\\",\\"name\\":\\"\\",\\"machine\\":null,\\"tabs\\":[]}"
-    fi
-    if [ -f ${JSON.stringify(existingSpace)} ]; then
-      echo '{"spaces":[{"id":"vps/sp9","name":"repo@042-implement-widget","machine":"vps","tabs":[{"terminals":[{"terminal":"vps/t4"}]}]},{"id":"sp1","name":"repo@main","machine":null,"tabs":[{"terminals":[{"terminal":"t4"}]}]},{"id":"sp2","name":"repo@042-implement-widget","machine":null,"tabs":[]}'"$extra"']}'
-    else
-      echo '{"spaces":[{"id":"sp1","name":"repo@main","machine":null,"tabs":[{"terminals":[{"terminal":"t4"}]}]}'"$extra"']}'
-    fi ;;
-  "do space.rename") echo '{"ok":true}' ;;
-esac
-`);
-  await executable(join(fakeBin, "tmux"), `#!/bin/sh\nprintf 'tmux %s\\n' "$*" >> ${JSON.stringify(calls)}\n`);
   await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ "$PI_PARENT_ORCHESTRATION_SESSION_ID" = session-123 ] || exit 4
@@ -341,38 +260,38 @@ printf '%s' "$1" > ${JSON.stringify(received)}
     PATH: `${fakeBin}:${process.env.PATH}`,
     TMPDIR: root,
     SHELL: "/usr/local/bin/fish",
-    XDG_CONFIG_HOME: root,
     HC_TERMINAL_ID: "t4",
     PI_ORCHESTRATION_SESSION_ID: "session-123",
   };
   const launcherOf = (log: string) => {
-    const match = log.match(/<bash> <(\/tmp\/pi-worker\.[A-Za-z0-9]+)>/);
+    const match = log.match(/<(\/tmp\/pi-worker\.[A-Za-z0-9]+)>/);
     assert.ok(match, log);
     return match[1];
   };
   const normalize = (log: string) =>
     log.replace(launcherOf(log), "LAUNCHER").replace(/sp[0-9a-f]{32}/g, "SPACE").replace(/tb[0-9a-f]{32}/g, "TAB");
   const launch = (space: string) =>
-    `hc <run> <--bg> <--keep> <--no-parent> <--cwd> <${worktree}> <--label> <herdr.space=${space}> <--label> <herdr.tab=TAB> ` +
+    `hc <run> <--bg> <--keep> <--no-parent> <--json> <--cwd> <${worktree}> <--label> <herdr.space=${space}> <--label> <herdr.tab=TAB> ` +
     "<--> </usr/local/bin/fish> <-lic> <command $argv[2..]; exec $argv[1] -li> </usr/local/bin/fish> <bash> <LAUNCHER>\n";
+  const place = (space: string, name?: string) =>
+    `hc-layout <place> <t9> <--space> <${space}> <--tab> <TAB> <--folder> <${worktree}>${name ? ` <--space-name> <${name}>` : ""}\n`;
 
   try {
+    // A new worker gets a new space, placed and named in the layout.
+    await fakeCore(fakeBin, { calls });
     const result = spawnSync(spawnWorker, ["042-implement-widget", "--context", "Keep API stable."], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     let log = await readFile(calls, "utf8");
     const launcher = launcherOf(log);
     assert.equal(
       normalize(log),
-      "herdr-app <ls>\n" +
+      "hc-layout <find> <t4>\n" +
         "repos stack --no-tmux 042-implement-widget\n" +
-        "herdr-app <ls>\n" +
+        "hc-layout <get>\n" +
         launch("SPACE") +
-        "herdr-app <ls>\n" +
-        "herdr-app <do> <space.rename> <--id> <SPACE> <--name> <repo@042-implement-widget>\n",
+        place("SPACE", "repo@042-implement-widget"),
     );
-    assert.doesNotMatch(log, /focus|space\.new|tab\.new/);
-    // The terminal hc opens outlives the worker; it must not inherit the orchestrator's role.
-    assert.equal(await readFile(join(root, "hc-role"), "utf8"), "unset");
+    assert.doesNotMatch(log, /horde|focus/);
     const launched = spawnSync("bash", [launcher], { encoding: "utf8", env });
     assert.equal(launched.status, 0, launched.stderr);
     await assert.rejects(stat(launcher), { code: "ENOENT" });
@@ -381,73 +300,31 @@ printf '%s' "$1" > ${JSON.stringify(received)}
       "/skill:ticket-worker \n\nTicket: 042-implement-widget\nWorker identity: repo@042-implement-widget\nPR base: main\n\nContext:\nKeep API stable.",
     );
 
-    // A recovered worker reuses its branch and gets a new tab in its local space.
+    // A recovered worker reuses its branch and gets a new tab in its space.
     await rm(calls);
-    await writeFile(existingSpace, "");
+    await writeFile(existingBranch, "");
+    await fakeCore(fakeBin, {
+      calls,
+      spaces: [{ id: "sp1", name: "repo@main", tabs: [] }, { id: "sp2", name: "repo@042-implement-widget", tabs: [] }],
+    });
     const recovered = spawnSync(spawnWorker, ["042-implement-widget"], { encoding: "utf8", env, input: "" });
     assert.equal(recovered.status, 0, recovered.stderr);
     log = await readFile(calls, "utf8");
     assert.equal(
       normalize(log),
-      "herdr-app <ls>\n" +
-        "repos work --no-tmux 042-implement-widget\n" +
-        "herdr-app <ls>\n" +
-        launch("sp2"),
+      "hc-layout <find> <t4>\nrepos work --no-tmux 042-implement-widget\nhc-layout <get>\n" + launch("sp2") + place("sp2"),
     );
     await rm(launcherOf(log));
 
-    // A failed launch removes the launcher and names no space.
+    // A failed launch removes the launcher and places nothing.
     await rm(calls);
-    await rm(existingSpace);
     const failed = spawnSync(spawnWorker, ["042-implement-widget"], {
       encoding: "utf8", env: { ...env, FAIL_DISPATCH: "1" }, input: "",
     });
     assert.equal(failed.status, 1, failed.stderr);
     log = await readFile(calls, "utf8");
     await assert.rejects(stat(launcherOf(log)), { code: "ENOENT" });
-    assert.doesNotMatch(log, /space\.rename/);
-    await writeFile(existingSpace, "");
-
-    // A terminal this window doesn't show, such as one on another machine
-    // with the same markers, gets no worker. repos would open a legacy Herdr
-    // workspace, and start a Herdr server that inherits this environment.
-    await rm(calls);
-    const elsewhere = spawnSync(spawnWorker, ["042-implement-widget"], {
-      encoding: "utf8", env: { ...env, HC_TERMINAL_ID: "t2" }, input: "",
-    });
-    assert.equal(elsewhere.status, 2, elsewhere.stderr);
-    assert.match(elsewhere.stderr, /must run in a terminal that this computer's herdr-app window shows, or in a legacy Herdr pane/);
-    assert.equal(await readFile(calls, "utf8"), "herdr-app <ls>\n");
-
-    // repos no longer drives tmux, so tmux inside the Herdr app opens a space too.
-    await rm(calls);
-    const inTmux = spawnSync(spawnWorker, ["042-implement-widget"], {
-      encoding: "utf8", env: { ...env, TMUX: "/tmp/tmux-1/default,1,0" }, input: "",
-    });
-    assert.equal(inTmux.status, 0, inTmux.stderr);
-    log = await readFile(calls, "utf8");
-    assert.equal(normalize(log), "herdr-app <ls>\nrepos work --no-tmux 042-implement-widget\nherdr-app <ls>\n" + launch("sp2"));
-    assert.doesNotMatch(log, /tmux (has-session|send-keys)/);
-    await rm(launcherOf(log));
-
-    // With herdr-frontend (Horde) selected, the same flow drives Horde's CLI, horde.
-    await rm(calls);
-    await rm(existingSpace);
-    await import("node:fs/promises").then(({ mkdir }) => mkdir(join(root, "horde")));
-    await writeFile(join(root, "horde", "frontend"), "herdr-frontend\n");
-    const viaFrontend = spawnSync(spawnWorker, ["042-implement-widget"], { encoding: "utf8", env, input: "" });
-    assert.equal(viaFrontend.status, 0, viaFrontend.stderr);
-    log = await readFile(calls, "utf8");
-    assert.equal(
-      normalize(log),
-      "horde <ls>\n" +
-        "repos stack --no-tmux 042-implement-widget\n" +
-        "horde <ls>\n" +
-        launch("SPACE") +
-        "horde <ls>\n" +
-        "horde <do> <space.rename> <--id> <SPACE> <--name> <repo@042-implement-widget>\n",
-    );
-    await rm(launcherOf(log));
+    assert.doesNotMatch(log, /place/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -463,8 +340,8 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
     join(fakeBin, "git"),
     "#!/bin/sh\ncase \"$*\" in\n  \"branch --show-current\") printf 'main\\n' ;;\n  \"rev-parse --abbrev-ref --symbolic-full-name @{upstream}\") printf 'origin/main\\n' ;;\n  \"rev-parse HEAD\"|\"rev-parse @{upstream}\") printf 'abc123\\n' ;;\n  \"rev-parse --path-format=absolute --git-common-dir\") printf '/work/repo/.git\\n' ;;\nesac\n",
   );
-  await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(sessionCreated)}\n`);
-  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created: sessionCreated }, { calls });
+  await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(sessionCreated)}\npwd\n`);
+  await fakeCore(fakeBin, { calls });
 
   try {
     const result = spawnSync(
@@ -476,7 +353,7 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
-          HERDR_ENV: "1",
+          HC_TERMINAL_ID: "t4",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -499,7 +376,7 @@ test("spawn-worker uses non-empty piped stdin as context", async () => {
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH}`,
-          HERDR_ENV: "1",
+          HC_TERMINAL_ID: "t4",
           PI_ORCHESTRATION_SESSION_ID: "session-123",
         },
       },
@@ -528,8 +405,8 @@ case "$*" in
   *) echo abc123 ;;
 esac
 `);
-    await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-    await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
+    await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\npwd\n`);
+    await fakeCore(fakeBin, { command: commandFile });
     await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ -z "\${PI_ORCHESTRATION_SESSION_ID+x}" ] || exit 3
 [ "$PI_PARENT_ORCHESTRATION_SESSION_ID" = session-123 ] || exit 4
@@ -538,7 +415,7 @@ printf '%s' "$1" > ${JSON.stringify(received)}
 `);
     const env = {
       ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root,
-      PI_ORCHESTRATION_SESSION_ID: "session-123", HERDR_ENV: "1",
+      PI_ORCHESTRATION_SESSION_ID: "session-123", HC_TERMINAL_ID: "t4",
     };
     try {
       // Exercise both context input forms. Run the terminal command only after the
@@ -587,9 +464,9 @@ esac
 `);
     await executable(
       join(fakeBin, "repos"),
-      `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
+      `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\npwd\n`,
     );
-    await legacyHerdr(fakeBin, { label: "repo@fcc-1619-pod-identity", created: sessionCreated }, { calls });
+    await fakeCore(fakeBin, { calls });
 
     try {
       const task = "Make the cache server wait for its Pod Identity association.\nKeep the PR a draft.";
@@ -599,14 +476,14 @@ esac
         {
           encoding: "utf8",
           input: input === "stdin" ? `\n${task}\n` : "Piped text must be ignored.\n",
-          env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123" },
+          env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HC_TERMINAL_ID: "t4", PI_ORCHESTRATION_SESSION_ID: "session-123" },
         },
       );
 
       assert.equal(result.status, 0, result.stderr);
       const log = await readFile(calls, "utf8");
       assert.doesNotMatch(log, /^tickets /m);
-      assert.match(log, /^repos stack --no-focus fcc-1619\/pod-identity$/m);
+      assert.match(log, /^repos stack --no-tmux fcc-1619\/pod-identity$/m);
       assert.equal(
         await readInitialPrompt(log),
         "/skill:ticket-worker \n\nBranch: fcc-1619/pod-identity\nWorker identity: repo@fcc-1619-pod-identity\nPR base: main\n\n" +
@@ -635,20 +512,20 @@ esac
 `);
   await executable(
     join(fakeBin, "repos"),
-    `#!/bin/sh\nprintf 'repos %s in %s\\n' "$*" "$PWD" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\n`,
+    `#!/bin/sh\nprintf 'repos %s in %s\\n' "$*" "$PWD" >> ${JSON.stringify(calls)}\ntouch ${JSON.stringify(sessionCreated)}\npwd\n`,
   );
-  await legacyHerdr(fakeBin, { label: "other-repo@fix-cache", created: sessionCreated }, { calls });
+  await fakeCore(fakeBin, { calls });
 
   try {
     const result = spawnSync(spawnWorker, ["--branch", "fix-cache", "--repo", otherRepo, "--task", "Fix the cache."], {
       encoding: "utf8",
       cwd: root,
-      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123" },
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, HC_TERMINAL_ID: "t4", PI_ORCHESTRATION_SESSION_ID: "session-123" },
     });
 
     assert.equal(result.status, 0, result.stderr);
     const log = await readFile(calls, "utf8");
-    assert.match(log, new RegExp(`^repos stack --no-focus fix-cache in ${otherRepo}$`, "m"));
+    assert.match(log, new RegExp(`^repos stack --no-tmux fix-cache in ${otherRepo}$`, "m"));
     assert.equal(
       await readInitialPrompt(log),
       "/skill:ticket-worker \n\nBranch: fix-cache\nWorker identity: other-repo@fix-cache\nPR base: develop\n\nTask:\nFix the cache.",
@@ -661,7 +538,7 @@ esac
 test("spawn-worker rejects invalid handoffs before calling dependencies", async () => {
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
-  for (const command of ["git", "tickets", "repos", "herdr"]) {
+  for (const command of ["git", "tickets", "repos", "hc", "hc-layout"]) {
     await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
   }
   const source = spawnWorker;
@@ -713,7 +590,7 @@ test("spawn-worker rejects an unpublished landing branch before creating a worke
     const { root, fakeBin } = await fixture();
     const called = join(root, "called");
     await executable(join(fakeBin, "git"), fixtureCase.git);
-    for (const command of ["tickets", "repos", "herdr"]) {
+    for (const command of ["tickets", "repos", "hc", "hc-layout"]) {
       await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
     }
 
@@ -744,7 +621,7 @@ test("spawn-worker rejects a detached HEAD before creating a worker", async () =
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
   await executable(join(fakeBin, "git"), "#!/bin/sh\nexit 0\n");
-  for (const command of ["tickets", "repos", "herdr"]) {
+  for (const command of ["tickets", "repos", "hc", "hc-layout"]) {
     await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
   }
 
@@ -772,7 +649,7 @@ test("spawn-worker rejects a detached HEAD before creating a worker", async () =
 
 // A Herdr server that repos autostarted from an orchestrator's shell
 // restored nine saved sessions with that orchestrator's role.
-test("spawn-worker refuses a terminal outside Herdr instead of letting repos start a Herdr server", async () => {
+test("spawn-worker refuses a terminal outside Horde's layout before creating a worktree", async () => {
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
   await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
@@ -783,19 +660,21 @@ case "$*" in
   *) echo abc123 ;;
 esac
 `);
-  for (const command of ["repos", "herdr", "hc", "tmux"]) {
+  await fakeCore(fakeBin);
+  for (const command of ["repos", "hc"]) {
     await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
   }
 
   try {
-    for (const extra of [{}, { TMUX: "/tmp/tmux-1/default,1,0" }, { HC_TERMINAL_ID: "t4" }]) {
+    // No herdr-core terminal, or one the layout doesn't show (such as one on another machine).
+    for (const extra of [{}, { HC_TERMINAL_ID: "t2" }]) {
       const result = spawnSync(spawnWorker, ["ticket-one"], {
         encoding: "utf8",
         input: "",
-        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_CONFIG_HOME: root, PI_ORCHESTRATION_SESSION_ID: "session-123", ...extra },
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, PI_ORCHESTRATION_SESSION_ID: "session-123", ...extra },
       });
       assert.equal(result.status, 2, result.stderr);
-      assert.match(result.stderr, /must run in a terminal that this computer's herdr-app window shows, or in a legacy Herdr pane/);
+      assert.match(result.stderr, /must run in a herdr-core terminal in Horde's layout/);
       await assert.rejects(readFile(called));
     }
   } finally {
@@ -824,15 +703,16 @@ esac
   await executable(join(fakeBin, "repos"), `#!/bin/sh
 ${names.map((name) => `printf '%s=%s\\n' ${name} "\${${name}-unset}" >> ${JSON.stringify(reposEnvironment)}`).join("\n")}
 touch ${JSON.stringify(created)}
+pwd
 `);
-  await legacyHerdr(fakeBin, { label: "repo@ticket-one", created });
+  await fakeCore(fakeBin);
 
   try {
     const result = spawnSync(spawnWorker, ["ticket-one"], {
       encoding: "utf8",
       input: "",
       env: {
-        ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root, HERDR_ENV: "1",
+        ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root, HC_TERMINAL_ID: "t4",
         ...Object.fromEntries(names.map((name) => [name, name === "PI_ORCHESTRATION_SESSION_ID" ? "session-123" : "inherited"])),
         OPENCODE_ORCHESTRATION_SESSION_ID: "",
       },
@@ -877,15 +757,15 @@ case "$*" in
   *) echo abc123 ;;
 esac
 `);
-    await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\n`);
-    await legacyHerdr(fakeBin, { label: "repo@ticket-one", created }, { command: commandFile });
+    await executable(join(fakeBin, "repos"), `#!/bin/sh\ntouch ${JSON.stringify(created)}\npwd\n`);
+    await fakeCore(fakeBin, { command: commandFile });
     await executable(join(fakeBin, "pi"), `#!/bin/sh
 [ "$#" = 3 ] && [ "$1" = --model ] || exit 5
 printf '%s\\n%s' "$2" "$3" > ${JSON.stringify(received)}
 `);
     const env = {
       ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root,
-      HERDR_ENV: "1", PI_ORCHESTRATION_SESSION_ID: "session-123", PI_CODING_AGENT_DIR: agentDir,
+      HC_TERMINAL_ID: "t4", PI_ORCHESTRATION_SESSION_ID: "session-123", PI_CODING_AGENT_DIR: agentDir,
     };
 
     try {
@@ -932,7 +812,7 @@ test("spawn-worker rejects a model that does not name exactly one eligible model
   for (const fixtureCase of cases) {
     const { root, fakeBin } = await fixture();
     const called = join(root, "called");
-    for (const command of ["git", "tickets", "repos", "herdr"]) {
+    for (const command of ["git", "tickets", "repos", "hc", "hc-layout"]) {
       await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
     }
     try {

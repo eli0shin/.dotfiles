@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Report every agent running in herdr or the Herdr app, and its PR watch.
+"""Report every agent in Horde's layout, and its PR watch.
 
-  agent-status            Markdown table: Herdr | Workspace | Tab | Watching | Role
+  agent-status            Markdown table: Workspace | Tab | Watching | Role
   agent-status --signals  JSON triage signals for every agent
 
-Legacy herdr (the TUI) is read when its server is running. The Herdr app is
-read when its window is open or this runs inside herdr-core; only local
-spaces are read. Neither check starts a server. The window is Herdr app's
-(herdr-app), or Horde's (horde) when ~/.config/horde/frontend says herdr-frontend.
+The layout (spaces, tabs, panes) comes from herdr-core through hc-layout, so
+Horde's window need not be open. Only this machine's layout is read, and only
+when herdr-core is already running: hc would start it otherwise.
 
 PR watch state is the newest `pr-watch-state` entry on the session's active
 branch, the entry the pr-watch extension restores on resume.
@@ -34,46 +33,6 @@ def run_json(*args):
     return json.loads(out)
 
 
-def herdr(*args):
-    return run_json("herdr", *args)["result"]
-
-
-def herdr_agents():
-    """Legacy herdr panes running an agent."""
-    if not shutil.which("herdr") or not run_json("herdr", "status", "server", "--json").get("running"):
-        return []
-    workspaces = herdr("workspace", "list")["workspaces"]
-    tabs = {t["tab_id"]: t for t in herdr("tab", "list")["tabs"]}
-    ws_label = {w["workspace_id"]: w.get("label") or w["workspace_id"] for w in workspaces}
-    ws_order = {w["workspace_id"]: i for i, w in enumerate(workspaces)}
-    agents = []
-    for agent in herdr("agent", "list")["agents"]:
-        tab = tabs.get(agent["tab_id"], {})
-        agents.append({
-            "manager": "herdr",
-            "ids": {"pane_id": agent["pane_id"], "workspace_id": agent["workspace_id"]},
-            "workspace": ws_label.get(agent["workspace_id"], agent["workspace_id"]),
-            "tab_label": tab.get("label") or "",
-            "order": (0, ws_order.get(agent["workspace_id"], len(ws_order)), tab.get("number", 0)),
-            "cwd": agent.get("cwd"),
-            "agent": agent.get("agent"),
-            "status": agent.get("agent_status"),
-            "session_file": (agent.get("agent_session") or {}).get("value"),
-        })
-    return agents
-
-
-def herdr_frontend():
-    """The CLI of the window over herdr-core: herdr-app, or horde when the file names herdr-frontend."""
-    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "horde", "frontend")
-    try:
-        with open(path) as f:
-            selected = f.read().strip(" \t\r\n\f\v")
-    except (OSError, UnicodeDecodeError):
-        return "herdr-app"
-    return "horde" if selected == "herdr-frontend" else "herdr-app"
-
-
 def hc_terminal(address):
     # A terminal can end between listing and this read.
     try:
@@ -82,56 +41,84 @@ def hc_terminal(address):
         return {}
 
 
-def herdr_app_agents():
-    """Herdr app terminals running an agent, in local spaces and tabs."""
-    if not shutil.which("hc"):
+def core_running():
+    """Without asking hc, which starts a core when none is running."""
+    if os.environ.get("HC_TERMINAL_ID"):
+        return True
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.exists(os.path.join(state, "herdr-core", "default", "default.sock"))
+
+
+def blocks(node):
+    """Every pane under a layout node, in layout order."""
+    if node.get("type") == "block":
+        yield node
+    for child in node.get("children") or []:
+        yield from blocks(child)
+
+
+def terminal_of(block):
+    content = block.get("content")
+    return content.get("terminal") if isinstance(content, dict) else None
+
+
+def folder_name(folder):
+    """Horde's name for a folder: its last part, ~ for home."""
+    folder = folder.rstrip("/") or "/"
+    return "~" if folder == os.path.expanduser("~") else os.path.basename(folder) or folder
+
+
+def space_name(space, folder_of):
+    """Its name, else Horde's: its first terminal's checkout, else that terminal's folder, else the space's."""
+    if space.get("name"):
+        return space["name"]
+    first = next((t for tab in space.get("tabs", []) for t in map(terminal_of, blocks(tab.get("root") or {})) if t), None)
+    folder = folder_of(first) if first else None
+    if folder:
+        top = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode == 0:
+            folder = top.stdout.strip()
+    return folder_name(folder or space.get("folder") or "")
+
+
+def layout_agents():
+    """Terminals in Horde's layout running an agent, in space, tab, and pane order."""
+    if not shutil.which("hc") or not core_running():
         return []
-    frontend = herdr_frontend()
-    window = None
-    if shutil.which(frontend):
-        listed = subprocess.run([frontend, "ls"], capture_output=True, text=True)
-        if listed.returncode == 0:
-            window = json.loads(listed.stdout)
-    # Without a window, only a herdr-core terminal knows its core is running;
-    # hc starts a core otherwise. Labels then stand in for spaces and tabs.
-    if window is None and not os.environ.get("HC_TERMINAL_ID"):
-        return []
+    spaces = run_json("hc-layout", "get")["value"].get("spaces", [])
+    listed = {t["address"]: t for t in run_json("hc", "ls", "--json")["terminals"] if "/" not in t["address"]}
 
     placed = []
-    if window is None:
-        for t in run_json("hc", "ls", "--json")["terminals"]:
-            if "/" not in t["address"] and t.get("status"):
-                space, _, tab = (t.get("where") or "").partition(" / ")
-                placed.append(({"terminal": t["address"], "status": t["status"]}, {}, space, tab, (1, 0, 0)))
-    else:
-        for s_index, space in enumerate(window["spaces"]):
-            if space.get("machine"):
-                continue
-            for t_index, tab in enumerate(space["tabs"]):
-                for term in tab["terminals"]:
-                    if term.get("app"):
-                        ids = {"space_id": space["id"], "tab_id": tab["id"], "pane_id": term["pane"]}
-                        placed.append((term, ids, space["name"] or "", tab["name"] or str(t_index + 1), (1, s_index, t_index)))
+    for s_index, space in enumerate(spaces):
+        for t_index, tab in enumerate(space.get("tabs", [])):
+            for block in blocks(tab.get("root") or {}):
+                term = listed.get(terminal_of(block))
+                if term and term.get("status"):
+                    ids = {"space_id": space.get("id"), "tab_id": tab.get("id"), "pane_id": block.get("id")}
+                    placed.append((term, ids, space, tab.get("name") or str(t_index + 1), (s_index, t_index)))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        details = list(pool.map(lambda p: hc_terminal(p[0]["terminal"]), placed))
+        details = dict(zip(listed, pool.map(hc_terminal, listed))) if placed else {}
+
+    def folder_of(address):
+        detail = details.get(address) or {}
+        return (detail.get("foreground") or {}).get("cwd") or detail.get("cwd")
+
     agents = []
-    for (term, ids, space, tab, order), detail in zip(placed, details):
-        foreground = detail.get("foreground") or {}
+    for term, ids, space, tab, order in placed:
+        detail = details.get(term["address"]) or {}
         labels = detail.get("labels") or {}
-        # The window's status counts a turn Eli has seen as idle, as herdr
-        # does; without it, the app's seen marker says the same.
-        status = term.get("status")
-        if window is None and status == "done" and labels.get("herdr.seen") == str(detail.get("turn")):
+        # A done turn Eli has seen (on any client) counts as idle.
+        status = term["status"]
+        if status == "done" and labels.get("herdr.seen") == str(detail.get("turn")):
             status = "idle"
         agents.append({
-            "manager": frontend,
-            "ids": {"terminal": term["terminal"], **ids},
-            "workspace": space,
+            "ids": {"terminal": term["address"], **ids},
+            "workspace": space_name(space, folder_of),
             "tab_label": tab,
             "order": order,
-            "cwd": foreground.get("cwd") or detail.get("cwd"),
-            "agent": term.get("app") or (detail.get("status") or {}).get("app"),
+            "cwd": folder_of(term["address"]),
+            "agent": term.get("agent") or (detail.get("status") or {}).get("app"),
             "status": status,
             "session_file": labels.get(HC_SESSION_LABEL),
         })
@@ -215,9 +202,9 @@ def collect():
     this_terminal = os.environ.get("HC_TERMINAL_ID")
 
     rows = []
-    for agent in herdr_agents() + herdr_app_agents():
+    for agent in layout_agents():
         # This session started before hc-session-label loaded still knows itself.
-        if agent["manager"] != "herdr" and agent["ids"]["terminal"] == this_terminal and this_session:
+        if agent["ids"]["terminal"] == this_terminal and this_session:
             agent["session_file"] = agent["session_file"] or this_session
         session_file = agent["session_file"]
         session = load_session(session_file) if agent["agent"] == "pi" and session_file else {}
@@ -276,8 +263,8 @@ def collect():
 
 
 def print_table(rows):
-    print("| Herdr | Workspace | Tab | Watching | Role |")
-    print("|---|---|---|---|---|")
+    print("| Workspace | Tab | Watching | Role |")
+    print("|---|---|---|---|")
     for r in rows:
         state = r["state"]
         tab = r["tab_label"] + (" (this session)" if r["this"] else "")
@@ -292,8 +279,7 @@ def print_table(rows):
             role = r["role"] or "—"
         if r["agent"]["agent"] == "pi" and not r["agent"]["session_file"]:
             role = "session unknown"
-        herdr_kind = {"herdr": "TUI", "herdr-app": "app"}.get(r["agent"]["manager"], "horde")
-        print(f"| {herdr_kind} | {r['workspace']} | {tab} | {watched} | {role} |")
+        print(f"| {r['workspace']} | {tab} | {watched} | {role} |")
 
 
 def pr_statuses(urls):
@@ -397,7 +383,6 @@ def print_signals(rows):
         last_user = session.get("last_user")
         last_assistant = session.get("last_assistant")
         signal = {
-            "manager": agent["manager"],
             "workspace": r["workspace"],
             "tab": r["tab_label"],
             **agent["ids"],
