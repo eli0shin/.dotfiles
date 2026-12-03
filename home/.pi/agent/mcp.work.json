@@ -1,3 +1,10 @@
 {
-  "mcpServers": {}
+  "mcpServers": {
+    "ffs-admin-test": {
+      "url": "https://admin.fanaticscreditcard.dev/api/mcp"
+    },
+    "ffs-admin-prod": {
+      "url": "https://admin.fanaticscreditcard.com/api/mcp"
+    }
+  }
 }
