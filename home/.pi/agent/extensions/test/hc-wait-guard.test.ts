@@ -74,11 +74,51 @@ test("blocks gh watch commands", () => {
   assert.equal(kind("gh pr checks 86"), undefined);
 });
 
-test("ignores waits handed to hc and quoted text", () => {
-  assert.equal(kind("hc run --bg --rm --no-notify --name ci -- gh run watch 123 --exit-status"), undefined);
+test("ignores waits handed to a background hc terminal and quoted text", () => {
+  assert.equal(kind("hc run --bg --rm --name ci -- gh run watch 123 --exit-status"), undefined);
   assert.equal(kind("hc run --bg --name vm 'until ssh host true; do sleep 10; done'"), undefined);
+  assert.equal(kind("hc run --name=vm --bg -- sh -c 'sleep 60'"), undefined);
+  assert.equal(kind("hc run --bg --name w07 'qm disk move 118 scsi3 pve-hdd' 2>&1 | tail -1"), undefined);
   assert.equal(kind("rg -c 'sleep [0-9]+' sessions/*.jsonl"), undefined);
   assert.equal(kind("ssh host 'sleep 30'"), undefined);
+});
+
+test("blocks hc wait in every form, as seen in past sessions", () => {
+  assert.equal(kind("hc wait w07-disk-move --timeout 600 2>&1 | tail -1; hc read w07-disk-move 2>&1 | tail -4"), "hc-wait");
+  assert.equal(kind("hc wait build"), "hc-wait");
+  assert.equal(kind("hc wait web --output ready --timeout 30"), "hc-wait");
+  assert.equal(kind("hc wait --children all"), "hc-wait");
+  assert.equal(kind("cd app && hc run --bg --name t cargo test && hc wait t"), "hc-wait");
+  assert.equal(kind("hc send --wait review 'Recheck the fix'"), "hc-wait");
+  assert.equal(kind("hc send review 'Focus on the first bug'"), undefined);
+  assert.equal(kind("hc read build --lines 40; hc rm build"), undefined);
+});
+
+test("blocks hc run in the foreground or without its exit note", () => {
+  assert.equal(kind("hc run cargo test"), "hc-foreground");
+  assert.equal(kind("hc run --timeout 900 --name x 'make deploy'"), "hc-foreground");
+  assert.equal(kind("hc run --bg --rm --no-notify --name build cargo build --release"), "hc-no-notify");
+  assert.equal(kind("hc exec --on devbox --cwd app git status"), undefined);
+});
+
+test("blocks hc watchers on PR checks, which PR Watch reports", () => {
+  const seen = "hc run --bg --name pr280-ci 'gh pr checks 280 --watch --interval 30 >/dev/null 2>&1; gh pr checks 280'";
+  assert.equal(kind(seen), "hc-pr-watch");
+  assert.equal(kind("hc run --bg --name ci -- gh pr checks 86 --watch"), "hc-pr-watch");
+  assert.equal(kind("hc run --bg --name ci -- timeout 600 gh pr checks 1 --watch"), "hc-pr-watch");
+  assert.equal(kind("hc run --bg --name ci -- bash -c 'gh pr checks 1 --watch'"), "hc-pr-watch");
+  assert.equal(kind("hc run --bg --name ci 'timeout 600 gh pr checks 1 --watch'"), "hc-pr-watch");
+  // A specific workflow run or rerun is fine to watch.
+  assert.equal(kind("hc run --bg --name rerun -- gh run watch 123 --exit-status"), undefined);
+  assert.match(blockReason({ kind: "hc-pr-watch", ci: false }, "t1"), /PR Watch/);
+});
+
+test("block reasons say to end the turn and never offer hc wait", () => {
+  for (const waitKind of ["sleep", "poll-loop", "gh-watch", "hc-wait", "hc-foreground", "hc-no-notify", "hc-pr-watch"] as const) {
+    const reason = blockReason({ kind: waitKind, ci: true }, "t1");
+    assert.match(reason, /end your turn/);
+    assert.doesNotMatch(reason, /`hc wait </);
+  }
 });
 
 test("flags CI polling so the reason can point at PR Watch", () => {
