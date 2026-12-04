@@ -11,7 +11,7 @@ import {
   initTheme,
 } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { Container, Spacer, Text, stripTerminalSequences, visibleWidth, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Box, Container, Spacer, Text, stripTerminalSequences, visibleWidth, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { ThemedText } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/themed-text.js";
 import compactActivity, { ActivityGroup, findChat, installActivityView } from "../compact-activity/index.ts";
 
@@ -504,12 +504,46 @@ test("native expansion still owns PR notification peeks without opening activity
   assert.match(lines(chat).join("\n"), /PR DETAILS/);
 });
 
-test("other injected message types are not PR shortcut targets", () => {
-  const { chat, view } = setup([tool(), notification("OTHER DETAILS", "other-harness")]);
+test("clicking the title of any collapsible custom message toggles it, not just PR notifications", () => {
+  // Shaped like the code-review renderer: padded box, label plus a dim model suffix.
+  const review = new CustomMessageComponent({ role: "custom", customType: "code-review-result",
+    content: "REVIEW FINDINGS", display: true, timestamp: 0 },
+    (_message, { expanded, outputPad }) => {
+      const box = new Box(outputPad, 0);
+      box.addChild(new Text(`${expanded ? "▾" : "▸"} code-review-result · gpt-test`, 0, 0));
+      if (expanded) box.addChild(new Text("REVIEW FINDINGS", 0, 0));
+      return box;
+    });
+  const { chat, view } = setup([review]);
+  let output = lines(chat);
+  const title = output.findIndex((line) => line.includes("▸ code-review-result"));
+  assert.ok(title >= 0);
+  const start = output[title].indexOf("▸");
+  assert.notEqual(chat.handleMouse({ ...click(title, output.length), x: start - 1 })?.handled, true,
+    "padding beside the title is not a toggle");
+  assert.equal(chat.handleMouse({ ...click(title, output.length), x: start })?.handled, true);
+  output = lines(chat);
+  assert.match(output.join("\n"), /▾ code-review-result · gpt-test[\s\S]*REVIEW FINDINGS[\s\S]*− collapse/);
+  chat.handleMouse({ ...click(output.findIndex((line) => line.includes("− collapse")), output.length), x: 2 });
+  assert.doesNotMatch(lines(chat).join("\n"), /REVIEW FINDINGS/);
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /REVIEW FINDINGS/, "Ctrl+Shift+O peeks at it too");
+  view.resetExpansion(false);
+  assert.doesNotMatch(lines(chat).join("\n"), /REVIEW FINDINGS/);
+});
+
+test("custom messages that do not collapse are not shortcut targets", () => {
+  // A static "▸" title that never flips is not collapsible (usage-limit resume).
+  const fixed = () => new CustomMessageComponent({ role: "custom", customType: "other-harness",
+    content: "OTHER DETAILS", display: true, timestamp: 0 },
+    (_message, { expanded }) => new Text(`▸ other${expanded ? "\nOTHER DETAILS" : ""}`, 0, 0));
+  const plain = () => new CustomMessageComponent({ role: "custom", customType: "plain-harness",
+    content: "OTHER DETAILS", display: true, timestamp: 0 });
+  const { chat, view } = setup([tool(), fixed()]);
   view.toggleLatestGroup();
   assert.match(lines(chat).join("\n"), /− 1 command/);
   assert.doesNotMatch(lines(chat).join("\n"), /OTHER DETAILS/);
-  const onlyOther = setup([notification("OTHER DETAILS", "other-harness")]);
+  const onlyOther = setup([fixed(), plain()]);
   onlyOther.view.toggleLatestGroup();
   assert.equal(onlyOther.redraws(), 0);
   const full = setup([notification()]);

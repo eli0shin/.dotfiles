@@ -20,7 +20,6 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { notificationLabelFromDetails } from "../pr-watch.ts";
 import { CompactToolView, type ToolState } from "./tool-view.ts";
 import { trackCellSize } from "./display-image.ts";
 import { ImageGrid } from "./image-grid.ts";
@@ -51,21 +50,42 @@ type Split = {
 };
 
 // Pi 1.4 keeps custom-message identity/expansion on the native component.
-// Unknown shapes and other injected message types are not shortcut targets.
-type PrNotificationState = { message: { details?: unknown }; _expanded: boolean };
+// A custom message is collapsible when its renderer draws a "▸ label" title
+// collapsed and "▾ label" expanded (PR watch, code review, ...). Messages that
+// render the same either way, or use Pi's default box, are not toggle targets.
+type CollapsibleState = { message: { customType?: string }; _expanded: boolean; label: string };
 
-function prNotificationState(component: Component): PrNotificationState | undefined {
+const WIDE = 10_000;
+const collapsibleLabels = new WeakMap<CustomMessageComponent, string | null>();
+
+function titleLabel(component: CustomMessageComponent, marker: "▸" | "▾"): string | undefined {
+  const title = component.render(WIDE).map((line) => stripTerminalSequences(line).trim()).find(Boolean);
+  return title?.startsWith(`${marker} `) ? title.slice(2) : undefined;
+}
+
+function collapsibleState(component: Component): CollapsibleState | undefined {
   if (!(component instanceof CustomMessageComponent)) return undefined;
-  const state = component as unknown as { message?: { customType?: string }; _expanded?: boolean };
-  return state.message?.customType === "pr-watch-harness" && typeof state._expanded === "boolean"
-    ? state as PrNotificationState
-    : undefined;
+  const state = component as unknown as { message?: { customType?: string }; _expanded?: unknown };
+  if (!state.message || typeof state._expanded !== "boolean") return undefined;
+  let label = collapsibleLabels.get(component);
+  if (label === undefined) {
+    // Probe both states once; the label does not depend on expansion.
+    const expanded = state._expanded;
+    component.setExpanded(false);
+    const collapsed = titleLabel(component, "▸");
+    component.setExpanded(true);
+    const open = titleLabel(component, "▾");
+    component.setExpanded(expanded);
+    label = collapsed !== undefined && collapsed === open ? collapsed : null;
+    collapsibleLabels.set(component, label);
+  }
+  return label === null ? undefined : { message: state.message, _expanded: state._expanded, label };
 }
 
 // CustomMessageComponent supports setExpanded(), but Pi 1.4 does not give it
 // a mouse toggle. Keep that state on the native component so global/keyboard
-// expansion and title clicks all control the same notification.
-class PrNotificationView extends MouseRegion {
+// expansion and title clicks all control the same message.
+class CollapsibleMessageView extends MouseRegion {
   private titleRows = new Map<number, { start: number; end: number }>();
   readonly notification: CustomMessageComponent;
   private content: Container;
@@ -90,7 +110,7 @@ class PrNotificationView extends MouseRegion {
 
   render(width: number): string[] {
     this.content.children = [this.notification];
-    if (prNotificationState(this.notification)!._expanded) {
+    if (collapsibleState(this.notification)!._expanded) {
       const line = truncateToWidth(this.style(" − collapse"), width);
       const labelWidth = visibleWidth(line);
       this.content.addChild(new MouseRegion(new Text(line, 0, 0), (event) => {
@@ -101,8 +121,8 @@ class PrNotificationView extends MouseRegion {
     }
     const lines = super.render(width);
     this.titleRows.clear();
-    const state = prNotificationState(this.notification)!;
-    let remaining = `${state._expanded ? "▾" : "▸"} ${notificationLabelFromDetails(state.message.details)}`;
+    const state = collapsibleState(this.notification)!;
+    let remaining = `${state._expanded ? "▾" : "▸"} ${state.label}`;
     // Measure the actual rendered title, including wrapped rows and outputPad.
     // Stop before the payload: clicking details must still select text/open links.
     for (const [y, line] of lines.entries()) {
@@ -289,7 +309,7 @@ export class ActivityView extends Container {
   private notificationPeekNativeExpanded = false;
   private trace?: ActivityTrace;
   private notificationStates = new WeakMap<Component, boolean>();
-  private notificationViews = new WeakMap<CustomMessageComponent, PrNotificationView>();
+  private notificationViews = new WeakMap<CustomMessageComponent, CollapsibleMessageView>();
 
   private source: Container;
   private redraw: () => void;
@@ -328,7 +348,7 @@ export class ActivityView extends Container {
     // Only touch rendered transcript entries, not Pi's global tool preference.
     for (const child of this.source.children) {
       if (child instanceof ToolExecutionComponent ||
-          (child instanceof CustomMessageComponent && prNotificationState(child))) child.setExpanded(expanded);
+          collapsibleState(child)) (child as CustomMessageComponent).setExpanded(expanded);
     }
   }
 
@@ -427,7 +447,7 @@ export class ActivityView extends Container {
       return false;
     };
     for (const [index, child] of this.source.children.entries()) {
-      const notification = prNotificationState(child);
+      const notification = collapsibleState(child);
       if (this.trace?.enabled && notification && this.notificationStates.get(child) !== notification._expanded) {
         this.trace.record("notification-state", { notification: this.trace.id(child), expanded: notification._expanded,
           before: this.notificationStates.get(child) ?? null, globalExpanded: this.getExpanded() });
@@ -457,8 +477,8 @@ export class ActivityView extends Container {
       } else if (child instanceof CustomMessageComponent && notification) {
         let detail = this.notificationViews.get(child);
         if (!detail) {
-          detail = new PrNotificationView(child, (control) => {
-            const expanded = control === "collapse" ? false : !prNotificationState(child)!._expanded;
+          detail = new CollapsibleMessageView(child, (control) => {
+            const expanded = control === "collapse" ? false : !collapsibleState(child)!._expanded;
             child.setExpanded(expanded);
             if (this.shortcutBlock === child) this.shortcutBlock = undefined;
             this.trace?.record("notification-expansion", { notification: this.trace.id(child),
@@ -475,7 +495,7 @@ export class ActivityView extends Container {
       }
     }
     flush();
-    // Native Ctrl+O still owns PR notifications. It never affects activity groups.
+    // Native Ctrl+O still owns collapsible messages. It never affects activity groups.
     if (this.shortcutBlock instanceof CustomMessageComponent && this.notificationPeekNativeExpanded !== this.getExpanded()) {
       this.shortcutBlock = undefined;
     }
@@ -496,9 +516,9 @@ export class ActivityView extends Container {
   }
 
   private latestBlock(): ActivityGroup | CustomMessageComponent | undefined {
-    return this.children.map((child) => child instanceof PrNotificationView ? child.notification : child)
+    return this.children.map((child) => child instanceof CollapsibleMessageView ? child.notification : child)
       .filter((child): child is ActivityGroup | CustomMessageComponent =>
-      child instanceof ActivityGroup || prNotificationState(child) !== undefined).at(-1);
+      child instanceof ActivityGroup || collapsibleState(child) !== undefined).at(-1);
   }
 
   traceSnapshot(): void {
@@ -511,7 +531,7 @@ export class ActivityView extends Container {
       }
     }
     for (const child of this.source.children) {
-      const notification = prNotificationState(child);
+      const notification = collapsibleState(child);
       if (notification) this.trace?.record("notification-state", { notification: this.trace.id(child),
         reason: "snapshot", expanded: notification._expanded, globalExpanded: this.getExpanded() });
       else if (!this.enabled && child instanceof ToolExecutionComponent) {
@@ -535,7 +555,7 @@ export class ActivityView extends Container {
       latest.toggle(true);
       expanded = latest.expanded;
     } else {
-      expanded = !prNotificationState(latest)!._expanded;
+      expanded = !collapsibleState(latest)!._expanded;
       this.notificationPeekNativeExpanded = this.getExpanded();
       latest.setExpanded(expanded);
       this.trace?.record("notification-expansion", { notification: this.trace.id(latest), reason: "shortcut", expanded });
@@ -671,7 +691,7 @@ export default function compactActivity(pi: ExtensionAPI): void {
   pi.on("session_shutdown", cleanup);
 
   pi.registerShortcut("ctrl+shift+o", {
-    description: "Toggle the latest activity or PR notification block without expanding individual tool output",
+    description: "Toggle the latest activity or collapsible message block without expanding individual tool output",
     handler: () => { installed?.view.toggleLatestGroup(); },
   });
 

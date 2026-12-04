@@ -73,7 +73,8 @@ until every review in its batch has finished, and then the batch's results
 arrive together, with one turn for all of them. The message
 names the review session ID, reviewer model, and task context, so parallel
 reviews stay distinguishable. It renders as a collapsed `▸ code-review-result`
-(or `▸ code-review-failed`) row; `Ctrl+O` shows the full text.
+(or `▸ code-review-failed`) row; click the title, press `Ctrl+Shift+O` while it is
+the latest block, or press `Ctrl+O` to show the full text.
 
 While any review the session started is running, the footer shows `reviewing`
 in the warning color.

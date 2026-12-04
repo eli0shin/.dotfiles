@@ -88,7 +88,7 @@ test("nested tool and PR notification expansion is observed separately from oute
   assert.ok(h.events.some((event) => event.event === "group-state" && event.expandedTools === 1 && !event.expanded));
   const notice = new CustomMessageComponent({ role: "custom", customType: "pr-watch-harness",
     content: "PRIVATE NOTIFICATION", display: true, timestamp: 0 },
-    (_message, { expanded }) => new Text(expanded ? "PRIVATE NOTIFICATION" : "notification", 0, 0));
+    (_message, { expanded }) => new Text(expanded ? "▾ notification\nPRIVATE NOTIFICATION" : "▸ notification", 0, 0));
   h.chat.addChild(notice); h.render();
   h.view.toggleLatestGroup(); h.render();
   assert.ok(h.events.some((event) => event.event === "notification-expansion" && event.reason === "shortcut" && event.expanded));
@@ -102,7 +102,7 @@ test("checkpoints observe the displayed state without reconciling or collapsing 
     const h = setup();
     const notice = new CustomMessageComponent({ role: "custom", customType: "pr-watch-harness",
       content: "PRIVATE NOTIFICATION", display: true, timestamp: 0 },
-      (_message, { expanded }) => new Text(expanded ? "PRIVATE NOTIFICATION" : "notification", 0, 0));
+      (_message, { expanded }) => new Text(expanded ? "▾ notification\nPRIVATE NOTIFICATION" : "▸ notification", 0, 0));
     h.chat.addChild(notice); h.view.toggleLatestGroup(); h.render();
     assert.match(notice.render(80).join("\n"), /PRIVATE NOTIFICATION/);
     h.view.enabled = compact;
