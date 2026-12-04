@@ -40,6 +40,10 @@ set -gx OPENCODE_BROWSER_TOOLS all
 set -gx DD_TOKEN_STORAGE file
 set -gx HOMEBREW_NO_REQUIRE_TAP_TRUST 1
 
+if test -n "$HC_TERMINAL_ID"
+    set -gx BROWSER horde-open
+end
+
 if test -r "$HOME/.config/certs/homelab-local-ca.crt"
     set -gx NODE_EXTRA_CA_CERTS "$HOME/.config/certs/homelab-local-ca.crt"
 end

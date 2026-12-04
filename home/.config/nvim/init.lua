@@ -2,6 +2,7 @@ require 'nvim-config'
 require 'motions'
 require 'autocommands'
 require('horde-navigator').setup()
+require('horde-open').setup()
 require 'lazy-setup'
 
 --  To check the current status of your plugins, run
