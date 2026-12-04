@@ -83,10 +83,11 @@ function createHarness({ mode = "tui" }: { mode?: string } = {}) {
     sent,
     statuses,
     reviews,
+    tools,
     setSessionId: (id: string) => { sessionId = id; },
     setIdle: (value: boolean) => { idle = value; },
     emit: (event: string, payload: unknown = {}) => handlers.get(event)?.(payload, ctx()),
-    callTool: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx()),
+    callTool: (name: string, params: unknown, toolCallId = "call-1") => tools.get(name).execute(toolCallId, params, undefined, undefined, ctx()),
     /** Pi appends the delivered message and emits message_end, as the agent loop does. */
     deliver(sentMessage: Sent) {
       const message = { role: "custom", ...sentMessage.message };
@@ -301,4 +302,73 @@ test("non-interactive modes wait for the findings", async () => {
   assert.match(result.content[0].text, /Sync findings/);
   assert.equal(harness.reviews.length, 0);
   assert.deepEqual(activeCodeReviews(harness.branch), []);
+});
+
+test("continue_code_review takes no task context and drops one a caller still passes", () => {
+  const tool = createHarness().tools.get("continue_code_review");
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["reviewSessionId"]);
+  assert.deepEqual(
+    tool.prepareArguments({ reviewSessionId: "review-1", taskContext: "Addressed all findings", focus: "a.ts" }),
+    { reviewSessionId: "review-1" },
+  );
+});
+
+test("reviews started in one response arrive together, with one turn", async () => {
+  const harness = createHarness();
+  await harness.emit("session_start", { reason: "startup" });
+  harness.branch.push({
+    type: "message",
+    id: "response-1",
+    message: { role: "assistant", content: [{ type: "toolCall", id: "call-a" }, { type: "toolCall", id: "call-b" }] },
+  });
+  await harness.callTool("run_code_review", { taskContext: "PR 1" }, "call-a");
+  await harness.callTool("run_code_review", { taskContext: "PR 2" }, "call-b");
+  // A review from a later response is its own batch.
+  harness.branch.push({ type: "message", id: "response-2", message: { role: "assistant", content: [{ type: "toolCall", id: "call-c" }] } });
+  await harness.callTool("run_code_review", { taskContext: "PR 3" }, "call-c");
+
+  harness.reviews[0]!.result.resolve({ output: "PR 1 findings", sessionId: "review-1", aborted: false });
+  await tick();
+  assert.equal(harness.sent.length, 0);
+
+  harness.reviews[2]!.result.resolve({ output: "PR 3 findings", sessionId: "review-3", aborted: false });
+  await tick();
+  assert.equal(harness.sent.length, 1);
+  assert.match(harness.sent[0]!.message.content, /PR 3 findings/);
+
+  harness.reviews[1]!.result.resolve({ output: "", sessionId: "review-2", aborted: false, error: "rate limited" });
+  await tick();
+  assert.equal(harness.sent.length, 3);
+  assert.match(harness.sent[1]!.message.content, /PR 1 findings/);
+  assert.match(harness.sent[2]!.message.content, /failed: rate limited/);
+  assert.deepEqual(harness.sent[1]!.options, { triggerTurn: false });
+  assert.deepEqual(harness.sent[2]!.options, { triggerTurn: true, deliverAs: "followUp" });
+
+  for (const sent of harness.sent) await harness.deliver(sent);
+  assert.deepEqual(activeCodeReviews(harness.branch), []);
+});
+
+test("a batch dropped from Pi's queue is resent together when the run settles", async () => {
+  const harness = createHarness();
+  await harness.emit("session_start", { reason: "startup" });
+  harness.branch.push({
+    type: "message",
+    id: "response-1",
+    message: { role: "assistant", content: [{ type: "toolCall", id: "call-a" }, { type: "toolCall", id: "call-b" }] },
+  });
+  await harness.callTool("run_code_review", {}, "call-a");
+  await harness.callTool("run_code_review", {}, "call-b");
+  harness.setIdle(false);
+  harness.reviews[0]!.result.resolve({ output: "one", sessionId: "review-1", aborted: false });
+  harness.reviews[1]!.result.resolve({ output: "two", sessionId: "review-2", aborted: false });
+  await tick();
+  assert.equal(harness.sent.length, 2);
+
+  harness.setIdle(true);
+  await harness.emit("agent_settled", { aborted: false });
+  assert.equal(harness.sent.length, 4);
+  assert.deepEqual(harness.sent.slice(2).map((sent) => sent.options), [
+    { triggerTurn: false },
+    { triggerTurn: true, deliverAs: "followUp" },
+  ]);
 });

@@ -1,6 +1,8 @@
 - Follow existing repo conventions and use existing patterns before inventing new ones.
 - Keep changes scoped to the request; do not refactor unrelated code.
+- In another team's repo, change only what the task asks for. A problem you find there, such as a test failing on its `main` or a bug in code the task doesn't touch, goes to Eli as a one-line report; never open a ticket, branch or PR for it. A stray PR against another team's repo damages the team's standing with them.
 - Resolve merge and rebase conflicts by hand: read both sides of each conflict, edit the file, and check the result before continuing. Never write a script to resolve conflicts.
+- A failing or flaky test means something is broken, and fixing it is part of the work. Who caused it decides only which PR carries the fix: a failure already on `main` gets its own PR, in a repo Eli's team owns. Fix a flake by finding its cause in the test, the app, or the environment. You're done when every test you ran passes on its first attempt.
 - Prefer `rg` over `find`.
 - Never run `find ..` or recursively search the user’s home directory.
 - After completing non-trivial code changes, call the `run_code_review` tool to self-review, and act on its findings before your final response. Skip it for documentation-only, trivial, or non-production changes.

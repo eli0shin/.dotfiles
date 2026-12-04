@@ -38,8 +38,8 @@ export function buildReviewPrompt(taskContext?: string): string {
 }
 
 /** Build the prompt for a continued review session. */
-export function buildContinuedReviewPrompt(taskContext?: string): string {
-  return appendTaskContext(CONTINUATION_PROMPT, taskContext);
+export function buildContinuedReviewPrompt(): string {
+  return CONTINUATION_PROMPT;
 }
 
 function reviewIdentity(sessionId: string, model?: string, taskContext?: string): string[] {

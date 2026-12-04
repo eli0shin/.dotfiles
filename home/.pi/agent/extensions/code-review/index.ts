@@ -96,7 +96,30 @@ function prepareTaskContextArguments<T>(args: unknown): T {
   return { ...rest, taskContext: focus } as T;
 }
 
+// A re-review takes no context: the review session already holds its ticket and
+// reads the diff itself. Calls that still pass it have it dropped.
+function prepareContinueArguments<T>(args: unknown): T {
+  if (!args || typeof args !== "object") return args as T;
+
+  const { focus: _focus, taskContext: _taskContext, ...rest } = args as Record<string, unknown>;
+  return rest as T;
+}
+
 type ReviewRunner = { startReview: typeof startReview; runReview: typeof runReview };
+
+/** The assistant entry whose tool calls include this call, so reviews it started share a batch. */
+function responseEntryId(ctx: ExtensionContext, toolCallId: string | undefined): string | undefined {
+  if (!toolCallId) return undefined;
+  const branch = ctx.sessionManager.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i] as { type?: string; id?: string; message?: { role?: string; content?: unknown } };
+    if (entry.type !== "message" || entry.message?.role !== "assistant" || !Array.isArray(entry.message.content)) continue;
+    if (entry.message.content.some((block: { type?: string; id?: string }) => block.type === "toolCall" && block.id === toolCallId)) {
+      return entry.id;
+    }
+  }
+  return undefined;
+}
 
 function toActiveReview({ runId, reviewSessionId, model, taskContext, startedAt }: ReviewJob): ActiveReview {
   return {
@@ -262,17 +285,31 @@ export function registerCodeReview(
     const recorded = activeCodeReviews(branch).map((review) => review.runId).sort().join("\n");
     if (desired.map((review) => review.runId).sort().join("\n") !== recorded) saveState(desired);
 
-    for (const job of jobs) {
-      if (!job.result || (job.sentAt && !retry(job))) continue;
-      job.sentAt = undefined;
-      deliver(job, triggerTurn);
-    }
+    const resend = jobs.filter((job) => job.result && (!job.sentAt || retry(job)));
+    for (const job of resend) job.sentAt = undefined;
+    const batches = new Map(resend.map((job) => [job.batchId, job]));
+    for (const job of batches.values()) deliverBatch(job, triggerTurn);
     updateStatus();
+  }
+
+  /**
+   * Send a batch's results once none of its reviews is still running, so the
+   * reviews one response started arrive together. Only the last message starts
+   * a turn; the others join it.
+   */
+  function deliverBatch(job: ReviewJob, triggerTurn: boolean): void {
+    if (!currentCtx || job.ownerSessionId !== currentSessionId) return;
+    const batch = jobsFor(job.ownerSessionId).filter((other) => other.batchId === job.batchId);
+    if (batch.some((other) => !other.result)) return;
+    const branch = currentCtx.sessionManager.getBranch();
+    const sendable = batch.filter((other) => !other.sentAt && !hasDeliveredResult(branch, other.runId));
+    for (const other of batch) if (!other.sentAt && hasDeliveredResult(branch, other.runId)) settle(other.runId);
+    sendable.forEach((other, index) => deliver(other, triggerTurn && index === sendable.length - 1));
   }
 
   function onFinished(job: ReviewJob): void {
     updateStatus();
-    deliver(job);
+    deliverBatch(job, true);
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -339,7 +376,13 @@ export function registerCodeReview(
   async function review(
     ctx: ExtensionContext,
     prompt: string,
-    options: { model: ReturnType<typeof reviewModel>; taskContext?: string; sessionId?: string; signal?: AbortSignal },
+    options: {
+      model: ReturnType<typeof reviewModel>;
+      taskContext?: string;
+      sessionId?: string;
+      signal?: AbortSignal;
+      toolCallId?: string;
+    },
   ) {
     const thinkingLevel = pi.getThinkingLevel();
     if (ctx.mode !== "tui") {
@@ -372,13 +415,15 @@ export function registerCodeReview(
       sessionId: options.sessionId,
     });
     const taskContext = options.taskContext?.trim() || undefined;
+    const runId = randomUUID();
     const job: ReviewJob = {
-      runId: randomUUID(),
+      runId,
       reviewSessionId: started.sessionId,
       ...(started.model && { model: started.model }),
       ...(taskContext && { taskContext }),
       startedAt: Date.now(),
       ownerSessionId: ctx.sessionManager.getSessionId(),
+      batchId: responseEntryId(ctx, options.toolCallId) ?? runId,
       controller,
     };
     saveState([...activeCodeReviews(ctx.sessionManager.getBranch()), toActiveReview(job)]);
@@ -419,7 +464,7 @@ export function registerCodeReview(
       model: Type.Optional(Type.String({ description: modelDescription() })),
     }),
     prepareArguments: prepareTaskContextArguments,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const model = reviewModel(ctx, params.model);
       const reviewer = model ? ` with ${model.id}` : "";
       onUpdate?.({ content: [{ type: "text", text: `Reviewing current changes${reviewer}…` }], details: {} });
@@ -427,6 +472,7 @@ export function registerCodeReview(
         model,
         taskContext: params.taskContext,
         signal,
+        toolCallId,
       });
     },
   });
@@ -451,10 +497,9 @@ export function registerCodeReview(
       reviewSessionId: Type.String({
         description: "Exact full review session ID returned by run_code_review",
       }),
-      taskContext: Type.Optional(Type.String({ description: TASK_CONTEXT_DESCRIPTION })),
     }),
-    prepareArguments: prepareTaskContextArguments,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    prepareArguments: prepareContinueArguments,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       if (findRunningJob(params.reviewSessionId.trim())) {
         throw new Error(
           `Review ${params.reviewSessionId} is still running; its findings will arrive in a code-review-result message.`,
@@ -462,11 +507,11 @@ export function registerCodeReview(
       }
       onUpdate?.({ content: [{ type: "text", text: "Continuing code review…" }], details: {} });
       const stored = await reviewSessionModel(params.reviewSessionId, ctx.cwd);
-      return review(ctx, buildContinuedReviewPrompt(params.taskContext), {
+      return review(ctx, buildContinuedReviewPrompt(), {
         model: stored ? findModel(ctx.modelRegistry, stored.provider, stored.modelId) : ctx.model,
-        taskContext: params.taskContext,
         sessionId: params.reviewSessionId,
         signal,
+        toolCallId,
       });
     },
   });

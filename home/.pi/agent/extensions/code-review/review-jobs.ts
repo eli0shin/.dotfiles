@@ -9,6 +9,8 @@ import type { ReviewResult } from "./types.ts";
 export type ReviewJob = ActiveReview & {
   /** The Pi session that started the review and receives its result. */
   ownerSessionId: string;
+  /** Reviews started in the same assistant response share a batch and are delivered together. */
+  batchId: string;
   controller: AbortController;
   /** Set when the review finishes, successfully or not. */
   result?: ReviewResult;

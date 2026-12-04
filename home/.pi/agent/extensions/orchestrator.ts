@@ -37,7 +37,7 @@ Proposals, guards, edge cases, and review findings the user turned down, one lin
 Open questions put to the user and not yet answered, each with the orchestrator's recommendation.
 
 ## Live workers
-One line per worker still running or with an open PR: ticket or branch, PR number, and what it is waiting on.
+One line per worker still running or with an open PR: ticket or branch, PR number, its review session IDs, and what it is waiting on.
 
 ## Commitments
 What the orchestrator told the user it would or would not do next.

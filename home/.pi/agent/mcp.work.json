@@ -5,6 +5,9 @@
     },
     "ffs-admin-prod": {
       "url": "https://admin.fanaticscreditcard.com/api/mcp"
+    },
+    "ffs-admin-preview": {
+      "url": "https://p-bf1d05a4d662-admin.fanaticscreditcard.dev/api/mcp"
     }
   }
 }

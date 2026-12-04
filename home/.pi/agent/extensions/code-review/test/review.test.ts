@@ -40,11 +40,11 @@ test("buildReviewPrompt adds task context without selecting review areas", () =>
 });
 
 test("buildContinuedReviewPrompt permits retracting prior findings", () => {
-  const prompt = buildContinuedReviewPrompt("FCC-114: retry limits");
+  const prompt = buildContinuedReviewPrompt();
   assert.match(prompt, /prior review conversation in this session/);
   assert.match(prompt, /Retract a prior finding/);
   assert.match(prompt, /Do not require preservation of code/);
-  assert.match(prompt, /Task context: FCC-114: retry limits/);
+  assert.doesNotMatch(prompt, /Task context:/);
 });
 
 test("buildAdvisoryMessage tells the agent to verify findings skeptically", () => {

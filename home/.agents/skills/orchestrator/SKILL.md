@@ -39,7 +39,11 @@ Pass `--repo <path>` before the ticket name when workers in different repos shar
 
 ## Judge worker reports
 
-A `<worker-message>` carries a worker's `ask_orchestrator` request or its reply to your message. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user: a decision only they can make, a review finding the worker declined, work it left undone. Never settle a user decision yourself, and never let one drop.
+A `<worker-message>` carries a worker's `ask_orchestrator` request or its reply to your message. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user: a decision only they can make, a declined review finding that passes the scope test in Act on the review, work the worker left undone. Never settle a user decision yourself, and never let one drop.
+
+A failing or flaky test a worker reports in a repo the user's team owns is work, never a user decision. When its fix lies outside the worker's ticket, because it is broken on the landing branch or flakes in code the ticket doesn't touch, create a ticket for the fix under the map, block the worker's ticket on it when the worker's CI needs it, and spawn its worker.
+
+Another team's repo is theirs: a worker there changes only what its ticket asks for. A failure, bug or finding a worker reports in another team's code goes to the user as a one-line report. Never ticket it, spawn a worker for it, or open a PR for it; a stray PR against another team's repo damages the user's team's standing with them.
 
 ## Establish the run
 
@@ -112,22 +116,24 @@ Classify the event:
 - **Comment, review, or review thread:** inspect the feedback and decide whether worker action is needed. If it is, send the accepted items with `message-worker`. The worker does not receive PR feedback directly.
 - **Failed or cancelled CI:** PR Watch does not send this event to you; the worker receives it.
 - **Merge conflict:** PR Watch does not send this event to you; the worker receives it.
-- **Successful CI-finished event for a new PR head:** call `run_code_review`. The worker does not receive this event.
-- **CI finished for a merge commit:** PR Watch reports the landing-branch runs of the most recently merged worker PR's merge commit once; a later merge replaces one still settling. Inspect them with `gh run view`. Spawn a worker to fix a failure the merged change caused; report other failures to the user.
+- **Successful CI-finished event for a new PR head:** review that head, as below. The worker does not receive this event.
+- **CI finished for a merge commit:** PR Watch reports the landing-branch runs of the most recently merged worker PR's merge commit once; a later merge replaces one still settling. Inspect them with `gh run view`. Spawn a worker to fix every failure: one the merged change caused goes back to a fix for that change, and any other failure in a repo the user's team owns gets its own ticket. Report a failure in another team's repo to the user.
 
 Before review, confirm the successful checks belong to the current head. Apply the merge compatibility gate below when the PR is otherwise ready to merge.
 
 In `taskContext`, give the ticket, the PR, and the worker worktree, so the reviewer reviews the worker's change rather than your checkout.
 
+A PR's first review uses `run_code_review`. Every later head of that PR continues the same review sessions with `continue_code_review`, one call per session, so each reviewer checks its earlier findings against the new head instead of reviewing the whole change from scratch. Keep each PR's review session IDs with its worker.
+
 The reviewer inspects the complete diff, files, PR metadata, comments, threads, checks, and actual generated outputs. When multiple PRs become reviewable together, emit one `run_code_review` call per PR in the same response so reviews run concurrently.
 
 Reviews run on the configured review model. Pass `run_code_review`'s `model` only when the user explicitly asks for a reviewer model. When the user asks for reviews from several models, emit one call per model in the same response, and treat the PR as reviewed only when every requested review covers the current head.
 
-A review cycle is complete only when the review covers the current successfully checked head. If the head moved, review it again.
+A review cycle is complete only when the review covers the current successfully checked head. If the head moved, continue the review.
 
 ## Act on the review
 
-Act as the final authority on review feedback. Assess delegated findings and existing PR feedback against the map, the ticket, ADRs, designs, and repository contracts using the returned evidence and allowed PR context; do not pass through feedback that conflicts with those sources. Hold every finding that would add a guard, fallback, or constraint to the map's rule on guards. A finding that changes the plan goes to the user before any worker. Derive the next action from the evidence rather than asking the reviewer for a routing label. When the user says they left review comments, read the `review-comments` skill to find them.
+Act as the final authority on review feedback. Assess delegated findings and existing PR feedback against the map, the ticket, ADRs, designs, and repository contracts using the returned evidence and allowed PR context; do not pass through feedback that conflicts with those sources. Pass a finding to a worker or the user only when it shows the PR fails a behavior its ticket asks for, or breaks existing behavior the diff changes. Drop the rest without raising it: edge cases and rare states in nearby behavior, and requests for behavior the ticket doesn't ask for. Code added in response to an earlier finding gets the same test. Doubt a finding only one of several reviewers raised. Hold every finding that would add a guard, fallback, or constraint to the map's rule on guards. A finding that changes the plan goes to the user before any worker. Derive the next action from the evidence rather than asking the reviewer for a routing label. When the user says they left review comments, read the `review-comments` skill to find them.
 
 - If the worker must change code, regenerate outputs, or initiate missing verification, send all accepted actionable findings in one `message-worker` message. Never request review by tagging a bot. Then yield for the worker's update.
 - If no worker action is needed but checks or another external operation are already running, yield for the next event.

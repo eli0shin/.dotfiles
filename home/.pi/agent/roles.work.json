@@ -7,7 +7,7 @@
     ]
   },
   "review": {
-    "default": "openai-codex/gpt-6.2-astra",
+    "default": "claude-bridge/claude-opus-5-5",
     "eligible": [
       "openai-codex/gpt-6.2-astra",
       "claude-bridge/claude-opus-5-5",

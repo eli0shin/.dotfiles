@@ -67,7 +67,10 @@ arguments such as `branch <ref>` and `commit <sha>` are not currently parsed.
 A tool-started review no longer blocks the session: an orchestrator can take new
 requests and PR Watch events while reviews run. When a review finishes, its
 findings (or its failure) arrive as a `code-review-result` message that starts a
-turn if the agent is idle, or follows the current run if it is busy. The message
+turn if the agent is idle, or follows the current run if it is busy. Reviews
+started in the same assistant response are a batch: a finished review waits
+until every review in its batch has finished, and then the batch's results
+arrive together, with one turn for all of them. The message
 names the review session ID, reviewer model, and task context, so parallel
 reviews stay distinguishable. It renders as a collapsed `▸ code-review-result`
 (or `▸ code-review-failed`) row; `Ctrl+O` shows the full text.
@@ -98,8 +101,9 @@ review. `continue_code_review` rejects a review session that is still running.
 ## Review continuation
 
 `run_code_review` returns a full review session ID, and its result message repeats it. To re-review fixes, call
-`continue_code_review` with that exact ID. The continued reviewer retains its
-prior prompt, research, tool calls, and findings. The continuation prompt tells
+`continue_code_review` with that exact ID. It takes no task context: the
+continued reviewer retains its prior prompt, research, tool calls, and findings,
+and reads the current diff itself. The continuation prompt tells
 it to retract prior findings when new evidence shows that they were false or out
 of scope.
 
