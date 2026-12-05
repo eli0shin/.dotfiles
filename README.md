@@ -150,12 +150,13 @@ On the Mac, keep this script running in a dedicated terminal/pane:
 ~/.dotfiles/home/.local/bin/herdr-share elioshinsky@omarchy
 ```
 
-The default relay is `ssh://elioshinsky@devbox.home.arpa:2222`. On the home
-LAN, the LAN Ingress Boundary forwards that port to devbox SSH on port 22,
-without requiring Tailscale on the Mac. Your iPhone keeps its usual devbox
-connection on port 22. For a directly reachable relay, pass its normal SSH
-target explicitly. The Mac needs a running herdr-core and SSH; the script never
-starts a core. Set `HERDR_SHARE_HC_SOCKET` to share a non-default core socket.
+The default relay is `ssh://elioshinsky@devbox.home.arpa:22`. On the home
+network's zone VLANs (such as Trusted), that name resolves to devbox's own
+address, so the Mac reaches devbox SSH directly without requiring Tailscale.
+Your iPhone keeps its usual devbox connection on port 22. For a directly
+reachable relay, pass its normal SSH target explicitly. The Mac needs a running
+herdr-core and SSH; the script never starts a core. Set `HERDR_SHARE_HC_SOCKET`
+to share a non-default core socket.
 
 The Mac initiates outbound SSH and reverse-forwards herdr-core's Unix socket.
 It does **not** enable macOS Remote Login, run an SSH server, or open a TCP
