@@ -12,8 +12,8 @@ if (( $# > 1 )) || [[ ${1:-} == -* ]]; then
     exit 2
 fi
 
-# The LAN Ingress Boundary proxies 2222 to devbox SSH without Tailscale.
-target=${1:-ssh://elioshinsky@devbox.home.arpa:2222}
+# From the home network's zone VLANs, devbox.home.arpa is devbox itself.
+target=${1:-ssh://elioshinsky@devbox.home.arpa:22}
 command -v ssh >/dev/null || {
     printf 'herdr-share: missing dependency: ssh\n' >&2
     exit 1
