@@ -39,7 +39,7 @@ Pass `--repo <path>` before the ticket name when workers in different repos shar
 
 ## Judge worker reports
 
-A `<worker-message>` carries a worker's `ask_orchestrator` request or its reply to your message. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user: a decision only they can make, a declined review finding that passes the scope test in Act on the review, work the worker left undone. Never settle a user decision yourself, and never let one drop.
+A `<worker-message>` carries a worker's `ask_orchestrator` request, its reply to your message, or the final reply of every run it ends. A stop message may predate your reply to the worker's last request; check what you have already sent before resending. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user: a decision only they can make, a declined review finding that passes the scope test in Act on the review, work the worker left undone. Never settle a user decision yourself, and never let one drop.
 
 A failing or flaky test a worker reports in a repo the user's team owns is work, never a user decision. When its fix lies outside the worker's ticket, because it is broken on the landing branch or flakes in code the ticket doesn't touch, create a ticket for the fix under the map, block the worker's ticket on it when the worker's CI needs it, and spawn its worker.
 

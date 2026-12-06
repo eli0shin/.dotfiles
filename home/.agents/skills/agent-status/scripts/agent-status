@@ -420,10 +420,8 @@ def print_signals(rows):
             settlement = state.get("latestWorkerSettlement") or {}
             signal["orchestrator"] = r["orchestrator"]
             signal["branch"] = state.get("workerBranch")
-            # PR Watch forwards a worker's finished turn to the orchestrator
-            # only when the worker watches no PR; otherwise the orchestrator
-            # waits for PR events and never sees the worker stop.
-            signal["last_turn_reaches_orchestrator"] = bool(settlement) and not settlement.get("hadWatchedPr")
+            # PR Watch forwards every finished turn a worker records.
+            signal["last_turn_reaches_orchestrator"] = bool(settlement)
         out.append(signal)
     json.dump(out, sys.stdout, indent=2)
     print()

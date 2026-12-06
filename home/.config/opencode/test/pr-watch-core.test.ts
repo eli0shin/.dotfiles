@@ -236,7 +236,7 @@ test("an OpenCode worker publishes its watched PR membership", async () => {
   }
 });
 
-test("an OpenCode parent reports a worker that settles without a PR", async () => {
+test("an OpenCode parent reports every worker settlement, with or without a PR", async () => {
   const root = await mkdtemp(join(tmpdir(), "opencode-pr-watch-core-"));
   const coordinationRoot = join(root, "orchestrations");
   const worker = await createPrWatchController({
@@ -265,8 +265,13 @@ test("an OpenCode parent reports a worker that settles without a PR", async () =
     await worker.settle("assistant-one", "Implementation stopped before opening a PR.");
     await parent.initialize();
     await parent.poll();
-    assert.match(messages.join("\n"), /worker main stopped without opening a pr/i);
+    assert.match(messages.join("\n"), /worker main stopped and responded with the following message/i);
     assert.match(messages.join("\n"), /Implementation stopped/);
+
+    await worker.observeShell("gh pr create", `${prUrl}\n`, true);
+    await worker.settle("assistant-two", "The PR is open and needs a decision on the column name.");
+    await parent.poll();
+    assert.match(messages.join("\n"), /needs a decision on the column name/);
   } finally {
     worker.dispose();
     parent.dispose();

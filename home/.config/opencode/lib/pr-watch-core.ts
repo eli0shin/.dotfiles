@@ -463,7 +463,7 @@ function statusSummary(state: WatchState): string {
     }),
     ...(state.pendingShaUpdate ? [`  SHA ${state.pendingShaUpdate.sha.slice(0, 7)}: CI complete`] : []),
     ...(state.pendingWorkerSettlements ?? []).map(
-      (settlement) => `  worker ${settlement.branch}: stopped without a watched PR`,
+      (settlement) => `  worker ${settlement.branch}: stopped`,
     ),
   ];
   const lines = [
@@ -1018,7 +1018,7 @@ export async function createPrWatchController(options: ControllerOptions) {
           pending.workerSessionId !== workerSessionId ||
           `${pending.workerSessionId}:${pending.assistantEntryId}` === latestID,
       );
-      if (!latest || latest.hadWatchedPr || !latestID || resolvedSettlements.has(latestID)) continue;
+      if (!latest || !latestID || resolvedSettlements.has(latestID)) continue;
       if (
         state.pendingWorkerSettlements.some(
           (pending) => `${pending.workerSessionId}:${pending.assistantEntryId}` === latestID,
@@ -1264,7 +1264,7 @@ export async function createPrWatchController(options: ControllerOptions) {
       if (pendingShaUpdate) messages.push(buildShaMessage(pendingShaUpdate));
       for (const settlement of pendingWorkerSettlements) {
         messages.push(
-          `worker ${settlement.branch} stopped without opening a pr and responded with the following message:\n\n${settlement.response}`,
+          `worker ${settlement.branch} stopped and responded with the following message:\n\n${settlement.response}`,
         );
       }
       if (!messages.length) return;

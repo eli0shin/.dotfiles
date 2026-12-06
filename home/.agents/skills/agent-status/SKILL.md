@@ -10,7 +10,7 @@ The answer is a **triage**: what Eli must do, what to push, and what to close. T
 Run [`scripts/agent-status --signals`](scripts/agent-status) for per-agent JSON and `scripts/agent-status` for the table. It reads this machine's Horde layout from herdr-core, whether or not Horde's window is open. Fields that need reading:
 
 - `herdr_status: done` means the agent finished a turn Eli hasn't viewed yet.
-- `last_turn_reaches_orchestrator: false` means the orchestrator never learns that this worker stopped. PR Watch forwards a worker's finished turn only when the worker watches no PR, and failed CI and conflicts go only to the worker.
+- `last_turn_reaches_orchestrator: false` means the orchestrator never learns that this worker stopped. PR Watch forwards every finished turn a worker records, but failed CI and conflicts go only to the worker.
 - `linked_prs` and `linked_runs` are GitHub PRs and runs that the last assistant message links. A run's `waiting_jobs` are waiting for approval.
 - `human_reviews` excludes bots and the PR author.
 - A Pi with no `session_file` ("session unknown" in the table) started before the `hc-session-label` extension loaded, so its role, watch, and messages are unknown. Classify it from `hc read <terminal> --lines 100`, and tell Eli that `/reload` in it fixes this.

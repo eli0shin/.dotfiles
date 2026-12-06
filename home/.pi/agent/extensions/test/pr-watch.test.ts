@@ -1339,7 +1339,7 @@ for (const stopReason of ["toolUse", "length", "deferred", "pending"] as const) 
   });
 }
 
-test("associated workers do not publish a settlement while a background code review is active", async () => {
+test("associated workers publish every settlement, even while a background code review is active", async () => {
   const harness = createHarness();
   const original = process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
   process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = "session-123";
@@ -1358,9 +1358,12 @@ test("associated workers do not publish a settlement while a background code rev
     ]);
     await harness.startSession();
     await harness.settleAgent();
-    assert.equal((await harness.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+    assert.deepEqual(
+      (await harness.readWorkerSnapshot("session-123", "worker-session")).latestSettlement,
+      { assistantEntryId: "assistant-waiting", response: "Waiting for the review.", hadWatchedPr: false },
+    );
 
-    // The result message cleared the review; the run it started settles normally.
+    // The run the review result started settles too.
     harness.setBranchEntries([
       { type: "custom", id: "state-1", customType: "code-review-state", data: { active: [review] } },
       waiting,
@@ -1383,7 +1386,7 @@ test("associated workers do not publish a settlement while a background code rev
   }
 });
 
-test("orchestration delivers each latest no-PR settlement once and suppresses watched-PR settlements", async () => {
+test("orchestration delivers each latest settlement once, with or without a PR", async () => {
   const harness = createHarness();
   const original = process.env.PI_ORCHESTRATION_SESSION_ID;
   startsAsOrchestrator("session-123");
@@ -1400,7 +1403,7 @@ test("orchestration delivers each latest no-PR settlement once and suppresses wa
     assert.match(harness.sentMessages[0] ?? "", /^<worker-message>\nNot a user message\.[\s\S]*<\/worker-message>/);
     assert.match(
       harness.sentMessages[0] ?? "",
-      /worker 009-worker-recovery stopped without opening a pr and responded with the following message:\n\nA required credential is missing\./,
+      /worker 009-worker-recovery stopped and responded with the following message:\n\nA required credential is missing\./,
     );
     assert.match(harness.sentMessages[0] ?? "", /<!-- pr-watch-delivery:/);
     assert.deepEqual(harness.sentMessageDetails[0], { label: "worker-message" });
@@ -1424,10 +1427,11 @@ test("orchestration delivers each latest no-PR settlement once and suppresses wa
       hadWatchedPr: true,
     });
     await harness.runPoll();
-    assert.equal(harness.sentMessages.length, 2);
+    assert.equal(harness.sentMessages.length, 3);
+    assert.match(harness.sentMessages[2] ?? "", /worker 009-worker-recovery stopped and responded with the following message:\n\nThe pull request is open\./);
 
-    // A reply to the orchestrator arrives even with a PR, and a later CI
-    // settlement in the same snapshot does not replace it.
+    // A reply to the orchestrator and a later settlement in the same snapshot
+    // both arrive.
     await harness.writeWorkerSnapshot("session-123", "worker-session", [104], {
       branch: "009-worker-recovery",
       assistantEntryId: "assistant-five",
@@ -1438,16 +1442,16 @@ test("orchestration delivers each latest no-PR settlement once and suppresses wa
       { assistantEntryId: "assistant-six", response: "Decision for you: rename the column?" },
     ]);
     await harness.runPoll();
-    assert.equal(harness.sentMessages.length, 3);
-    assert.match(harness.sentMessages[2] ?? "", /rename the column\?/);
+    assert.equal(harness.sentMessages.length, 4);
+    assert.match(harness.sentMessages[3] ?? "", /rename the column\?/);
     assert.match(
-      harness.sentMessages[2] ?? "",
+      harness.sentMessages[3] ?? "",
       /worker 009-worker-recovery replied to your message:\nRepository: \/work\/repos\/\.git\n\nDecision for you: keep the empty-ID refusal\?/,
     );
-    assert.doesNotMatch(harness.sentMessages[2] ?? "", /Fixed the failing check/);
-    assert.deepEqual(harness.sentMessageDetails[2], { label: "worker-message" });
+    assert.match(harness.sentMessages[3] ?? "", /worker 009-worker-recovery stopped and responded with the following message:\n\nFixed the failing check\./);
+    assert.deepEqual(harness.sentMessageDetails[3], { label: "worker-message" });
     await harness.runPoll();
-    assert.equal(harness.sentMessages.length, 3);
+    assert.equal(harness.sentMessages.length, 4);
   } finally {
     await harness.shutdown();
     if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
@@ -1503,7 +1507,7 @@ test("orchestration delivers every reply from a worker without a PR once", async
     await parent.runPoll();
     assert.equal(parent.sentMessages.length, 1);
     assert.match(parent.sentMessages[0] ?? "", /replied to your message:[\s\S]*First answer\.[\s\S]*replied to your message:[\s\S]*Second answer\./);
-    assert.doesNotMatch(parent.sentMessages[0] ?? "", /stopped without opening a pr/);
+    assert.doesNotMatch(parent.sentMessages[0] ?? "", /stopped and responded/);
     await parent.runPoll();
     assert.equal(parent.sentMessages.length, 1);
   });
@@ -1645,7 +1649,7 @@ test("a quota-paused worker is not reported stopped and its parent hears when it
     await withOrchestrator(async (parent) => {
       assert.equal(parent.sentMessages.length, 1);
       assert.match(parent.sentMessages[0]!, /Worker ticket-one is paused.*scheduled to resume.*Do not restart it/);
-      assert.doesNotMatch(parent.sentMessages[0]!, /stopped without/);
+      assert.doesNotMatch(parent.sentMessages[0]!, /stopped and responded/);
       await parent.runPoll();
       assert.equal(parent.sentMessages.length, 1);
 
@@ -1655,7 +1659,7 @@ test("a quota-paused worker is not reported stopped and its parent hears when it
       await worker.runPoll();
       await parent.runPoll();
       assert.match(parent.sentMessages[1]!, /Worker ticket-one automatically resumed/);
-      assert.doesNotMatch(parent.sentMessages[1]!, /stopped without/);
+      assert.doesNotMatch(parent.sentMessages[1]!, /stopped and responded/);
       await parent.runPoll();
       assert.equal(parent.sentMessages.length, 2);
     }, { stateRoot: worker.stateRoot });

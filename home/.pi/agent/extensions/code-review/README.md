@@ -81,10 +81,7 @@ in the warning color.
 
 The session's `code-review-state` custom entry lists its active reviews: a
 review is added when the tool starts it and removed when its result message
-reaches the transcript. PR Watch reads this state (`activeCodeReviews` in
-`state.ts`) and does not report a worker's settlement while a review is active,
-so a worker that ends its turn to wait for a review does not look stopped to its
-orchestrator. The run started by the review result settles and reports normally.
+reaches the transcript.
 
 Reviews run in the Pi process and survive `/reload` and session switches; a
 review that finishes while its session is not active is delivered when that
@@ -119,7 +116,7 @@ an overlay with the markdown-rendered findings and the action choices.
 
 - `index.ts` — command + tool registration, background delivery, and footer status
 - `review-jobs.ts` — process-wide registry of running background reviews
-- `state.ts` — the `code-review-state` entry and `code-review-result` message types; PR Watch imports `activeCodeReviews`
+- `state.ts` — the `code-review-state` entry and `code-review-result` message types
 - `code-review-runner.ts` — creates the isolated SDK session, streams output, and reports failures
 - `code-review-message.ts` — builds the review task prompt and the advisory message
 - `code-review-ui.ts` — the overlay and in-progress widget

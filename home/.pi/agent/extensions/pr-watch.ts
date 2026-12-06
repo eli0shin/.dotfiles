@@ -7,7 +7,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { activeCodeReviews } from "./code-review/state.ts";
 import { orchestratorInstructions } from "./orchestrator.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
 
@@ -1532,9 +1531,6 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   async function captureWorkerSettlement(ctx: ExtensionContext, aborted: boolean): Promise<void> {
     if (!state.workerOrchestrationSessionId || !(await refreshWorkerBranch())) return;
-    // A worker waiting on a background code review has not stopped: the review's
-    // result starts its next run, and that run's settlement is reported instead.
-    if (activeCodeReviews(ctx.sessionManager.getBranch()).length > 0) return;
 
     const entry = [...ctx.sessionManager.getBranch()].reverse().find(
       (candidate) => candidate.type === "message" && candidate.message.role === "assistant",
@@ -1683,7 +1679,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         workerSessionId, branch, assistantEntryId: `quota-paused:${quotaWait.failureId}`, kind: "quota-paused",
         response: `Worker ${branch} is paused at its Claude usage limit and scheduled to resume at ${new Date(quotaWait.dueAt).toISOString()}. Do not restart it.`,
       });
-      else if (latestSettlement && !latestSettlement.hadWatchedPr &&
+      else if (latestSettlement &&
         !replies?.some((reply) => reply.assistantEntryId === latestSettlement.assistantEntryId)) notices.push({
         workerSessionId, branch, assistantEntryId: latestSettlement.assistantEntryId, response: latestSettlement.response,
       });
@@ -2657,7 +2653,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       const repository = settlement.gitCommonDir ? `\nRepository: ${settlement.gitCommonDir}` : "";
       return `worker ${settlement.branch} replied to your message:${repository}\n\n${settlement.response}`;
     }
-    return `worker ${settlement.branch} stopped without opening a pr and responded with the following message:\n\n${settlement.response}`;
+    return `worker ${settlement.branch} stopped and responded with the following message:\n\n${settlement.response}`;
   }
 
   function asHarnessNotification(body: string, label: NotificationLabel): string {
@@ -3679,7 +3675,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ask_orchestrator",
     label: "Ask orchestrator",
-    description: "Send the orchestrator anything it must act on or take to the user: a decision you need, a blocker, a review finding you declined, or work you left undone. Once you have a PR, your final reply reaches the orchestrator only when it answers an orchestrator message; everything else goes through this tool. State what you need and include evidence, attempted remedies, and your recommendation. Worker sessions only; sender identity and parent are supplied by the harness.",
+    description: "Send the orchestrator something it must act on or take to the user (a decision you need, a blocker, a review finding you declined, or work you left undone) while you keep working. Your final reply always reaches the orchestrator, so when you are about to stop, end your turn with the request instead of calling this tool. State what you need and include evidence, attempted remedies, and your recommendation. Worker sessions only; sender identity and parent are supplied by the harness.",
     parameters: Type.Object({
       request: Type.String({ minLength: 1, maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "The decision, help, or report the orchestrator must act on" }),
       context: Type.Optional(Type.String({ maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "Relevant evidence, attempted remedies, alternatives, and your recommendation" })),
@@ -3889,7 +3885,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         }),
         ...(state.pendingShaUpdate ? [`  SHA ${state.pendingShaUpdate.sha.slice(0, 7)}: CI complete`] : []),
         ...state.pendingWorkerSettlements.map(
-          (settlement) => `  worker ${settlement.branch}: stopped without a watched PR`,
+          (settlement) => `  worker ${settlement.branch}: stopped`,
         ),
         ...(state.pendingMessages ?? []).map((message) => message.worker ? `  worker ${message.worker.branch}: message` : "  orchestrator message"),
       ];
