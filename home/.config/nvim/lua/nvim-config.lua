@@ -11,6 +11,11 @@ vim.opt.number = true
 -- You can also add relative line numbers, to help with jumping.
 --  Experiment for yourself to see if you like it!
 vim.opt.relativenumber = true
+-- Size the number column to the widest number instead of reserving 3 digits.
+vim.opt.numberwidth = 1
+-- Right-align every number, so the current line's absolute number sits in the
+-- same column as the relative ones (the built-in column left-aligns it).
+vim.opt.statuscolumn = '%s%=%{%&number || &relativenumber ? "%l " : ""%}'
 
 -- Enable mouse mode, can be useful for resizing splits for example!
 vim.opt.mouse = 'a'
@@ -34,8 +39,8 @@ vim.opt.breakindent = true
 vim.opt.ignorecase = true
 vim.opt.smartcase = true
 
--- Keep signcolumn on by default
-vim.opt.signcolumn = 'yes'
+-- Draw signs in the number column instead of a separate column
+vim.opt.signcolumn = 'number'
 
 -- Set update time (affects CursorHold event and swap file writing)
 -- Higher values improve performance, lower values improve responsiveness

@@ -6,6 +6,8 @@ return {
   ---@type render.md.UserConfig
   opts = {
     latex = { enabled = false },
+    -- Heading and code block icons already render inline; skip the gutter copies.
+    sign = { enabled = false },
   },
   keys = {
     { '<leader>m', group = '[M]arkdown' },
