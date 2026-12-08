@@ -88,7 +88,7 @@ export class CompactToolView extends Container {
     this.styleError = styleError;
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const state = this.source as unknown as ToolShell;
     if (!(state.contentBox instanceof Box) || !(state.selfRenderContainer instanceof Container) ||
         !(state.contentText instanceof Text) || !(state.contentTextRegion instanceof MouseRegion)) return this.source.render(width);

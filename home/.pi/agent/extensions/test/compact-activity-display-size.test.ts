@@ -52,7 +52,7 @@ const screenshotPng = encode(2000, 1500, "screenshot", "png");
 
 type Sent = { controls: string; bytes: Buffer; width: number; height: number };
 // Reassemble the image a rendered line actually transmits to the terminal.
-function sent(lines: string[]): Sent[] {
+function sent(lines: readonly string[]): Sent[] {
   const result: Sent[] = [];
   for (const line of lines) {
     const kitty = [...line.matchAll(/\x1b_G([^;]*);([^\x1b]*)\x1b\\/g)];

@@ -52,11 +52,14 @@ export function buildAskClaudeParams(defaults: AskClaudeDefaults) {
 	const trueDefault = defaults.isolated ? " (default)" : "";
 	const falseDefault = defaults.isolated ? "" : " (default)";
 	const modeValues: readonly AskClaudeMode[] = defaults.allowFull ? ["read", "full", "none"] : ["read", "none"];
+	const thinkingValues = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+	// StringEnum returns a pi-schema Schema, which TypeBox's Type.Object types as unknown;
+	// Type.Unsafe restores the value type without changing the JSON schema.
 	return Type.Object({
 		prompt: Type.String({ description: `The question or task for Claude Code. ${visibility} Don't research up front, let Claude explore.` }),
-		mode: Type.Optional(StringEnum(modeValues, { description: modeDescription(defaults) })),
+		mode: Type.Optional(Type.Unsafe<AskClaudeMode>(StringEnum(modeValues, { description: modeDescription(defaults) }))),
 		model: Type.Optional(Type.String({ description: 'Claude model (e.g. "opus", "sonnet", "haiku", or full ID). Defaults to "opus".' })),
-		thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Thinking effort level. Omit to use Claude Code's default." })),
+		thinking: Type.Optional(Type.Unsafe<(typeof thinkingValues)[number]>(StringEnum(thinkingValues, { description: "Thinking effort level. Omit to use Claude Code's default." }))),
 		isolated: Type.Optional(Type.Boolean({ description: `When true${trueDefault}, Claude sees only this prompt (clean session). When false${falseDefault}, Claude sees the recorded conversation history.` })),
 	});
 }

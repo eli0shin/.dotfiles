@@ -102,7 +102,7 @@ export class ImageGrid extends Container {
     }
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     this.children = [];
     const cell = getCellDimensions();
     const cellWidth = Math.max(1, Math.round(cell.widthPx));

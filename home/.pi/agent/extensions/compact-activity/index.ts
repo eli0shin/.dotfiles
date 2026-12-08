@@ -108,7 +108,7 @@ class CollapsibleMessageView extends MouseRegion {
     this.style = style;
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     this.content.children = [this.notification];
     if (collapsibleState(this.notification)!._expanded) {
       const line = truncateToWidth(this.style(" − collapse"), width);
@@ -219,7 +219,7 @@ export class ActivityGroup extends Container {
     this.recordState("activity-command", before);
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const commands = this.members.filter((member) => member.kind === "command").length;
     const reads = this.members.filter((member) => member.kind === "read").length;
     const edits = this.members.filter((member) => member.kind === "edit").length;
@@ -510,7 +510,7 @@ export class ActivityView extends Container {
     }
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     this.updateGroups();
     return super.render(width);
   }

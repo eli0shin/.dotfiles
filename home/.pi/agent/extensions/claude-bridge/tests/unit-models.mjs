@@ -153,8 +153,10 @@ describe("applyLongContext", () => {
 		assert.equal(find(registered, "claude-fable-5-1").contextWindow, 1000000);
 	});
 
-	it("leaves unmeasured sonnet-4-5 at 200K", () => {
-		assert.equal(find(applyLongContext(models, PRO), "claude-sonnet-4-5").contextWindow, 200000);
+	// Every 1M model in pi-ai's catalog is measured, so add one pi-ai could ship next.
+	it("leaves an unmeasured model pi-ai declares 1M at 200K", () => {
+		const catalog = buildModels([...getModels("anthropic"), oneM("claude-sonnet-9-9")]);
+		assert.equal(find(applyLongContext(catalog, PRO), "claude-sonnet-9-9").contextWindow, 200000);
 	});
 
 	it("haiku shortcut and no-match still resolve", () => {

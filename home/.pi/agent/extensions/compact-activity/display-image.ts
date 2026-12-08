@@ -215,7 +215,7 @@ export class DisplayImage implements Component {
     } finally { oriented?.free(); }
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return (this.target(width) ?? this.source).render(width);
   }
 
