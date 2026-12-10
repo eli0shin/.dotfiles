@@ -7,12 +7,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { orchestratorInstructions } from "./orchestrator.ts";
+import { openQuestionsSection, orchestratorInstructions } from "./orchestrator.ts";
 import {
   answerIds,
   answerPath,
   askQuestion,
   coordinationRoot,
+  highestQuestionNumber,
   orchestrationDirectory as orchestrationDirectoryIn,
   MAX_CONTEXT_LENGTH,
   MAX_QUESTION_LENGTH,
@@ -21,6 +22,7 @@ import {
   readQuestion,
   readQuestions,
   isQuestionId,
+  sessionStore,
   writeQuestion,
   type Question,
 } from "./questions/store.ts";
@@ -112,6 +114,10 @@ type CoordinationMessage = {
     createdAt: number;
   };
 };
+
+// An open ask_user question and the store it is in: the orchestration ID, or
+// the session's own store (sessionStore) for one asked outside orchestration.
+type OpenQuestion = Question & { store: string };
 
 type PendingSteer = {
   marker: string;
@@ -275,7 +281,9 @@ const MAX_WORKER_REPLIES = 5;
 const NOTIFICATION_TYPE = "pr-watch-harness";
 // Coordination tools shown only to the session role that can use them.
 const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator", "ask_user", "withdraw_question"];
-const ORCHESTRATOR_TOOLS = ["stop_orchestrating", "ask_user", "withdraw_question"];
+// Orchestrators and ordinary sessions ask the user; workers ask their orchestrator.
+const QUESTION_TOOLS = ["ask_user", "withdraw_question"];
+const ORCHESTRATOR_TOOLS = ["stop_orchestrating", ...QUESTION_TOOLS];
 // Coordination traffic shares PR Watch's delivery path; the label tells the
 // reader which kind of message arrived. Mixed batches keep the generic label.
 // A user answer is always delivered on its own.
@@ -290,27 +298,30 @@ const NOTIFICATION_TAGS: Record<NotificationLabel, string> = {
 };
 // User answers are delivered as these messages, after a question's answer
 // file. Ids restart at q1 in each orchestration a session runs, so the
-// message id names the orchestration too.
+// message id names the question's store (an orchestration, or the session's
+// own store) too.
 const USER_ANSWER_PREFIX = "user-answer-";
 
-function userAnswerMessageId(orchestrationId: string, questionId: string): string {
-  return `${USER_ANSWER_PREFIX}${encodeURIComponent(orchestrationId)}:${questionId}`;
+function userAnswerMessageId(store: string, questionId: string): string {
+  return `${USER_ANSWER_PREFIX}${encodeURIComponent(store)}:${questionId}`;
 }
 
-// The orchestration and question a user answer message id names.
-function parseUserAnswerMessageId(id: string): { orchestrationId: string; questionId: string } | undefined {
+// The store and question a user answer message id names.
+function parseUserAnswerMessageId(id: string): { store: string; questionId: string } | undefined {
   if (!id.startsWith(USER_ANSWER_PREFIX)) return undefined;
   const rest = id.slice(USER_ANSWER_PREFIX.length);
   const split = rest.lastIndexOf(":");
   const questionId = rest.slice(split + 1);
   if (split <= 0 || !isQuestionId(questionId)) return undefined;
   try {
-    return { orchestrationId: decodeURIComponent(rest.slice(0, split)), questionId };
+    return { store: decodeURIComponent(rest.slice(0, split)), questionId };
   } catch {
     return undefined;
   }
 }
 const QUESTIONS_WIDGET = "pr-watch-questions";
+// The hidden message that lists open questions after Pi's own compaction.
+const OPEN_QUESTIONS_TYPE = "pr-watch-open-questions";
 const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers. A <user-answer> block is delivered by the harness too, and carries the user's answer to a question you asked with ask_user.`;
 // ghp serves every session's reads from one shared cache, so polling more
 // sessions or PRs does not send more GitHub requests.
@@ -633,12 +644,13 @@ export function prStatusIdentity(
 export const TERMINAL_LABEL = "dotfiles.pi_pr_watch";
 
 // JSON for TERMINAL_LABEL, or "" (which removes the label) when there is
-// nothing to show. PRs use the status line's names. An orchestrator lists its
-// open questions, oldest first, for Horde's questions popup.
+// nothing to show. PRs use the status line's names. An orchestrator or an
+// ordinary session lists its open questions, oldest first, each with the
+// store pi-questions reads it from, for Horde's questions popup.
 export function terminalLabelValue(
   state: WatchState,
   currentRepo: string | undefined,
-  openQuestions: ReadonlyArray<Pick<Question, "id" | "question" | "asked_ms">> = [],
+  openQuestions: ReadonlyArray<Pick<OpenQuestion, "id" | "question" | "asked_ms" | "store">> = [],
 ): string {
   const orchestration = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
   const watching = state.mode !== "off";
@@ -649,7 +661,10 @@ export function terminalLabelValue(
   const sha = watching && prs.length === 0 && state.watchedSha
     ? state.watchedSha.mergedPr ? `merge of #${state.watchedSha.mergedPr.number}` : `SHA ${state.watchedSha.sha.slice(0, 7)}`
     : undefined;
-  if (!orchestration && prs.length === 0 && !sha) return "";
+  const questions = state.workerOrchestrationSessionId && !state.orchestrationSessionId
+    ? []
+    : openQuestions.map(({ id, question, asked_ms, store }) => ({ id, question, asked_ms, store }));
+  if (!orchestration && prs.length === 0 && !sha && questions.length === 0) return "";
   // An orchestration's ticket is the Jira key its keyed worker branches share.
   let ticket: string | undefined;
   if (state.orchestrationSessionId) {
@@ -659,9 +674,6 @@ export function terminalLabelValue(
       .filter((key): key is string => key !== undefined);
     ticket = keys.length > 0 && keys.every((key) => key === keys[0]) ? keys[0] : undefined;
   }
-  const questions = state.orchestrationSessionId
-    ? openQuestions.map(({ id, question, asked_ms }) => ({ id, question, asked_ms }))
-    : [];
   return JSON.stringify({
     ...(orchestration && { role: state.orchestrationSessionId ? "orchestrator" : "worker", orchestration }),
     ...(ticket && { ticket }),
@@ -1073,12 +1085,17 @@ function answeredQuestionFromDetails(details: unknown): { id: string; question: 
     : undefined;
 }
 
-// The exact message an orchestrator receives when the user answers its question.
+// The exact message a session receives when the user answers its question.
 export function userAnswerMessage(answer: { context: string; question: string; answer: string }): string {
   return `<user-answer>\nThe user answered a question you asked.\n\nContext you gave:\n${answer.context}\n\nQuestion: ${answer.question}\n\nAnswer:\n${answer.answer}\n</user-answer>`;
 }
 
-// The line above an orchestrator's editor while it has open questions:
+// Open questions oldest first, across the stores a session reads.
+function sortedQuestions(questions: OpenQuestion[]): OpenQuestion[] {
+  return [...questions].sort((a, b) => a.asked_ms - b.asked_ms || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+}
+
+// The line above a session's editor while it has open questions:
 // the count, the newest question cut to fit, and where to answer.
 export function questionsLine(
   open: Array<Pick<Question, "question">>,
@@ -1144,8 +1161,8 @@ export default function prWatch(pi: ExtensionAPI): void {
   let inboxInterval: ReturnType<typeof setInterval> | undefined;
   // Serializes inbox reads and question store changes.
   let inboxQueue: Promise<unknown> = Promise.resolve();
-  // The orchestrator's open ask_user questions, oldest first, as in its store.
-  let openQuestions: Question[] = [];
+  // The session's open ask_user questions, oldest first, as in its stores.
+  let openQuestions: OpenQuestion[] = [];
   let questionsWidgetShown = false;
   let polling = false;
   let deliveryAttemptedId: string | undefined;
@@ -1178,6 +1195,13 @@ export default function prWatch(pi: ExtensionAPI): void {
   let standby: { holder?: RoleHolder } | undefined;
   // The saved orchestration this session was confirmed to own.
   let verifiedOrchestrationId: string | undefined;
+  // Identifies this extension instance in the claim on the session's own
+  // question store, which one live Pi process holds, as with a role.
+  const sessionStoreToken = randomUUID();
+  // The session's own question store and the claim file on it this instance wrote.
+  let heldSessionStore: { store: string; path: string } | undefined;
+  // Set while another live Pi process holds this session's question store.
+  let sessionStoreStandby: { holder?: RoleHolder } | undefined;
 
   // Exported for spawn-worker, message-worker and orchestrator.ts, only while
   // this session holds its orchestrator role.
@@ -1193,7 +1217,9 @@ export default function prWatch(pi: ExtensionAPI): void {
       ? []
       : state.orchestrationSessionId
         ? ORCHESTRATOR_TOOLS
-        : [state.workerOrchestrationSessionId ? "ask_orchestrator" : "orchestrate"];
+        : state.workerOrchestrationSessionId
+          ? ["ask_orchestrator"]
+          : ["orchestrate", ...(sessionStoreStandby ? [] : QUESTION_TOOLS)];
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...visible];
     if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
@@ -1401,6 +1427,79 @@ export default function prWatch(pi: ExtensionAPI): void {
     await releaseRoleFile(path, holderToken);
   }
 
+  // The store of the questions this session asks outside orchestration. It
+  // keeps them across promotion to orchestrator and back.
+  function ownSessionStore(ctx: ExtensionContext): string {
+    return sessionStore(ctx.sessionManager.getSessionId());
+  }
+
+  // One live Pi process reads a session's own question store, as one holds
+  // each role: another process with the same session, such as a resumed copy,
+  // waits on standby without the question tools and reads no answers until
+  // the holder exits. A session claims its store once it has one, on startup
+  // or with its first question (create); a worker never has one. The holder
+  // checks its claim before each inbox read, as with a role.
+  async function claimSessionStore(ctx: ExtensionContext, create = false): Promise<boolean> {
+    const wasStandby = Boolean(sessionStoreStandby);
+    const wasHeld = Boolean(heldSessionStore);
+    const store = ownSessionStore(ctx);
+    const path = isWorker() ? undefined : join(orchestrationDirectory(store), "holders", "session.json");
+    if (path !== heldSessionStore?.path) await releaseSessionStore();
+    let outcome: RoleClaim | undefined;
+    if (path && (create || await stat(orchestrationDirectory(store)).then(() => true, () => false))) {
+      try {
+        outcome = await claimRoleFile(path, {
+          version: 1,
+          pid: process.pid,
+          token: sessionStoreToken,
+          sessionId: ctx.sessionManager.getSessionId(),
+          claimedAt: Date.now(),
+        }, roleHolderIsLive);
+      } catch (error) {
+        outcome = { held: false };
+        state.lastError = `Could not claim this session's question store: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+    if (disposed) return false;
+    if (outcome?.held && path) {
+      heldSessionStore = { store, path };
+      roleHolders().add(sessionStoreToken);
+      sessionStoreStandby = undefined;
+    } else {
+      heldSessionStore = undefined;
+      roleHolders().delete(sessionStoreToken);
+      sessionStoreStandby = outcome && !outcome.held ? { holder: outcome.holder } : undefined;
+    }
+    if (wasStandby !== Boolean(sessionStoreStandby) || wasHeld !== Boolean(heldSessionStore)) {
+      syncRoleTools();
+      startInboxPolling(ctx);
+      await refreshOpenQuestions(ctx);
+    }
+    return Boolean(outcome?.held);
+  }
+
+  async function releaseSessionStore(options: { keepClaim?: boolean } = {}): Promise<void> {
+    const path = heldSessionStore?.path;
+    heldSessionStore = undefined;
+    roleHolders().delete(sessionStoreToken);
+    if (!path || options.keepClaim) return;
+    await releaseRoleFile(path, sessionStoreToken);
+  }
+
+  function isWorker(): boolean {
+    return Boolean(state.workerOrchestrationSessionId && !state.orchestrationSessionId);
+  }
+
+  // The question stores this session reads now: its orchestration's while it
+  // holds the orchestrator role, and its own while it holds that claim.
+  function readableQuestionStores(): string[] {
+    if (standby || isWorker()) return [];
+    return [
+      ...(state.orchestrationSessionId ? [state.orchestrationSessionId] : []),
+      ...(heldSessionStore ? [heldSessionStore.store] : []),
+    ];
+  }
+
   async function validateWorkerMessage(message: CoordinationMessage, orchestrationId: string): Promise<void> {
     const worker = message.worker;
     if (
@@ -1427,10 +1526,13 @@ export default function prWatch(pi: ExtensionAPI): void {
     const generation = sessionGeneration;
     const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
-    if (standby || !orchestrationId || !sessionFile || !(state.deliveredMessageIds?.length)) return;
-    const directory = state.orchestrationSessionId
-      ? orchestratorInboxDirectory(orchestrationId)
-      : workerInboxDirectory(orchestrationId, ctx.sessionManager.getSessionId());
+    if (standby || !sessionFile || !(state.deliveredMessageIds?.length)) return;
+    // An ordinary session has only answer files to remove.
+    const directory = !orchestrationId
+      ? undefined
+      : state.orchestrationSessionId
+        ? orchestratorInboxDirectory(orchestrationId)
+        : workerInboxDirectory(orchestrationId, ctx.sessionManager.getSessionId());
     const ids = [...state.deliveredMessageIds];
     if (!(await stat(sessionFile).catch(() => undefined))?.isFile() || generation !== sessionGeneration) return;
     const removed = new Set<string>();
@@ -1439,9 +1541,9 @@ export default function prWatch(pi: ExtensionAPI): void {
       if (basename(id) === id) {
         const answer = parseUserAnswerMessageId(id);
         const path = answer
-          ? answerPath(orchestrationDirectory(answer.orchestrationId), answer.questionId)
-          : join(directory, `${id}.json`);
-        await rm(path, { force: true }).then(() => removed.add(id), () => undefined);
+          ? answerPath(orchestrationDirectory(answer.store), answer.questionId)
+          : directory && join(directory, `${id}.json`);
+        if (path) await rm(path, { force: true }).then(() => removed.add(id), () => undefined);
       }
     }
     if (generation !== sessionGeneration) return;
@@ -1470,15 +1572,24 @@ export default function prWatch(pi: ExtensionAPI): void {
     const generation = sessionGeneration;
     return serialized(async () => {
       if (generation !== sessionGeneration || standby) return 0;
+      let added = 0;
       const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
-      if (!orchestrationId) return 0;
-      // stopOrchestrating can change the role during the file reads below.
-      const stale = () =>
-        generation !== sessionGeneration ||
-        (state.orchestrationSessionId ?? state.workerOrchestrationSessionId) !== orchestrationId;
-      const added = await receiveInbox(ctx, orchestrationId, stale);
-      if (stale() || !state.orchestrationSessionId) return added;
-      return added + await receiveAnswers(ctx, orchestrationId, stale);
+      if (orchestrationId) {
+        // stopOrchestrating can change the role during the file reads below.
+        const stale = () =>
+          generation !== sessionGeneration ||
+          (state.orchestrationSessionId ?? state.workerOrchestrationSessionId) !== orchestrationId;
+        added += await receiveInbox(ctx, orchestrationId, stale);
+        if (!stale() && state.orchestrationSessionId) added += await receiveAnswers(ctx, orchestrationId, stale);
+      }
+      // Answers to the questions the session asked outside orchestration,
+      // whatever its role now.
+      const own = heldSessionStore?.store;
+      if (own && !isWorker() && generation === sessionGeneration) {
+        const stale = () => generation !== sessionGeneration || heldSessionStore?.store !== own || isWorker();
+        added += await receiveAnswers(ctx, own, stale);
+      }
+      return added;
     });
   }
 
@@ -1538,12 +1649,13 @@ export default function prWatch(pi: ExtensionAPI): void {
     return added;
   }
 
-  // Picks up the user's answers to this orchestrator's questions. Each answer
-  // marks its question answered and waits in pendingMessages for delivery
-  // like a worker message; its file stays until the delivery is on disk. An
-  // answer that raced a withdrawal is still delivered: it is the user's word.
-  async function receiveAnswers(ctx: ExtensionContext, orchestrationId: string, stale: () => boolean): Promise<number> {
-    const directory = orchestrationDirectory(orchestrationId);
+  // Picks up the user's answers to the questions in one of this session's
+  // stores. Each answer marks its question answered and waits in
+  // pendingMessages for delivery like a worker message; its file stays until
+  // the delivery is on disk. An answer that raced a withdrawal is still
+  // delivered: it is the user's word.
+  async function receiveAnswers(ctx: ExtensionContext, store: string, stale: () => boolean): Promise<number> {
+    const directory = orchestrationDirectory(store);
     let ids: string[];
     try {
       ids = await answerIds(directory);
@@ -1564,7 +1676,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const errors: string[] = [];
     let added = 0;
     for (const id of ids) {
-      const messageId = userAnswerMessageId(orchestrationId, id);
+      const messageId = userAnswerMessageId(store, id);
       if (known.has(messageId)) continue;
       try {
         const answer = await readAnswer(directory, id);
@@ -1581,7 +1693,7 @@ export default function prWatch(pi: ExtensionAPI): void {
           text: answer.answer.trim(),
           userAnswer: { questionId: id, question: question.question, context: question.context },
         });
-        openQuestions = openQuestions.filter((open) => open.id !== id);
+        openQuestions = openQuestions.filter((open) => open.store !== store || open.id !== id);
         known.add(messageId);
         added += 1;
       } catch (error) {
@@ -1930,7 +2042,10 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   function startInboxPolling(ctx: ExtensionContext): void {
-    if (disposed || inboxInterval || !(state.workerOrchestrationSessionId || state.orchestrationSessionId)) return;
+    if (
+      disposed || inboxInterval ||
+      !(state.workerOrchestrationSessionId || state.orchestrationSessionId || heldSessionStore || sessionStoreStandby)
+    ) return;
     const generation = sessionGeneration;
     inboxInterval = setInterval(async () => {
       if (disposed || generation !== sessionGeneration) return;
@@ -1942,6 +2057,8 @@ export default function prWatch(pi: ExtensionAPI): void {
           await startWatching(ctx);
           return;
         }
+        if (heldSessionStore || sessionStoreStandby) await claimSessionStore(ctx);
+        if (disposed || generation !== sessionGeneration) return;
         await receiveMessages(ctx);
         if (disposed || generation !== sessionGeneration) return;
         reconcileSteers(ctx);
@@ -3487,6 +3604,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     agentRunning = false;
     lastPublishedMembership = undefined;
     standby = undefined;
+    sessionStoreStandby = undefined;
     openQuestions = [];
     questionsWidgetShown = true;
     setQuestionsWidget(ctx);
@@ -3529,7 +3647,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     state.pendingWorkerSettlements ??= [];
     const held = await claimRole(ctx);
     // The first label after a reload keeps the open questions it had.
-    if (held) await refreshOpenQuestions(ctx);
+    if (held) {
+      await claimSessionStore(ctx);
+      await refreshOpenQuestions(ctx);
+    }
     // Headless modes share the terminal of the Pi that started them.
     labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
     exportOrchestrationSessionId();
@@ -3546,6 +3667,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   async function startWatching(ctx: ExtensionContext): Promise<void> {
     reconcileSteers(ctx, true);
     if (state.workerOrchestrationSessionId) await refreshWorkerBranch();
+    await claimSessionStore(ctx);
     await receiveMessages(ctx);
     await refreshOpenQuestions(ctx);
     startInboxPolling(ctx);
@@ -3611,6 +3733,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       await publishWorkerSnapshot(ctx, true, true);
     }
     await releaseRole({ keepClaim: event.reason === "reload" });
+    await releaseSessionStore({ keepClaim: event.reason === "reload" });
     // The next session in this process exports its own role, if it has one.
     delete process.env.PI_ORCHESTRATION_SESSION_ID;
   });
@@ -3618,6 +3741,19 @@ export default function prWatch(pi: ExtensionAPI): void {
   // Tree navigation restores the tool loadout recorded on the target branch.
   pi.on("session_tree", () => {
     syncRoleTools();
+  });
+
+  // The orchestrator checkpoint lists the open ask_user questions; Pi's own
+  // compaction, in an ordinary session or as an orchestrator's fallback, does
+  // not. A hidden message right after it lists them, so the model can still
+  // withdraw them. It starts no turn, and Pi stores it after the compaction.
+  pi.on("session_compact", (event) => {
+    if (disposed) return;
+    const details: unknown = event.compactionEntry.details;
+    if (isObject(details) && details.orchestrator === true) return;
+    const section = openQuestionsSection(visibleOpenQuestions()).trim();
+    if (!section) return;
+    pi.sendMessage({ customType: OPEN_QUESTIONS_TYPE, content: section, display: false });
   });
 
   pi.on("agent_start", async (_event, ctx) => {
@@ -3798,15 +3934,26 @@ export default function prWatch(pi: ExtensionAPI): void {
     return state.orchestrationSessionId;
   }
 
-  function requireOrchestrator(tool: string): string {
-    const orchestrationId = state.orchestrationSessionId;
-    if (!orchestrationId) throw new Error(`${tool} requires an orchestrator session`);
-    if (standby) throw new Error(`Another live Pi process holds this orchestration; ${tool} works only there`);
-    return orchestrationId;
+  // Who may use ask_user and withdraw_question: orchestrators and ordinary
+  // sessions, but not workers, and not a standby copy of an orchestrator.
+  function checkCanAsk(tool: string): void {
+    if (isWorker()) throw new Error(`${tool} is not for workers; ask your orchestrator with ask_orchestrator`);
+    if (state.orchestrationSessionId && standby) {
+      throw new Error(`Another live Pi process holds this orchestration; ${tool} works only there`);
+    }
   }
 
+  // An ordinary session reads its own store only while it holds the claim on it.
+  function sessionStoreUnavailable(tool: string): Error {
+    return new Error(sessionStoreStandby?.holder
+      ? `Another live Pi process (${sessionStoreStandby.holder.pid}) holds this session's questions; ${tool} works only there`
+      : state.lastError ?? `Could not claim this session's question store; ${tool} works once it can`);
+  }
+
+  // A new question goes in the orchestration's store while this session
+  // orchestrates, and in its own store otherwise.
   async function askUser(ctx: ExtensionContext, context: string, question: string): Promise<Question> {
-    const orchestrationId = requireOrchestrator("ask_user");
+    checkCanAsk("ask_user");
     context = context.trim();
     question = question.trim();
     if (!context) throw new Error("ask_user requires non-empty context");
@@ -3814,31 +3961,55 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (context.length > MAX_CONTEXT_LENGTH) throw new Error(`ask_user context must be at most ${MAX_CONTEXT_LENGTH} characters`);
     if (question.length > MAX_QUESTION_LENGTH) throw new Error(`ask_user question must be at most ${MAX_QUESTION_LENGTH} characters`);
     if (/[\r\n]/.test(question)) throw new Error("ask_user takes the question in one line; put the rest in context");
-    const asked = await serialized(() => askQuestion(orchestrationDirectory(orchestrationId), { context, question }));
-    if (!disposed && state.orchestrationSessionId === orchestrationId) {
-      openQuestions = [...openQuestions, asked];
+    const own = ownSessionStore(ctx);
+    let store = state.orchestrationSessionId;
+    if (!store) {
+      if (!(await claimSessionStore(ctx, true))) throw sessionStoreUnavailable("ask_user");
+      store = own;
+    }
+    // Ids stay unique among the stores the session reads: an orchestration's
+    // continue after the ones the session asked before it orchestrated.
+    const after = store === own ? 0 : await highestQuestionNumber(orchestrationDirectory(own)).catch(() => 0);
+    const directory = orchestrationDirectory(store);
+    const asked = await serialized(() => askQuestion(directory, { context, question }, Date.now(), after));
+    if (!disposed && readableQuestionStores().includes(store)) {
+      openQuestions = sortedQuestions([...openQuestions, { ...asked, store }]);
       setQuestionsWidget(ctx);
     }
     return asked;
   }
 
   async function withdrawQuestion(ctx: ExtensionContext, id: string, reason: string): Promise<void> {
-    const orchestrationId = requireOrchestrator("withdraw_question");
+    checkCanAsk("withdraw_question");
     id = id.trim();
     reason = reason.trim();
     if (!reason) throw new Error("withdraw_question requires a reason");
     if (reason.length > MAX_REASON_LENGTH) throw new Error(`withdraw_question reason must be at most ${MAX_REASON_LENGTH} characters`);
+    if (!state.orchestrationSessionId && !heldSessionStore) {
+      await claimSessionStore(ctx);
+      if (sessionStoreStandby) throw sessionStoreUnavailable("withdraw_question");
+    }
     // An answer already in the store wins over the withdrawal and is delivered.
     if (await receiveMessages(ctx) > 0) flushPending(ctx);
-    const directory = orchestrationDirectory(orchestrationId);
-    await serialized(async () => {
-      if (state.orchestrationSessionId !== orchestrationId) throw new Error("withdraw_question requires an orchestrator session");
-      const question = isQuestionId(id) ? await readQuestion(directory, id) : undefined;
-      if (question?.state === "answered") throw new Error(`${id} was already answered; its answer is in a <user-answer> message`);
-      if (question?.state !== "open") throw new Error(`${id} is not an open question`);
-      await writeQuestion(directory, { ...question, state: "withdrawn", reason });
+    const store = await serialized(async () => {
+      // The session's stores never share an id; an open question wins over a closed one.
+      const found: OpenQuestion[] = [];
+      for (const store of isQuestionId(id) ? readableQuestionStores() : []) {
+        const question = await readQuestion(orchestrationDirectory(store), id);
+        if (question) found.push({ ...question, store });
+      }
+      const open = found.find((question) => question.state === "open");
+      if (!open) {
+        if (found.some((question) => question.state === "answered")) {
+          throw new Error(`${id} was already answered; its answer is in a <user-answer> message`);
+        }
+        throw new Error(`${id} is not an open question`);
+      }
+      const { store, ...question } = open;
+      await writeQuestion(orchestrationDirectory(store), { ...question, state: "withdrawn", reason });
+      return store;
     });
-    openQuestions = openQuestions.filter((open) => open.id !== id);
+    openQuestions = openQuestions.filter((open) => open.store !== store || open.id !== id);
     setQuestionsWidget(ctx);
   }
 
@@ -3851,23 +4022,33 @@ export default function prWatch(pi: ExtensionAPI): void {
     });
   }
 
-  // Reads the open questions from the store, such as on startup.
+  // Reads the open questions from the session's stores, such as on startup.
   async function refreshOpenQuestions(ctx: ExtensionContext): Promise<void> {
-    const orchestrationId = state.orchestrationSessionId;
-    const questions = orchestrationId && !standby
-      ? await serialized(() => readQuestions(orchestrationDirectory(orchestrationId))).catch(() => [])
-      : [];
-    if (disposed || state.orchestrationSessionId !== orchestrationId) return;
-    openQuestions = questions.filter((question) => question.state === "open");
+    const generation = sessionGeneration;
+    const stores = readableQuestionStores();
+    const questions = await serialized(async () => {
+      const open: OpenQuestion[] = [];
+      for (const store of stores) {
+        for (const question of await readQuestions(orchestrationDirectory(store)).catch(() => [])) {
+          if (question.state === "open") open.push({ ...question, store });
+        }
+      }
+      return open;
+    }).catch(() => []);
+    // A role or claim change meanwhile runs its own refresh.
+    if (disposed || generation !== sessionGeneration || readableQuestionStores().join("\n") !== stores.join("\n")) return;
+    openQuestions = sortedQuestions(questions);
     setQuestionsWidget(ctx);
   }
 
-  // The open questions this session shows: none on standby, where the holder shows them.
-  function visibleOpenQuestions(): Question[] {
-    return state.orchestrationSessionId && !standby ? [...openQuestions] : [];
+  // The open questions this session shows: those in the stores it reads now,
+  // none on standby, where the holder shows them.
+  function visibleOpenQuestions(): OpenQuestion[] {
+    const stores = readableQuestionStores();
+    return openQuestions.filter((question) => stores.includes(question.store));
   }
 
-  // The line above the editor while this orchestrator has open questions, and
+  // The line above the editor while this session has open questions, and
   // the questions in the terminal label.
   function setQuestionsWidget(ctx: ExtensionContext): void {
     if (disposed) return;
@@ -3885,8 +4066,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     }));
   }
 
-  // PRs it explicitly watched stay; PRs enrolled only through workers are dropped.
+  // PRs it explicitly watched stay; PRs enrolled only through workers are
+  // dropped. The questions the session asked before it orchestrated stay.
   function dropOrchestratorRole(): void {
+    const orchestrationId = state.orchestrationSessionId;
     state.orchestrationSessionId = undefined;
     verifiedOrchestrationId = undefined;
     for (const watched of [...state.watchedPrs]) {
@@ -3899,8 +4082,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     state.pendingWorkerSettlements = [];
     state.resolvedOrchestrationPrUrls = undefined;
     state.resolvedWorkerSettlementIds = undefined;
-    state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !message.worker && !message.userAnswer);
-    openQuestions = [];
+    state.pendingMessages = (state.pendingMessages ?? []).filter((message) =>
+      !message.worker && !(message.userAnswer && parseUserAnswerMessageId(message.id)?.store === orchestrationId));
+    openQuestions = openQuestions.filter((question) => question.store !== orchestrationId);
   }
 
   // Reverses orchestrate: the session returns to an ordinary role. PRs it
@@ -3908,7 +4092,8 @@ export default function prWatch(pi: ExtensionAPI): void {
   async function stopOrchestrating(ctx: ExtensionContext): Promise<string> {
     const orchestrationId = state.orchestrationSessionId;
     if (!orchestrationId) throw new Error("This session is not an orchestrator");
-    // Nothing could withdraw its questions afterwards, so they leave the user's list now.
+    // Nothing could withdraw the orchestration's questions afterwards, so they
+    // leave the user's list now. Those the session asked before stay its own.
     if (!standby) await withdrawOpenQuestions(orchestrationId, "The orchestrator stopped orchestrating.");
     dropOrchestratorRole();
     setQuestionsWidget(ctx);
@@ -3933,6 +4118,8 @@ export default function prWatch(pi: ExtensionAPI): void {
       await startWatching(ctx);
       return orchestrationId;
     }
+    // Answers to the session's own questions keep arriving.
+    startInboxPolling(ctx);
     if (!hasTargets()) stopPolling(ctx);
     setStatus(ctx);
     return orchestrationId;
@@ -4016,7 +4203,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ask_user",
     label: "Ask user",
-    description: "Put a question to the user that only they can decide, while the orchestration keeps running. The user reads it cold, in a questions popup away from this chat, possibly hours later, having seen none of this session: not the worker's report, not your replies, not the map. Write `context` for that reader: what happened, what you verified and how, what you haven't verified, why it needs them, and the ways forward with your recommendation. One question per call. Returns the question's id at once; the answer arrives later as a <user-answer> message. The question stays in front of the user until it's answered or withdrawn, so your replies leave it out.",
+    description: "Put a question to the user that only they can decide, while you are partway through work they handed off and the decision blocks part of that work. Ask in chat instead while the user is talking with you: planning, brainstorming, grilling, the opening exchange of a session, or anything that answers or follows up on their last message. Before you have started the work, you are still planning with them. The user reads the question cold, in a questions popup away from this chat, possibly hours later, having seen none of this session: not your replies, not the reports or files you read. Write `context` for that reader: what happened, what you verified and how, what you haven't verified, why it needs them, and the ways forward with your recommendation. One question per call. Returns the question's id at once; the answer arrives later as a <user-answer> message. After asking, keep doing whatever the question doesn't block; if it blocks everything, end the turn with one short line saying you asked, without repeating the question in chat. The question stays in front of the user until it's answered or withdrawn, so your replies leave it out.",
     parameters: Type.Object({
       context: Type.String({ minLength: 1, maxLength: MAX_CONTEXT_LENGTH, description: "Markdown. Everything needed to answer, for a reader who has seen nothing else" }),
       question: Type.String({ minLength: 1, maxLength: MAX_QUESTION_LENGTH, description: "The question, in one line" }),

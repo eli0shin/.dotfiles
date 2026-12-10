@@ -26,6 +26,7 @@ import prWatch, {
   shouldTrackActivity,
   TERMINAL_LABEL,
   terminalLabelValue,
+  userAnswerMessage,
 } from "../pr-watch.ts";
 
 // git's fsmonitor daemon outlives the repo it watches, so the test repos must not start one.
@@ -99,6 +100,7 @@ function createHarness(options: {
   const sentMessages: string[] = [];
   const sentMessageOptions: unknown[] = [];
   const sentMessageDetails: unknown[] = [];
+  const sentMessageKinds: Array<{ customType: string; display: boolean }> = [];
   let autoDeliverMessages = true;
   const queuedMessages: Array<{ customType: string; content: string; display: boolean }> = [];
   const savedStates: any[] = [];
@@ -203,6 +205,7 @@ function createHarness(options: {
       sentMessages.push(message.content);
       sentMessageOptions.push(deliveryOptions);
       sentMessageDetails.push(message.details);
+      sentMessageKinds.push({ customType: message.customType, display: message.display });
       if (!autoDeliverMessages) {
         queuedMessages.push(message);
         return;
@@ -656,6 +659,7 @@ function createHarness(options: {
     sentMessages,
     sentMessageOptions,
     sentMessageDetails,
+    sentMessageKinds,
     savedStates,
     notifications,
     statuses,
@@ -1125,18 +1129,27 @@ test("the terminal label carries the role, orchestration, ticket, PRs, and pause
     label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-1-a"), b: snapshot("fcc-2-b") } }),
     '{"role":"orchestrator","orchestration":"o1"}',
   );
-  // An orchestrator lists its open questions, without their context; no one else does.
+  // An orchestrator lists its open questions with their stores, without their
+  // context, including one it asked before it orchestrated.
   const open = [
-    { id: "q1", question: "Ship it?", asked_ms: 1, context: "Long context", state: "open" },
-    { id: "q3", question: "Retire it?", asked_ms: 3, context: "More", state: "open" },
+    { id: "q1", question: "Ship it?", asked_ms: 1, context: "Long context", state: "open", store: "session-s1" },
+    { id: "q3", question: "Retire it?", asked_ms: 3, context: "More", state: "open", store: "o1" },
   ];
   assert.equal(
     terminalLabelValue({ ...base, orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-1-a") } } as any, undefined, open as any),
-    '{"role":"orchestrator","orchestration":"o1","ticket":"FCC-1","questions":[{"id":"q1","question":"Ship it?","asked_ms":1},{"id":"q3","question":"Retire it?","asked_ms":3}]}',
+    '{"role":"orchestrator","orchestration":"o1","ticket":"FCC-1","questions":[{"id":"q1","question":"Ship it?","asked_ms":1,"store":"session-s1"},{"id":"q3","question":"Retire it?","asked_ms":3,"store":"o1"}]}',
   );
   assert.equal(terminalLabelValue({ ...base, orchestrationSessionId: "o1" } as any, undefined, []), '{"role":"orchestrator","orchestration":"o1"}');
   assert.equal(terminalLabelValue({ ...base, workerOrchestrationSessionId: "o1" } as any, undefined, open as any), '{"role":"worker","orchestration":"o1"}');
-  assert.equal(terminalLabelValue(base as any, undefined, open as any), "");
+  // An ordinary session lists its questions without a role, whether or not it watches anything.
+  const own = [open[0]];
+  assert.equal(terminalLabelValue(base as any, undefined, own as any), '{"questions":[{"id":"q1","question":"Ship it?","asked_ms":1,"store":"session-s1"}]}');
+  assert.equal(terminalLabelValue({ ...base, mode: "off" } as any, undefined, own as any), '{"questions":[{"id":"q1","question":"Ship it?","asked_ms":1,"store":"session-s1"}]}');
+  assert.equal(
+    terminalLabelValue({ ...base, watchedPrs: [watched("eli0shin/repos", 104)] } as any, "eli0shin/repos", own as any),
+    '{"questions":[{"id":"q1","question":"Ship it?","asked_ms":1,"store":"session-s1"}],"prs":["#104"],"refs":["eli0shin/repos#104"]}',
+  );
+  assert.equal(terminalLabelValue(base as any, undefined, []), "");
 });
 
 // Puts a fake hc first on PATH in terminal t7 and records each call to it.
@@ -1217,7 +1230,7 @@ test("an orchestrator's label lists its open questions as they are asked, answer
     };
     const label = (questions?: string[]) => `label t7 ${TERMINAL_LABEL}=${JSON.stringify({
       role: "orchestrator", orchestration: "session-123",
-      ...(questions && { questions: questions.map((id) => ({ id, question: asked.get(id)!.question, asked_ms: asked.get(id)!.asked_ms })) }),
+      ...(questions && { questions: questions.map((id) => ({ id, question: asked.get(id)!.question, asked_ms: asked.get(id)!.asked_ms, store: "session-123" })) }),
     })}`;
     const asked = new Map<string, any>();
     try {
@@ -5727,6 +5740,10 @@ test("a standby copy that stops orchestrating starts watching the PRs it keeps",
   });
 });
 
+function questionToolsOf(harness: ReturnType<typeof createHarness>): string[] {
+  return harness.activeTools().filter((name) => ["ask_user", "withdraw_question"].includes(name));
+}
+
 function roleToolsOf(harness: ReturnType<typeof createHarness>): string[] {
   return harness.activeTools().filter((name) => ["orchestrate", "stop_orchestrating", "ask_orchestrator"].includes(name));
 }
@@ -5858,23 +5875,26 @@ async function writeAnswer(harness: ReturnType<typeof createHarness>, id: string
 
 const withoutMarker = (message: string) => message.replace(/\n\n<!-- pr-watch-(?:delivery|steer):[^>]+ -->$/, "");
 
-test("ask_user and withdraw_question are declared only to orchestrators, with the agreed schemas", async () => {
-  const questionTools = (harness: ReturnType<typeof createHarness>) =>
-    harness.activeTools().filter((name) => ["ask_user", "withdraw_question"].includes(name));
-  const ordinary = createHarness();
+test("ask_user and withdraw_question are declared to orchestrators and ordinary sessions, never workers, with the agreed schemas", async () => {
+  const ordinary = createHarness({ sessionId: "solo-session" });
   try {
     await ordinary.startSession();
-    assert.deepEqual(questionTools(ordinary), []);
-    await assert.rejects(ordinary.askUser("Which way?"), /ask_user requires an orchestrator session/);
-    await assert.rejects(ordinary.withdrawQuestion("q1"), /withdraw_question requires an orchestrator session/);
+    assert.deepEqual(questionToolsOf(ordinary), ["ask_user", "withdraw_question"]);
+    // Nothing is stored for a session until it asks.
+    await assert.rejects(ordinary.withdrawQuestion("q1"), { message: "q1 is not an open question" });
+    await assert.rejects(stat(join(ordinary.stateRoot, "session-solo-session")), { code: "ENOENT" });
     const ask = ordinary.tools.get("ask_user")!;
     assert.deepEqual(ask.parameters.required, ["context", "question"]);
     assert.deepEqual(ask.parameters.properties, {
       context: { type: "string", minLength: 1, maxLength: 16000, description: "Markdown. Everything needed to answer, for a reader who has seen nothing else" },
       question: { type: "string", minLength: 1, maxLength: 300, description: "The question, in one line" },
     });
-    assert.match(ask.description, /^Put a question to the user that only they can decide, while the orchestration keeps running\./);
+    // When to ask is in the description, so it holds in every session.
+    assert.match(ask.description, /^Put a question to the user that only they can decide, while you are partway through work they handed off and the decision blocks part of that work\. /);
+    assert.match(ask.description, / Ask in chat instead while the user is talking with you: planning, brainstorming, grilling, the opening exchange of a session, or anything that answers or follows up on their last message\. Before you have started the work, you are still planning with them\. /);
+    assert.match(ask.description, / After asking, keep doing whatever the question doesn't block; if it blocks everything, end the turn with one short line saying you asked, without repeating the question in chat\. /);
     assert.match(ask.description, /so your replies leave it out\.$/);
+    assert.doesNotMatch(ask.description, /orchestrat|worker|the map/);
     const withdraw = ordinary.tools.get("withdraw_question")!;
     assert.deepEqual(withdraw.parameters.required, ["id", "reason"]);
     assert.deepEqual(withdraw.parameters.properties, {
@@ -5886,15 +5906,18 @@ test("ask_user and withdraw_question are declared only to orchestrators, with th
     await ordinary.shutdown();
   }
   await withWorker(async (worker) => {
-    assert.deepEqual(questionTools(worker), []);
-    await assert.rejects(worker.askUser("Which way?"), /requires an orchestrator session/);
+    assert.deepEqual(questionToolsOf(worker), []);
+    await assert.rejects(worker.askUser("Which way?"), /ask_user is not for workers; ask your orchestrator with ask_orchestrator/);
+    await assert.rejects(worker.withdrawQuestion("q1"), /withdraw_question is not for workers/);
+    await assert.rejects(stat(join(worker.stateRoot, "session-worker-session")), { code: "ENOENT" });
   });
   await withOrchestrator(async (parent) => {
-    assert.deepEqual(questionTools(parent), ["ask_user", "withdraw_question"]);
+    assert.deepEqual(questionToolsOf(parent), ["ask_user", "withdraw_question"]);
     parent.handlers.get("session_tree")?.({}, undefined);
-    assert.deepEqual(questionTools(parent), ["ask_user", "withdraw_question"]);
+    assert.deepEqual(questionToolsOf(parent), ["ask_user", "withdraw_question"]);
+    // Back to an ordinary session, which asks too.
     await parent.callTool("stop_orchestrating");
-    assert.deepEqual(questionTools(parent), []);
+    assert.deepEqual(questionToolsOf(parent), ["ask_user", "withdraw_question"]);
   });
 });
 
@@ -6227,4 +6250,286 @@ test("a new orchestration in the same session gets its q1 answer, though the las
       else process.env[name] = saved[index];
     });
   }
+});
+
+// An ordinary session asks too, in its own store: session-<sessionId>.
+const SOLO_STORE = "session-solo-session";
+
+async function withOrdinary(
+  action: (harness: ReturnType<typeof createHarness>) => Promise<void>,
+  options: Parameters<typeof createHarness>[0] = {},
+): Promise<void> {
+  const harness = createHarness({ sessionId: "solo-session", ...options });
+  try {
+    await harness.startSession();
+    await action(harness);
+  } finally {
+    await harness.shutdown();
+  }
+}
+
+function storedQuestionPath(harness: ReturnType<typeof createHarness>, store: string, id: string): string {
+  return join(harness.stateRoot, encodeURIComponent(store), "questions", `${id}.json`);
+}
+
+async function readQuestionIn(harness: ReturnType<typeof createHarness>, store: string, id: string): Promise<any> {
+  return JSON.parse(await readFile(storedQuestionPath(harness, store, id), "utf8"));
+}
+
+async function answerIn(harness: ReturnType<typeof createHarness>, store: string, id: string, answer: string): Promise<string> {
+  const directory = join(harness.stateRoot, encodeURIComponent(store), "questions", "answers");
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, `${id}.json`);
+  await writeFile(`${path}.tmp`, JSON.stringify({ id, answer, answered_ms: Date.now() }));
+  await rename(`${path}.tmp`, path);
+  return path;
+}
+
+// The orchestrate tool returns the orchestrator skill, read from HOME.
+async function withOrchestratorSkill(action: () => Promise<void>): Promise<void> {
+  const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];
+  const saved = names.map((name) => process.env[name]);
+  const home = tempDir("pr-watch-home-");
+  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+  process.env.HOME = home;
+  delete process.env.PI_ORCHESTRATION_SESSION_ID;
+  delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+  try {
+    await action();
+  } finally {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+  }
+}
+
+test("an ordinary session asks in its own store and gets each answer as an orchestrator does", async () => {
+  await withOrdinary(async (solo) => {
+    const first = await solo.askUser("Keep the old flag?", "## Found\nTwo flags guard the same path.");
+    assert.deepEqual(first.content, [{ type: "text", text: "Asked q1." }]);
+    assert.deepEqual(first.details, { id: "q1" });
+    const stored = await readQuestionIn(solo, SOLO_STORE, "q1");
+    assert.deepEqual(stored, {
+      id: "q1", context: "## Found\nTwo flags guard the same path.", question: "Keep the old flag?", asked_ms: stored.asked_ms, state: "open",
+    });
+    // This Pi process holds the session's store, as one holds a role.
+    const claim = JSON.parse(await readFile(join(solo.stateRoot, SOLO_STORE, "holders", "session.json"), "utf8"));
+    assert.deepEqual([claim.pid, claim.sessionId], [process.pid, "solo-session"]);
+    assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Keep the old flag? \u00b7 ctrl-g a in Horde");
+    assert.deepEqual(solo.sentMessages, []);
+
+    assert.deepEqual((await solo.askUser("Rename the column?")).details, { id: "q2" });
+    await solo.withdrawQuestion("q2", "The migration settled it.");
+    assert.deepEqual(
+      [(await readQuestionIn(solo, SOLO_STORE, "q2")).state, (await readQuestionIn(solo, SOLO_STORE, "q2")).reason],
+      ["withdrawn", "The migration settled it."],
+    );
+    await assert.rejects(solo.withdrawQuestion("q2"), { message: "q2 is not an open question" });
+
+    // An idle session starts a turn with the answer.
+    const answerFile = await answerIn(solo, SOLO_STORE, "q1", "Keep it until the next release.");
+    await solo.runInboxPoll();
+    assert.equal(solo.sentMessages.length, 1);
+    assert.equal(withoutMarker(solo.sentMessages[0]!), userAnswerMessage({
+      context: "## Found\nTwo flags guard the same path.", question: "Keep the old flag?", answer: "Keep it until the next release.",
+    }));
+    assert.deepEqual(solo.sentMessageOptions[0], { triggerTurn: true });
+    assert.deepEqual(solo.sentMessageDetails[0], { label: "user-answer", question: { id: "q1", question: "Keep the old flag?" } });
+    assert.equal((await readQuestionIn(solo, SOLO_STORE, "q1")).state, "answered");
+    await assert.rejects(stat(answerFile), { code: "ENOENT" });
+    assert.equal(solo.questionsLine(), undefined);
+    await assert.rejects(solo.withdrawQuestion("q1"), { message: "q1 was already answered; its answer is in a <user-answer> message" });
+
+    // A running session is steered with it.
+    assert.deepEqual((await solo.askUser("Drop the legacy endpoint?")).details, { id: "q3" });
+    await solo.startAgent();
+    await answerIn(solo, SOLO_STORE, "q3", "Yes.");
+    await solo.runInboxPoll();
+    assert.equal(solo.sentMessages.length, 2);
+    assert.match(solo.sentMessages[1]!, /^<user-answer>[\s\S]*Question: Drop the legacy endpoint\?\n\nAnswer:\nYes\.\n<\/user-answer>/);
+    assert.deepEqual(solo.sentMessageOptions[1], { triggerTurn: true, deliverAs: "steer" });
+  });
+});
+
+test("an ordinary session's label lists its questions with their store, which pi-questions lists and answers", { timeout: 20_000 }, async () => {
+  await withFakeHc(async (lines) => {
+    const solo = createHarness({ sessionId: "solo-session" });
+    (solo.ctx as any).mode = "tui";
+    try {
+      await solo.startSession();
+      await solo.askUser("Keep the old flag?");
+      const asked = await readQuestionIn(solo, SOLO_STORE, "q1");
+      const label = `label t7 ${TERMINAL_LABEL}={"questions":[{"id":"q1","question":"Keep the old flag?","asked_ms":${asked.asked_ms},"store":"${SOLO_STORE}"}]}`;
+      assert.deepEqual(await lines(2), [`label t7 ${TERMINAL_LABEL}=`, label]);
+
+      const listed = spawnSync(piQuestions, ["list"], { encoding: "utf8" });
+      assert.equal(listed.status, 0, listed.stderr);
+      assert.deepEqual(JSON.parse(listed.stdout), [
+        { orchestration: SOLO_STORE, id: "q1", question: "Keep the old flag?", context: "Context for: Keep the old flag?", asked_ms: asked.asked_ms },
+      ]);
+      const got = spawnSync(piQuestions, ["get", SOLO_STORE, "q1"], { encoding: "utf8" });
+      assert.equal(JSON.parse(got.stdout).state, "open");
+      const answered = spawnSync(piQuestions, ["answer", SOLO_STORE, "q1"], { input: "Keep it.\n", encoding: "utf8" });
+      assert.deepEqual([answered.status, answered.stderr], [0, ""]);
+      await solo.runInboxPoll();
+      assert.match(solo.sentMessages[0]!, /Answer:\nKeep it\.\n<\/user-answer>/);
+      assert.deepEqual((await lines(3)).slice(2), [`label t7 ${TERMINAL_LABEL}=`]);
+    } finally {
+      await solo.shutdown();
+    }
+  });
+});
+
+test("a restarted ordinary session shows its open questions and still gets their answers", async () => {
+  const stateRoot = tempDir("solo-restart-");
+  await withOrdinary(async (solo) => {
+    await solo.askUser("Keep the old flag?");
+  }, { stateRoot });
+  // The holder removed its claim on exit.
+  await assert.rejects(stat(join(stateRoot, SOLO_STORE, "holders", "session.json")), { code: "ENOENT" });
+  await withOrdinary(async (solo) => {
+    assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Keep the old flag? \u00b7 ctrl-g a in Horde");
+    await answerIn(solo, SOLO_STORE, "q1", "Keep it.");
+    await solo.runInboxPoll();
+    assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Keep the old flag\?[\s\S]*Keep it\./);
+    assert.deepEqual((await solo.askUser("Next?")).details, { id: "q2" });
+  }, { stateRoot });
+});
+
+test("a resumed copy of an ordinary session has no question tools and reads no answers until the original exits", async () => {
+  const stateRoot = tempDir("solo-copy-");
+  const solo = createHarness({ stateRoot, sessionId: "solo-session" });
+  const copy = createHarness({ stateRoot, sessionId: "solo-session" });
+  try {
+    await solo.startSession();
+    await solo.askUser("Keep the old flag?");
+    await solo.askUser("Rename the column?");
+    await copy.startSession("resume");
+    assert.deepEqual(questionToolsOf(copy), []);
+    assert.equal(copy.questionsLine(), undefined);
+    await assert.rejects(copy.askUser("From the copy?"), new RegExp(`Another live Pi process \\(${process.pid}\\) holds this session's questions; ask_user works only there`));
+    await assert.rejects(copy.withdrawQuestion("q1"), /withdraw_question works only there/);
+
+    await answerIn(solo, SOLO_STORE, "q1", "Keep it.");
+    await copy.runInboxPoll();
+    assert.deepEqual(copy.sentMessages, []);
+    await solo.runInboxPoll();
+    assert.equal(solo.sentMessages.length, 1);
+
+    await solo.shutdown();
+    await copy.runInboxPoll();
+    assert.deepEqual(questionToolsOf(copy), ["ask_user", "withdraw_question"]);
+    assert.equal(copy.questionsLine(), " ? 1 question waiting on you \u00b7 Rename the column? \u00b7 ctrl-g a in Horde");
+    await answerIn(copy, SOLO_STORE, "q2", "Rename it.");
+    await copy.runInboxPoll();
+    assert.equal(copy.sentMessages.length, 1);
+    assert.match(copy.sentMessages[0]!, /Question: Rename the column\?[\s\S]*Rename it\./);
+  } finally {
+    await solo.shutdown();
+    await copy.shutdown();
+  }
+});
+
+test("a standby copy of an orchestrator has no question tools", async () => {
+  await withOrchestrator(async (parent) => {
+    const copy = createHarness({ stateRoot: parent.stateRoot, sessionId: "parent-session" });
+    copy.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: parent.savedStates.at(-1) }]);
+    try {
+      await copy.startSession("resume");
+      assert.match(copy.statuses.at(-1) ?? "", /standby/);
+      assert.deepEqual(questionToolsOf(copy), []);
+      await assert.rejects(copy.askUser("From the copy?"), /Another live Pi process holds this orchestration; ask_user works only there/);
+    } finally {
+      await copy.shutdown();
+    }
+  });
+});
+
+test("questions asked before orchestrating survive promotion and stop_orchestrating; the orchestration's are withdrawn", async () => {
+  await withOrchestratorSkill(async () => {
+    await withOrdinary(async (solo) => {
+      await solo.askUser("Before one?");
+      await solo.askUser("Before two?");
+      await solo.askUser("Before three?");
+      await solo.callTool("orchestrate");
+      const orchestrationId = solo.savedStates.at(-1)?.orchestrationSessionId;
+      assert.ok(orchestrationId);
+      assert.equal(solo.questionsLine(), " ? 3 questions waiting on you \u00b7 Before three? \u00b7 ctrl-g a in Horde");
+
+      // The orchestration's ids continue after the session's own.
+      assert.deepEqual((await solo.askUser("During?")).details, { id: "q4" });
+      assert.equal((await readQuestionIn(solo, orchestrationId, "q4")).state, "open");
+      await assert.rejects(stat(storedQuestionPath(solo, SOLO_STORE, "q4")), { code: "ENOENT" });
+
+      // Answers to the earlier questions still arrive, and they can still be withdrawn.
+      await answerIn(solo, SOLO_STORE, "q1", "One.");
+      await solo.runInboxPoll();
+      assert.equal(solo.sentMessages.length, 1);
+      assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Before one\?[\s\S]*Answer:\nOne\./);
+      await solo.withdrawQuestion("q3", "No longer needed.");
+      assert.equal((await readQuestionIn(solo, SOLO_STORE, "q3")).state, "withdrawn");
+      assert.equal(solo.questionsLine(), " ? 2 questions waiting on you \u00b7 During? \u00b7 ctrl-g a in Horde");
+
+      await solo.callTool("stop_orchestrating");
+      const during = await readQuestionIn(solo, orchestrationId, "q4");
+      assert.deepEqual([during.state, during.reason], ["withdrawn", "The orchestrator stopped orchestrating."]);
+      assert.equal((await readQuestionIn(solo, SOLO_STORE, "q2")).state, "open");
+      assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Before two? \u00b7 ctrl-g a in Horde");
+
+      await answerIn(solo, SOLO_STORE, "q2", "Two.");
+      await solo.runInboxPoll();
+      assert.equal(solo.sentMessages.length, 2);
+      assert.match(solo.sentMessages[1]!, /^<user-answer>[\s\S]*Question: Before two\?[\s\S]*Answer:\nTwo\./);
+      assert.equal(solo.questionsLine(), undefined);
+    });
+  });
+});
+
+test("an answer waiting when orchestration stops is still delivered if it answers a question asked before", async () => {
+  await withOrchestratorSkill(async () => {
+    await withOrdinary(async (solo) => {
+      await solo.askUser("Before?");
+      await solo.callTool("orchestrate");
+      await solo.askUser("During?");
+      solo.setIdle(false);
+      await answerIn(solo, SOLO_STORE, "q1", "Before's answer.");
+      const orchestrationId = solo.savedStates.at(-1)?.orchestrationSessionId;
+      await answerIn(solo, orchestrationId, "q2", "During's answer.");
+      await solo.runInboxPoll();
+      assert.deepEqual(solo.sentMessages, []);
+      await solo.callTool("stop_orchestrating");
+      solo.setIdle(true);
+      await solo.runInboxPoll();
+      assert.equal(solo.sentMessages.length, 1);
+      assert.match(solo.sentMessages[0]!, /Question: Before\?[\s\S]*Before's answer\./);
+    });
+  });
+});
+
+test("after Pi's own compaction a hidden message lists the open questions; the orchestrator checkpoint has them already", async () => {
+  const compact = (harness: ReturnType<typeof createHarness>, details?: unknown) =>
+    harness.handlers.get("session_compact")?.({ compactionEntry: { details }, fromExtension: false, reason: "threshold", willRetry: false }, harness.ctx);
+  const list = (lines: string) => `## Open questions\nAsked with ask_user and still waiting on the user. Withdraw one with withdraw_question once it no longer needs them.\n${lines}`;
+  await withOrdinary(async (solo) => {
+    await compact(solo);
+    assert.deepEqual(solo.sentMessages, []);
+    await solo.askUser("Keep the old flag?");
+    await solo.askUser("Rename the column?");
+    await solo.withdrawQuestion("q2");
+    await compact(solo);
+    assert.deepEqual(solo.sentMessages, [list("- q1: Keep the old flag?")]);
+    assert.deepEqual(solo.sentMessageKinds, [{ customType: "pr-watch-open-questions", display: false }]);
+    // It starts no turn.
+    assert.deepEqual(solo.sentMessageOptions, [undefined]);
+  });
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship it?");
+    await compact(parent, { orchestrator: true });
+    assert.deepEqual(parent.sentMessages, []);
+    // The checkpoint failed and Pi summarized instead.
+    await compact(parent);
+    assert.deepEqual(parent.sentMessages, [list("- q1: Ship it?")]);
+  });
 });

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
-import { coordinationRoot, orchestrationDirectory, readQuestions, type Question } from "./questions/store.ts";
+import { coordinationRoot, orchestrationDirectory, readQuestions, sessionStore, type Question } from "./questions/store.ts";
 
 // Room for the checkpoint with margin; a length stop falls back to Pi's own summary.
 const SUMMARY_MAX_TOKENS = 16_384;
@@ -122,11 +122,16 @@ export function openQuestionsSection(questions: Question[]): string {
   return `\n\n## Open questions\nAsked with ask_user and still waiting on the user. Withdraw one with withdraw_question once it no longer needs them.\n${lines.join("\n")}`;
 }
 
-async function openQuestions(): Promise<Question[]> {
+// The orchestration's questions and those the session asked before it
+// orchestrated, which it can still withdraw too; oldest first.
+async function openQuestions(sessionId: string): Promise<Question[]> {
   const id = orchestrationId();
   if (!id) return [];
-  // A store that cannot be read leaves the list out rather than failing compaction.
-  return readQuestions(orchestrationDirectory(coordinationRoot(), id)).catch(() => []);
+  const root = coordinationRoot();
+  // A store that cannot be read leaves its questions out rather than failing compaction.
+  const stores = await Promise.all([sessionStore(sessionId), id].map((store) =>
+    readQuestions(orchestrationDirectory(root, store)).catch(() => [])));
+  return stores.flat().sort((a, b) => a.asked_ms - b.asked_ms || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 }
 
 async function orchestratorCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
@@ -155,7 +160,8 @@ async function orchestratorCompaction(event: SessionBeforeCompactEvent, ctx: Ext
     if (!summary) return fallBack("empty summary");
     return {
       compaction: {
-        summary: summary + openQuestionsSection(await openQuestions()) + transcriptPointer(ctx.sessionManager.getSessionFile()),
+        summary: summary + openQuestionsSection(await openQuestions(ctx.sessionManager.getSessionId())) +
+          transcriptPointer(ctx.sessionManager.getSessionFile()),
         firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore,
         usage: response.usage,

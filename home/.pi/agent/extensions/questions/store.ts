@@ -1,10 +1,11 @@
-// The store of an orchestration's ask_user questions, under its coordination
-// directory (`<root>/<orchestrationId>/`):
+// A store of ask_user questions, in a directory under the coordination root
+// (`<root>/<store>/`). An orchestrator's questions go in its orchestration's
+// directory (the store is the orchestration ID); an ordinary session's go in
+// its own, `session-<sessionId>` (see sessionStore):
 //   questions/<id>.json          { id, context, question, asked_ms, state, reason? }
 //   questions/answers/<id>.json  { id, answer, answered_ms }
-// The orchestrator's Pi writes questions; whoever answers (Horde, through
-// pi-questions) writes an answer file atomically. Ids are q1, q2, … per
-// orchestration.
+// The asking session's Pi writes questions; whoever answers (Horde, through
+// pi-questions) writes an answer file atomically. Ids are q1, q2, … per store.
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -72,8 +73,14 @@ export function coordinationRoot(): string {
   );
 }
 
+// The directory of a store: an orchestration ID or a sessionStore name.
 export function orchestrationDirectory(root: string, orchestrationId: string): string {
   return join(root, encodeURIComponent(orchestrationId));
+}
+
+// The store an ordinary (non-orchestration) session's questions live in.
+export function sessionStore(sessionId: string): string {
+  return `session-${sessionId}`;
 }
 
 export function questionsDirectory(orchestrationDirectory: string): string {
@@ -96,16 +103,19 @@ function serialize(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-// Records a new open question under the next free id. Creating the file with
-// link() fails on an existing id, so concurrent askers never share one.
+// Records a new open question under the next free id, after both the store's
+// highest id and after (a session's highest id in its other store). Creating
+// the file with link() fails on an existing id, so concurrent askers never
+// share one.
 export async function askQuestion(
   orchestrationDirectory: string,
   { context, question }: { context: string; question: string },
   now = Date.now(),
+  after = 0,
 ): Promise<Question> {
   const directory = questionsDirectory(orchestrationDirectory);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  let next = Math.max(0, ...(await questionIds(directory)).map(idNumber)) + 1;
+  let next = Math.max(after, await highestQuestionNumber(orchestrationDirectory)) + 1;
   for (;;) {
     const asked: Question = { id: `q${next}`, context, question, asked_ms: now, state: "open" };
     const temporary = join(directory, `.${asked.id}.${process.pid}.${randomUUID()}.tmp`);
@@ -182,6 +192,11 @@ export async function writeAnswer(orchestrationDirectory: string, answer: Answer
   } finally {
     await rm(temporary, { force: true });
   }
+}
+
+// The number of the store's highest question id, such as 4 for q4; 0 when it has none.
+export async function highestQuestionNumber(orchestrationDirectory: string): Promise<number> {
+  return Math.max(0, ...(await questionIds(questionsDirectory(orchestrationDirectory))).map(idNumber));
 }
 
 // Ids of the answer files waiting in the store, in question order.
