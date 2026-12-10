@@ -6114,3 +6114,44 @@ test("stop_orchestrating withdraws the open questions and hides the line", async
     assert.equal((await readStoredQuestion(parent, "q2")).reason, "Settled.");
   });
 });
+
+test("a new orchestration in the same session gets its q1 answer, though the last one's q1 was delivered", async () => {
+  const harness = createHarness();
+  const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];
+  const saved = names.map((name) => process.env[name]);
+  const home = tempDir("pr-watch-home-");
+  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+  process.env.HOME = home;
+  delete process.env.PI_ORCHESTRATION_SESSION_ID;
+  delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+  const answer = async (orchestrationId: string, text: string) => {
+    const directory = join(harness.stateRoot, encodeURIComponent(orchestrationId), "questions", "answers");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "q1.json");
+    await writeFile(path, JSON.stringify({ id: "q1", answer: text, answered_ms: Date.now() }));
+    return path;
+  };
+  try {
+    await harness.startSession();
+    for (const [round, text] of ["First orchestration's answer.", "Second orchestration's answer."].entries()) {
+      await harness.callTool("orchestrate");
+      const orchestrationId = harness.savedStates.at(-1)?.orchestrationSessionId;
+      assert.deepEqual((await harness.askUser(`Question ${round + 1}?`)).details, { id: "q1" });
+      const answerFile = await answer(orchestrationId, text);
+      await harness.runInboxPoll();
+      assert.equal(harness.sentMessages.length, round + 1);
+      assert.match(harness.sentMessages[round]!, new RegExp(`^<user-answer>[\\s\\S]*Question: Question ${round + 1}\\?[\\s\\S]*${text.replace(/[.']/g, "\\$&")}`));
+      const stored = JSON.parse(await readFile(join(harness.stateRoot, encodeURIComponent(orchestrationId), "questions", "q1.json"), "utf8"));
+      assert.equal(stored.state, "answered");
+      await assert.rejects(stat(answerFile), { code: "ENOENT" });
+      await harness.callTool("stop_orchestrating");
+    }
+  } finally {
+    await harness.shutdown();
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+  }
+});

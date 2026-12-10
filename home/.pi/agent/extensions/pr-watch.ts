@@ -286,8 +286,28 @@ const NOTIFICATION_TAGS: Record<NotificationLabel, string> = {
   "worker-message": "worker-message",
   "user-answer": "user-answer",
 };
-// User answers are delivered as these messages, after a question's answer file.
+// User answers are delivered as these messages, after a question's answer
+// file. Ids restart at q1 in each orchestration a session runs, so the
+// message id names the orchestration too.
 const USER_ANSWER_PREFIX = "user-answer-";
+
+function userAnswerMessageId(orchestrationId: string, questionId: string): string {
+  return `${USER_ANSWER_PREFIX}${encodeURIComponent(orchestrationId)}:${questionId}`;
+}
+
+// The orchestration and question a user answer message id names.
+function parseUserAnswerMessageId(id: string): { orchestrationId: string; questionId: string } | undefined {
+  if (!id.startsWith(USER_ANSWER_PREFIX)) return undefined;
+  const rest = id.slice(USER_ANSWER_PREFIX.length);
+  const split = rest.lastIndexOf(":");
+  const questionId = rest.slice(split + 1);
+  if (split <= 0 || !isQuestionId(questionId)) return undefined;
+  try {
+    return { orchestrationId: decodeURIComponent(rest.slice(0, split)), questionId };
+  } catch {
+    return undefined;
+  }
+}
 const QUESTIONS_WIDGET = "pr-watch-questions";
 const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers. A <user-answer> block is delivered by the harness too, and carries the user's answer to a question you asked with ask_user.`;
 // ghp serves every session's reads from one shared cache, so polling more
@@ -1408,8 +1428,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     for (const id of ids) {
       if (generation !== sessionGeneration) return;
       if (basename(id) === id) {
-        const path = id.startsWith(USER_ANSWER_PREFIX)
-          ? answerPath(orchestrationDirectory(orchestrationId), id.slice(USER_ANSWER_PREFIX.length))
+        const answer = parseUserAnswerMessageId(id);
+        const path = answer
+          ? answerPath(orchestrationDirectory(answer.orchestrationId), answer.questionId)
           : join(directory, `${id}.json`);
         await rm(path, { force: true }).then(() => removed.add(id), () => undefined);
       }
@@ -1534,7 +1555,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const errors: string[] = [];
     let added = 0;
     for (const id of ids) {
-      const messageId = `${USER_ANSWER_PREFIX}${id}`;
+      const messageId = userAnswerMessageId(orchestrationId, id);
       if (known.has(messageId)) continue;
       try {
         const answer = await readAnswer(directory, id);
