@@ -6,7 +6,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
@@ -1125,13 +1125,26 @@ test("the terminal label carries the role, orchestration, ticket, PRs, and pause
     label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-1-a"), b: snapshot("fcc-2-b") } }),
     '{"role":"orchestrator","orchestration":"o1"}',
   );
+  // An orchestrator lists its open questions, without their context; no one else does.
+  const open = [
+    { id: "q1", question: "Ship it?", asked_ms: 1, context: "Long context", state: "open" },
+    { id: "q3", question: "Retire it?", asked_ms: 3, context: "More", state: "open" },
+  ];
+  assert.equal(
+    terminalLabelValue({ ...base, orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-1-a") } } as any, undefined, open as any),
+    '{"role":"orchestrator","orchestration":"o1","ticket":"FCC-1","questions":[{"id":"q1","question":"Ship it?","asked_ms":1},{"id":"q3","question":"Retire it?","asked_ms":3}]}',
+  );
+  assert.equal(terminalLabelValue({ ...base, orchestrationSessionId: "o1" } as any, undefined, []), '{"role":"orchestrator","orchestration":"o1"}');
+  assert.equal(terminalLabelValue({ ...base, workerOrchestrationSessionId: "o1" } as any, undefined, open as any), '{"role":"worker","orchestration":"o1"}');
+  assert.equal(terminalLabelValue(base as any, undefined, open as any), "");
 });
 
-test("an interactive Pi in a herdr-core terminal labels it whenever the label changes", { timeout: 10_000 }, async () => {
+// Puts a fake hc first on PATH in terminal t7 and records each call to it.
+// The fake hc reports each call and exits only once the test has recorded it.
+// PR Watch starts the next label write after the previous hc exits, so calls arrive in order.
+async function withFakeHc(action: (lines: (count: number) => Promise<string[]>) => Promise<void>): Promise<void> {
   const root = tempDir("pr-watch-hc-");
   const socket = join(root, "hc.sock");
-  // The fake hc reports each call and exits only once the test has recorded it.
-  // PR Watch starts the next label write after the previous hc exits, so calls arrive in order.
   writeFileSync(join(root, "hc"), `#!/usr/bin/env node
 const connection = require("node:net").connect(${JSON.stringify(socket)}, () => connection.write(process.argv.slice(2).join(" ") + "\\n"));
 connection.on("data", () => connection.end());
@@ -1156,6 +1169,18 @@ connection.on("data", () => connection.end());
   process.env.PATH = `${root}:${process.env.PATH}`;
   process.env.HC_TERMINAL_ID = "t7";
   try {
+    await action(lines);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("an interactive Pi in a herdr-core terminal labels it whenever the label changes", { timeout: 10_000 }, async () => {
+  await withFakeHc(async (lines) => {
     const headless = createHarness();
     await headless.startSession();
     await headless.activate(104);
@@ -1173,13 +1198,61 @@ connection.on("data", () => connection.end());
       `label t7 ${TERMINAL_LABEL}={"prs":["#104","#105"],"refs":["eli0shin/repos#104","eli0shin/repos#105"]}`,
     ]);
     await harness.shutdown();
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-    for (const [key, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+  });
+});
+
+// pi-questions as installed in ~/.local/bin, which Horde runs to answer.
+const piQuestions = resolve(import.meta.dirname, "../../../../.local/bin/pi-questions");
+
+test("an orchestrator's label lists its open questions as they are asked, answered with pi-questions, and withdrawn", { timeout: 20_000 }, async () => {
+  await withFakeHc(async (lines) => {
+    const stateRoot = tempDir("questions-label-");
+    const original = process.env.PI_ORCHESTRATION_SESSION_ID;
+    const startOrchestrator = async () => {
+      startsAsOrchestrator("session-123");
+      const harness = createHarness({ stateRoot, sessionId: "parent-session" });
+      (harness.ctx as any).mode = "tui";
+      await harness.startSession();
+      return harness;
+    };
+    const label = (questions?: string[]) => `label t7 ${TERMINAL_LABEL}=${JSON.stringify({
+      role: "orchestrator", orchestration: "session-123",
+      ...(questions && { questions: questions.map((id) => ({ id, question: asked.get(id)!.question, asked_ms: asked.get(id)!.asked_ms })) }),
+    })}`;
+    const asked = new Map<string, any>();
+    try {
+      const parent = await startOrchestrator();
+      await parent.askUser("Ship the fix behind a flag?");
+      asked.set("q1", await readStoredQuestion(parent, "q1"));
+      await parent.askUser("Retire the old endpoint?");
+      asked.set("q2", await readStoredQuestion(parent, "q2"));
+      const answered = spawnSync(piQuestions, ["answer", "session-123", "q1"], { input: "Yes, behind a flag.\n", encoding: "utf8" });
+      assert.deepEqual([answered.status, answered.stderr], [0, ""]);
+      await parent.runInboxPoll();
+      assert.match(parent.sentMessages[0]!, /Answer:\nYes, behind a flag\.\n<\/user-answer>/);
+      await parent.withdrawQuestion("q2");
+      await parent.askUser("Merge the worker PR?");
+      asked.set("q3", await readStoredQuestion(parent, "q3"));
+      assert.deepEqual(await lines(6), [
+        label(),
+        label(["q1"]),
+        label(["q1", "q2"]),
+        label(["q2"]),
+        label(),
+        label(["q3"]),
+      ]);
+      await parent.shutdown();
+
+      // A reload labels the terminal with its open questions from the first write.
+      const restarted = await startOrchestrator();
+      await restarted.runInboxPoll();
+      assert.deepEqual((await lines(7)).slice(6), [label(["q3"])]);
+      await restarted.shutdown();
+    } finally {
+      if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
+      else process.env.PI_ORCHESTRATION_SESSION_ID = original;
     }
-  }
+  });
 });
 
 test("associated workers publish ordinary PR watch membership regardless of local mode", async () => {
