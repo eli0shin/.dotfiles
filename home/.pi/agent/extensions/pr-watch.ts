@@ -604,11 +604,11 @@ export function terminalLabelValue(state: WatchState, currentRepo: string | unde
   // An orchestration's ticket is the Jira key its keyed worker branches share.
   let ticket: string | undefined;
   if (state.orchestrationSessionId) {
-    const keySets = Object.values(state.workerSnapshots ?? {})
-      .map((snapshot) => new Set(snapshot.branch.toUpperCase().match(/[A-Z]+-\d+/g) ?? []))
-      .filter((keys) => keys.size > 0);
-    const shared = keySets.length > 0 ? [...keySets[0]].filter((key) => keySets.every((keys) => keys.has(key))) : [];
-    ticket = shared.sort().join(", ") || undefined;
+    // The key leads the branch, after the tickets number if there is one: 344-fcc-2741-fix-ci.
+    const keys = Object.values(state.workerSnapshots ?? {})
+      .map((snapshot) => snapshot.branch.match(/^(?:\d+-)?([a-z]{2,5}-\d+)(?=-|$)/i)?.[1]?.toUpperCase())
+      .filter((key): key is string => key !== undefined);
+    ticket = keys.length > 0 && keys.every((key) => key === keys[0]) ? keys[0] : undefined;
   }
   return JSON.stringify({
     ...(orchestration && { role: state.orchestrationSessionId ? "orchestrator" : "worker", orchestration }),

@@ -1088,6 +1088,17 @@ test("the terminal label carries the role, orchestration, ticket, PRs, and pause
     label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-212-schema"), b: snapshot("FCC-212-api"), c: snapshot("cleanup") } }),
     '{"role":"orchestrator","orchestration":"o1","ticket":"FCC-212"}',
   );
+  assert.equal(
+    label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("344-fcc-2741-investigate-slow-ci"), b: snapshot("fcc-2741") } }),
+    '{"role":"orchestrator","orchestration":"o1","ticket":"FCC-2741"}',
+  );
+  for (const branch of ["120-which-key-opens-after-250-ms-and-closes-after-5-s", "projectx-12-too-long", "fix-after-250-ms", "12-34-56"]) {
+    assert.equal(label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot(branch) } }), '{"role":"orchestrator","orchestration":"o1"}', branch);
+  }
+  assert.equal(
+    label({ orchestrationSessionId: "o1", workerSnapshots: { a: snapshot("fcc-1-a"), b: snapshot("fcc-2-b") } }),
+    '{"role":"orchestrator","orchestration":"o1"}',
+  );
 });
 
 test("an interactive Pi in a herdr-core terminal labels it whenever the label changes", { timeout: 10_000 }, async () => {
