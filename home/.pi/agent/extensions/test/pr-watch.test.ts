@@ -6521,8 +6521,8 @@ test("after Pi's own compaction a hidden message lists the open questions; the o
     await compact(solo);
     assert.deepEqual(solo.sentMessages, [list("- q1: Keep the old flag?")]);
     assert.deepEqual(solo.sentMessageKinds, [{ customType: "pr-watch-open-questions", display: false }]);
-    // It starts no turn.
-    assert.deepEqual(solo.sentMessageOptions, [undefined]);
+    // It never steers the run an automatic compaction happens in, so it starts no turn.
+    assert.deepEqual(solo.sentMessageOptions, [{ triggerTurn: false }]);
   });
   await withOrchestrator(async (parent) => {
     await parent.askUser("Ship it?");

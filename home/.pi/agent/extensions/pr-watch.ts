@@ -3746,14 +3746,16 @@ export default function prWatch(pi: ExtensionAPI): void {
   // The orchestrator checkpoint lists the open ask_user questions; Pi's own
   // compaction, in an ordinary session or as an orchestrator's fallback, does
   // not. A hidden message right after it lists them, so the model can still
-  // withdraw them. It starts no turn, and Pi stores it after the compaction.
+  // withdraw them. triggerTurn false keeps it from steering the run an
+  // automatic compaction happens in, which would start a turn: Pi stores it
+  // after the compaction instead, or appends it at once when idle.
   pi.on("session_compact", (event) => {
     if (disposed) return;
     const details: unknown = event.compactionEntry.details;
     if (isObject(details) && details.orchestrator === true) return;
     const section = openQuestionsSection(visibleOpenQuestions()).trim();
     if (!section) return;
-    pi.sendMessage({ customType: OPEN_QUESTIONS_TYPE, content: section, display: false });
+    pi.sendMessage({ customType: OPEN_QUESTIONS_TYPE, content: section, display: false }, { triggerTurn: false });
   });
 
   pi.on("agent_start", async (_event, ctx) => {
