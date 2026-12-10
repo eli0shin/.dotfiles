@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import { coordinationRoot, orchestrationDirectory, readQuestions, type Question } from "./questions/store.ts";
 
 // Room for the checkpoint with margin; a length stop falls back to Pi's own summary.
 const SUMMARY_MAX_TOKENS = 16_384;
@@ -35,7 +36,7 @@ Facts the user stated as settled, quoted. They are never reopened.
 Proposals, guards, edge cases, and review findings the user turned down, one line each with the user's reason in their words, so none is raised again.
 
 ## Waiting on the user
-Open questions put to the user and not yet answered, each with the orchestrator's recommendation.
+Open questions put to the user in chat and not yet answered, each with the orchestrator's recommendation. Leave out ask_user questions: the harness lists the open ones after the checkpoint.
 
 ## Live workers
 One line per worker still running or with an open PR: ticket or branch, PR number, its review session IDs, and what it is waiting on.
@@ -58,11 +59,15 @@ export async function orchestratorInstructions(): Promise<string> {
   return skill.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
 }
 
+// PR Watch sets this variable on session start or runtime promotion, only while
+// the session holds its orchestrator role. Workers receive only
+// PI_PARENT_ORCHESTRATION_SESSION_ID and must keep their ordinary role.
+function orchestrationId(): string | undefined {
+  return process.env.PI_ORCHESTRATION_SESSION_ID?.trim() || undefined;
+}
+
 function isOrchestrator(): boolean {
-  // PR Watch sets this variable on session start or runtime promotion.
-  // Workers receive only PI_PARENT_ORCHESTRATION_SESSION_ID and must keep
-  // their ordinary role.
-  return Boolean(process.env.PI_ORCHESTRATION_SESSION_ID?.trim());
+  return Boolean(orchestrationId());
 }
 
 // Harness deliveries some sessions stored with the user role.
@@ -108,6 +113,22 @@ export function transcriptPointer(sessionFile: string | undefined): string {
   return `\n\n## Transcript\nThe full conversation stays in \`${sessionFile}\`. Search it for the user's exact words before acting on a decision this checkpoint does not quote.`;
 }
 
+// The checkpoint leaves ask_user questions to this list, read from the store
+// at compaction time, so no answered or withdrawn question is carried forward.
+export function openQuestionsSection(questions: Question[]): string {
+  const open = questions.filter((question) => question.state === "open");
+  if (open.length === 0) return "";
+  const lines = open.map((question) => `- ${question.id}: ${question.question}`);
+  return `\n\n## Open questions\nAsked with ask_user and still waiting on the user. Withdraw one with withdraw_question once it no longer needs them.\n${lines.join("\n")}`;
+}
+
+async function openQuestions(): Promise<Question[]> {
+  const id = orchestrationId();
+  if (!id) return [];
+  // A store that cannot be read leaves the list out rather than failing compaction.
+  return readQuestions(orchestrationDirectory(coordinationRoot(), id)).catch(() => []);
+}
+
 async function orchestratorCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
   const { preparation, signal } = event;
   const model = ctx.model;
@@ -134,7 +155,7 @@ async function orchestratorCompaction(event: SessionBeforeCompactEvent, ctx: Ext
     if (!summary) return fallBack("empty summary");
     return {
       compaction: {
-        summary: summary + transcriptPointer(ctx.sessionManager.getSessionFile()),
+        summary: summary + openQuestionsSection(await openQuestions()) + transcriptPointer(ctx.sessionManager.getSessionFile()),
         firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore,
         usage: response.usage,

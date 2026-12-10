@@ -7,6 +7,7 @@
 // orchestration.
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -61,6 +62,18 @@ export function isAnswer(value: unknown): value is Answer {
     typeof value.answer === "string" && Boolean(value.answer.trim()) &&
     Number.isSafeInteger(value.answered_ms)
   );
+}
+
+// The coordination root PR Watch keeps every orchestration's directory under.
+export function coordinationRoot(): string {
+  return (
+    process.env.PI_PR_WATCH_STATE_DIR ??
+    join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "pi", "pr-watch", "orchestrations")
+  );
+}
+
+export function orchestrationDirectory(root: string, orchestrationId: string): string {
+  return join(root, encodeURIComponent(orchestrationId));
 }
 
 export function questionsDirectory(orchestrationDirectory: string): string {

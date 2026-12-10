@@ -12,6 +12,8 @@ import {
   answerIds,
   answerPath,
   askQuestion,
+  coordinationRoot,
+  orchestrationDirectory as orchestrationDirectoryIn,
   MAX_CONTEXT_LENGTH,
   MAX_QUESTION_LENGTH,
   MAX_REASON_LENGTH,
@@ -1187,9 +1189,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...visible];
     if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
   }
-  const coordinationRoot =
-    process.env.PI_PR_WATCH_STATE_DIR ??
-    join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "pi", "pr-watch", "orchestrations");
+  const orchestrationsRoot = coordinationRoot();
 
   function hasTargets(): boolean {
     return (
@@ -1236,7 +1236,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   function orchestrationDirectory(orchestrationId: string): string {
-    return join(coordinationRoot, encodeURIComponent(orchestrationId));
+    return orchestrationDirectoryIn(orchestrationsRoot, orchestrationId);
   }
 
   function workerSnapshotPath(orchestrationId: string, workerSessionId: string): string {

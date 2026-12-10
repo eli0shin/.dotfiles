@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import orchestratorExtension, { ORCHESTRATOR_SUMMARY_PROMPT } from "../orchestrator.ts";
+import { askQuestion, writeQuestion } from "../questions/store.ts";
 
 test("orchestrator system instructions follow the current environment, not conversation history", async () => {
   const home = await mkdtemp(join(tmpdir(), "orchestrator-prompt-"));
@@ -162,6 +163,46 @@ test("orchestrator compaction writes its own checkpoint, ending with the transcr
   } finally {
     if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
     else process.env.PI_ORCHESTRATION_SESSION_ID = original;
+  }
+});
+
+test("orchestrator compaction lists the open ask_user questions, so they can still be withdrawn", async () => {
+  const names = ["PI_ORCHESTRATION_SESSION_ID", "PI_PR_WATCH_STATE_DIR"];
+  const saved = names.map((name) => process.env[name]);
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-questions-"));
+  const harness = compactionHarness(async () => ({ stopReason: "stop", content: [{ type: "text", text: "## Effort\nRelinking." }] }));
+  const transcript = "\n\n## Transcript\nThe full conversation stays in `/sessions/orchestrator.jsonl`.";
+  const summary = async () => ((await harness.compact(harness.event())) as any).compaction.summary as string;
+  try {
+    process.env.PI_PR_WATCH_STATE_DIR = root;
+    process.env.PI_ORCHESTRATION_SESSION_ID = "orchestration/id";
+    // Nothing is listed before any question is asked.
+    assert.ok((await summary()).startsWith(`## Effort\nRelinking.${transcript}`));
+
+    const directory = join(root, encodeURIComponent("orchestration/id"));
+    const answered = await askQuestion(directory, { context: "Why", question: "Flag it?" });
+    const open = await askQuestion(directory, { context: "Why", question: "Ship the relink before the migration?" });
+    const withdrawn = await askQuestion(directory, { context: "Why", question: "Rename the column?" });
+    const later = await askQuestion(directory, { context: "Why", question: "Keep the old endpoint?" });
+    await writeQuestion(directory, { ...answered, state: "answered" });
+    await writeQuestion(directory, { ...withdrawn, state: "withdrawn", reason: "CI settled it." });
+    assert.ok((await summary()).startsWith(
+      "## Effort\nRelinking.\n\n## Open questions\n" +
+        "Asked with ask_user and still waiting on the user. Withdraw one with withdraw_question once it no longer needs them.\n" +
+        `- ${open.id}: Ship the relink before the migration?\n- ${later.id}: Keep the old endpoint?${transcript}`,
+    ));
+    // The checkpoint itself leaves ask_user questions to that list.
+    assert.match(harness.requests[0]!.context.messages[0].content[0].text, /## Waiting on the user\n[^\n]*in chat[^\n]*Leave out ask_user questions/);
+
+    // Another orchestration's questions are not this one's.
+    process.env.PI_ORCHESTRATION_SESSION_ID = "other-orchestration";
+    assert.ok((await summary()).startsWith(`## Effort\nRelinking.${transcript}`));
+  } finally {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+    await rm(root, { recursive: true, force: true });
   }
 });
 
