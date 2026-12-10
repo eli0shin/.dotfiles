@@ -53,7 +53,7 @@ export function namingContext(entries: readonly SessionEntry[], whole = false) {
   for (const entry of entries) {
     if (entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "assistant")) continue;
     const body = text(entry.message.content).trim();
-    if (!body || /^<(?:pr-watch-harness-notification|orchestrator-message|worker-message|slack-watch-harness-notification)>/.test(body)) continue;
+    if (!body || /^<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification)>/.test(body)) continue;
     if (entry.message.role === "user") {
       if (users.length && !whole) break;
       users.push(entry.id);

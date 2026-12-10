@@ -19,7 +19,7 @@ type Case = { name: string; messages: Message[]; checks: Check[] };
 const here = dirname(fileURLToPath(import.meta.url));
 const SKILLS = resolve(here, "../../../../.agents/skills");
 const CASE_FILES = [join(here, "session-name-cases.json"), join(here, "session-name-cases-local.json")];
-const HARNESS = /^<(?:pr-watch-harness-notification|orchestrator-message|worker-message|slack-watch-harness-notification)>/;
+const HARNESS = /^<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification)>/;
 
 function option(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);

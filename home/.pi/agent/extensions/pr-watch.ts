@@ -5,9 +5,23 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Box, Markdown, Text } from "@earendil-works/pi-tui";
+import { Box, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { orchestratorInstructions } from "./orchestrator.ts";
+import {
+  answerIds,
+  answerPath,
+  askQuestion,
+  MAX_CONTEXT_LENGTH,
+  MAX_QUESTION_LENGTH,
+  MAX_REASON_LENGTH,
+  readAnswer,
+  readQuestion,
+  readQuestions,
+  isQuestionId,
+  writeQuestion,
+  type Question,
+} from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
 
 type WatchedPr = {
@@ -86,6 +100,8 @@ type PendingWorkerSettlement = {
 type CoordinationMessage = {
   id: string;
   text: string;
+  // The user's answer to an ask_user question; text is the answer.
+  userAnswer?: { questionId: string; question: string; context: string };
   worker?: {
     orchestrationId: string;
     sessionId: string;
@@ -256,18 +272,24 @@ const CUSTOM_STATE = "pr-watch-state";
 const MAX_WORKER_REPLIES = 5;
 const NOTIFICATION_TYPE = "pr-watch-harness";
 // Coordination tools shown only to the session role that can use them.
-const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator"];
+const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator", "ask_user", "withdraw_question"];
+const ORCHESTRATOR_TOOLS = ["stop_orchestrating", "ask_user", "withdraw_question"];
 // Coordination traffic shares PR Watch's delivery path; the label tells the
 // reader which kind of message arrived. Mixed batches keep the generic label.
-const NOTIFICATION_LABELS = ["pr-watch-notification", "orchestrator-message", "worker-message"] as const;
+// A user answer is always delivered on its own.
+const NOTIFICATION_LABELS = ["pr-watch-notification", "orchestrator-message", "worker-message", "user-answer"] as const;
 type NotificationLabel = (typeof NOTIFICATION_LABELS)[number];
 // The model-facing wrapper tag for each label.
 const NOTIFICATION_TAGS: Record<NotificationLabel, string> = {
   "pr-watch-notification": "pr-watch-harness-notification",
   "orchestrator-message": "orchestrator-message",
   "worker-message": "worker-message",
+  "user-answer": "user-answer",
 };
-const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers.`;
+// User answers are delivered as these messages, after a question's answer file.
+const USER_ANSWER_PREFIX = "user-answer-";
+const QUESTIONS_WIDGET = "pr-watch-questions";
+const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers. A <user-answer> block is delivered by the harness too, and carries the user's answer to a question you asked with ask_user.`;
 // ghp serves every session's reads from one shared cache, so polling more
 // sessions or PRs does not send more GitHub requests.
 const POLL_INTERVAL_MS = 60_000;
@@ -1012,6 +1034,37 @@ export function notificationLabelFromDetails(details: unknown): NotificationLabe
   return NOTIFICATION_LABELS.find((known) => known === label) ?? "pr-watch-notification";
 }
 
+// The question a user-answer message answers, from its details.
+function answeredQuestionFromDetails(details: unknown): { id: string; question: string } | undefined {
+  const question = isObject(details) ? details.question : undefined;
+  return isObject(question) && typeof question.id === "string" && typeof question.question === "string"
+    ? { id: question.id, question: question.question }
+    : undefined;
+}
+
+// The exact message an orchestrator receives when the user answers its question.
+export function userAnswerMessage(answer: { context: string; question: string; answer: string }): string {
+  return `<user-answer>\nThe user answered a question you asked.\n\nContext you gave:\n${answer.context}\n\nQuestion: ${answer.question}\n\nAnswer:\n${answer.answer}\n</user-answer>`;
+}
+
+// The line above an orchestrator's editor while it has open questions:
+// the count, the newest question cut to fit, and where to answer.
+export function questionsLine(
+  open: Array<Pick<Question, "question">>,
+  width: number,
+  color: (role: "warning" | "muted" | "dim", text: string) => string = (_role, text) => text,
+): string {
+  const head = `? ${open.length} question${open.length === 1 ? "" : "s"} waiting on you`;
+  const tail = " · ctrl-g a in Horde";
+  const separator = " · ";
+  const room = width - 1 - visibleWidth(head) - visibleWidth(separator) - visibleWidth(tail);
+  const newest = open.at(-1)?.question ?? "";
+  if (room < 8) return truncateToWidth(` ${color("warning", head)}`, width);
+  // Cut by hand: truncateToWidth resets styling before its ellipsis.
+  const shown = visibleWidth(newest) > room ? `${sliceByColumn(newest, 0, room - 1, true)}…` : newest;
+  return ` ${color("warning", head)}${color("muted", `${separator}${shown}`)}${color("dim", tail)}`;
+}
+
 function notificationLabel({
   pendingPrUpdates = [],
   pendingShaUpdate,
@@ -1019,6 +1072,12 @@ function notificationLabel({
   pendingMessages = [],
 }: Partial<Omit<PendingDelivery, "id" | "message">>): NotificationLabel {
   if (pendingPrUpdates.length > 0 || pendingShaUpdate) return "pr-watch-notification";
+  const answers = pendingMessages.filter((message) => message.userAnswer).length;
+  if (answers > 0) {
+    return answers === 1 && pendingMessages.length === 1 && pendingWorkerSettlements.length === 0
+      ? "user-answer"
+      : "pr-watch-notification";
+  }
   const fromWorkers = pendingWorkerSettlements.length + pendingMessages.filter((message) => message.worker).length;
   const fromOrchestrator = pendingMessages.filter((message) => !message.worker).length;
   if (fromWorkers > 0 && fromOrchestrator === 0) return "worker-message";
@@ -1031,7 +1090,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     const label = notificationLabelFromDetails(message.details);
-    box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${label}`), 0, 0));
+    const answered = label === "user-answer" ? answeredQuestionFromDetails(message.details) : undefined;
+    const title = answered ? `answer to ${answered.id} · ${answered.question}` : label;
+    box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${title}`), 0, 0));
     if (expanded) {
       const text = typeof message.content === "string"
         ? message.content
@@ -1050,7 +1111,11 @@ export default function prWatch(pi: ExtensionAPI): void {
   const statusMemo = new Map<string, { result: GhpResult<GhpPrStatus>; at: number }>();
   let ghpMissingNotified = false;
   let inboxInterval: ReturnType<typeof setInterval> | undefined;
-  let inboxQueue = Promise.resolve(0);
+  // Serializes inbox reads and question store changes.
+  let inboxQueue: Promise<unknown> = Promise.resolve();
+  // The orchestrator's open ask_user questions, oldest first, as in its store.
+  let openQuestions: Question[] = [];
+  let questionsWidgetShown = false;
   let polling = false;
   let deliveryAttemptedId: string | undefined;
   // Set between agent_start and agent_settled. ctx.isIdle() is also false
@@ -1094,12 +1159,12 @@ export default function prWatch(pi: ExtensionAPI): void {
   // role, and none on standby; the tools still check the role when called.
   function syncRoleTools(): void {
     const visible = standby
-      ? undefined
+      ? []
       : state.orchestrationSessionId
-        ? "stop_orchestrating"
-        : state.workerOrchestrationSessionId ? "ask_orchestrator" : "orchestrate";
+        ? ORCHESTRATOR_TOOLS
+        : [state.workerOrchestrationSessionId ? "ask_orchestrator" : "orchestrate"];
     const active = pi.getActiveTools();
-    const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...(visible ? [visible] : [])];
+    const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...visible];
     if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
   }
   const coordinationRoot =
@@ -1250,6 +1315,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         // Such as a session that a terminal server resumed with another
         // orchestrator's inherited ID. It returns to an ordinary role.
         dropOrchestratorRole();
+        setQuestionsWidget(ctx);
         save();
         ctx.ui.notify(`Orchestration ${orchestrationId} belongs to another session, so this session is no longer its orchestrator.`, "warning");
       } else {
@@ -1290,6 +1356,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       exportOrchestrationSessionId();
       syncRoleTools();
       setStatus(ctx);
+      setQuestionsWidget(ctx);
     }
     return outcome.held;
   }
@@ -1341,7 +1408,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     for (const id of ids) {
       if (generation !== sessionGeneration) return;
       if (basename(id) === id) {
-        await rm(join(directory, `${id}.json`), { force: true }).then(() => removed.add(id), () => undefined);
+        const path = id.startsWith(USER_ANSWER_PREFIX)
+          ? answerPath(orchestrationDirectory(orchestrationId), id.slice(USER_ANSWER_PREFIX.length))
+          : join(directory, `${id}.json`);
+        await rm(path, { force: true }).then(() => removed.add(id), () => undefined);
       }
     }
     if (generation !== sessionGeneration) return;
@@ -1359,9 +1429,16 @@ export default function prWatch(pi: ExtensionAPI): void {
   // Both directions use the same inbox and native Pi delivery path.
   // Never write to the prompt editor.
 
+  // Runs task after every queued inbox read and question change.
+  function serialized<T>(task: () => Promise<T>): Promise<T> {
+    const run = inboxQueue.then(task);
+    inboxQueue = run.catch(() => undefined);
+    return run;
+  }
+
   function receiveMessages(ctx: ExtensionContext): Promise<number> {
     const generation = sessionGeneration;
-    inboxQueue = inboxQueue.then(async () => {
+    return serialized(async () => {
       if (generation !== sessionGeneration || standby) return 0;
       const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
       if (!orchestrationId) return 0;
@@ -1369,61 +1446,130 @@ export default function prWatch(pi: ExtensionAPI): void {
       const stale = () =>
         generation !== sessionGeneration ||
         (state.orchestrationSessionId ?? state.workerOrchestrationSessionId) !== orchestrationId;
-      const fromWorkers = Boolean(state.orchestrationSessionId);
-      const source = fromWorkers ? "worker" : "orchestrator";
-      const directory = fromWorkers
-        ? orchestratorInboxDirectory(orchestrationId)
-        : workerInboxDirectory(orchestrationId, ctx.sessionManager.getSessionId());
-      let names: string[];
-      try {
-        names = (await readdir(directory)).filter((name) => name.endsWith(".json")).sort();
-      } catch (error) {
-        if (isObject(error) && error.code === "ENOENT") return 0;
-        if (stale()) return 0;
-        state.lastError = `Could not read ${source} messages: ${error instanceof Error ? error.message : String(error)}`;
-        save();
-        setStatus(ctx);
-        return 0;
-      }
-      if (stale() || names.length === 0) return 0;
-
-      state.pendingMessages ??= [];
-      const known = new Set([
-        ...state.pendingMessages.map((message) => message.id),
-        ...(state.deliveredMessageIds ?? []),
-      ]);
-      const errors: string[] = [];
-      let added = 0;
-      for (const name of names) {
-        const path = join(directory, name);
-        try {
-          const value: unknown = JSON.parse(await readFile(path, "utf8"));
-          if (!isCoordinationMessage(value) || `${value.id}.json` !== name) {
-            throw new Error("message identity or schema does not match");
-          }
-          if (known.has(value.id)) continue;
-          if (fromWorkers) await validateWorkerMessage(value, orchestrationId);
-          else if (value.worker !== undefined) throw new Error("expected a message from the orchestrator");
-          if (stale()) return 0;
-          state.pendingMessages.push({ id: value.id, text: value.text.trim(), ...(value.worker ? { worker: value.worker } : {}) });
-          known.add(value.id);
-          added += 1;
-        } catch (error) {
-          if (stale()) return 0;
-          errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
-          await rename(path, `${path}.invalid`).catch(() => undefined);
-        }
-      }
-
-      if (stale()) return 0;
-      if (errors.length > 0) state.lastError = `Could not read ${source} messages: ${errors.join("; ")}`;
-      if (added > 0 || errors.length > 0) {
-        save();
-        setStatus(ctx);
-      }
-      return added;
+      const added = await receiveInbox(ctx, orchestrationId, stale);
+      if (stale() || !state.orchestrationSessionId) return added;
+      return added + await receiveAnswers(ctx, orchestrationId, stale);
     });
-    return inboxQueue;
+  }
+
+  async function receiveInbox(ctx: ExtensionContext, orchestrationId: string, stale: () => boolean): Promise<number> {
+    const fromWorkers = Boolean(state.orchestrationSessionId);
+    const source = fromWorkers ? "worker" : "orchestrator";
+    const directory = fromWorkers
+      ? orchestratorInboxDirectory(orchestrationId)
+      : workerInboxDirectory(orchestrationId, ctx.sessionManager.getSessionId());
+    let names: string[];
+    try {
+      names = (await readdir(directory)).filter((name) => name.endsWith(".json")).sort();
+    } catch (error) {
+      if (isObject(error) && error.code === "ENOENT") return 0;
+      if (stale()) return 0;
+      state.lastError = `Could not read ${source} messages: ${error instanceof Error ? error.message : String(error)}`;
+      save();
+      setStatus(ctx);
+      return 0;
+    }
+    if (stale() || names.length === 0) return 0;
+
+    state.pendingMessages ??= [];
+    const known = new Set([
+      ...state.pendingMessages.map((message) => message.id),
+      ...(state.deliveredMessageIds ?? []),
+    ]);
+    const errors: string[] = [];
+    let added = 0;
+    for (const name of names) {
+      const path = join(directory, name);
+      try {
+        const value: unknown = JSON.parse(await readFile(path, "utf8"));
+        if (!isCoordinationMessage(value) || `${value.id}.json` !== name) {
+          throw new Error("message identity or schema does not match");
+        }
+        if (known.has(value.id)) continue;
+        if (fromWorkers) await validateWorkerMessage(value, orchestrationId);
+        else if (value.worker !== undefined) throw new Error("expected a message from the orchestrator");
+        if (stale()) return 0;
+        state.pendingMessages.push({ id: value.id, text: value.text.trim(), ...(value.worker ? { worker: value.worker } : {}) });
+        known.add(value.id);
+        added += 1;
+      } catch (error) {
+        if (stale()) return 0;
+        errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+        await rename(path, `${path}.invalid`).catch(() => undefined);
+      }
+    }
+
+    if (stale()) return 0;
+    if (errors.length > 0) state.lastError = `Could not read ${source} messages: ${errors.join("; ")}`;
+    if (added > 0 || errors.length > 0) {
+      save();
+      setStatus(ctx);
+    }
+    return added;
+  }
+
+  // Picks up the user's answers to this orchestrator's questions. Each answer
+  // marks its question answered and waits in pendingMessages for delivery
+  // like a worker message; its file stays until the delivery is on disk. An
+  // answer that raced a withdrawal is still delivered: it is the user's word.
+  async function receiveAnswers(ctx: ExtensionContext, orchestrationId: string, stale: () => boolean): Promise<number> {
+    const directory = orchestrationDirectory(orchestrationId);
+    let ids: string[];
+    try {
+      ids = await answerIds(directory);
+    } catch (error) {
+      if (stale()) return 0;
+      state.lastError = `Could not read user answers: ${error instanceof Error ? error.message : String(error)}`;
+      save();
+      setStatus(ctx);
+      return 0;
+    }
+    if (stale() || ids.length === 0) return 0;
+
+    state.pendingMessages ??= [];
+    const known = new Set([
+      ...state.pendingMessages.map((message) => message.id),
+      ...(state.deliveredMessageIds ?? []),
+    ]);
+    const errors: string[] = [];
+    let added = 0;
+    for (const id of ids) {
+      const messageId = `${USER_ANSWER_PREFIX}${id}`;
+      if (known.has(messageId)) continue;
+      try {
+        const answer = await readAnswer(directory, id);
+        const question = await readQuestion(directory, id);
+        if (!question) throw new Error(`no question ${id} was asked`);
+        if (stale()) return 0;
+        if (question.state !== "answered") {
+          const { reason: _reason, ...asked } = question;
+          await writeQuestion(directory, { ...asked, state: "answered" });
+        }
+        if (stale()) return 0;
+        state.pendingMessages.push({
+          id: messageId,
+          text: answer.answer.trim(),
+          userAnswer: { questionId: id, question: question.question, context: question.context },
+        });
+        openQuestions = openQuestions.filter((open) => open.id !== id);
+        known.add(messageId);
+        added += 1;
+      } catch (error) {
+        if (stale()) return 0;
+        errors.push(`${id}: ${error instanceof Error ? error.message : String(error)}`);
+        const path = answerPath(directory, id);
+        await rename(path, `${path}.invalid`).catch(() => undefined);
+      }
+    }
+
+    if (stale()) return 0;
+    if (errors.length > 0) state.lastError = `Could not read user answers: ${errors.join("; ")}`;
+    if (added > 0 || errors.length > 0) {
+      save();
+      setStatus(ctx);
+      setQuestionsWidget(ctx);
+    }
+    return added;
   }
 
   function membershipFingerprint(): string {
@@ -2641,6 +2787,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   function buildCoordinationMessage(message: CoordinationMessage): string {
+    if (message.userAnswer) return userAnswerMessage({ ...message.userAnswer, answer: message.text });
     const worker = message.worker;
     if (!worker) return `Message from the orchestrator:\n\n${message.text}`;
     const identity = `${basename(dirname(worker.gitCommonDir))}@${worker.branch}`;
@@ -2862,29 +3009,40 @@ export default function prWatch(pi: ExtensionAPI): void {
     const messages = (state.pendingMessages ?? []).filter((message) => !queued.has(message.id));
     if (messages.length === 0) return;
 
-    const marker = `<!-- pr-watch-steer:${randomUUID()} -->`;
-    const label = notificationLabel({ pendingMessages: messages });
-    (state.pendingSteers ??= []).push({ marker, messageIds: messages.map((message) => message.id) });
-    save();
-    try {
-      pi.sendMessage(
-        {
-          customType: NOTIFICATION_TYPE,
-          content: `${buildBatchMessage(messages.map(buildCoordinationMessage), label)}\n\n${marker}`,
-          display: true,
-          details: { label },
-        },
-        { triggerTurn: true, deliverAs: "steer" },
-      );
-    } catch (error) {
-      state.pendingSteers = (state.pendingSteers ?? []).filter((steer) => steer.marker !== marker);
-      state.lastError = error instanceof Error ? error.message : String(error);
+    // Worker messages steer as one batch; each user answer steers on its own.
+    const others = messages.filter((message) => !message.userAnswer);
+    const batches = [...(others.length > 0 ? [others] : []), ...messages.filter((message) => message.userAnswer).map((answer) => [answer])];
+    for (const batch of batches) {
+      const marker = `<!-- pr-watch-steer:${randomUUID()} -->`;
+      const label = notificationLabel({ pendingMessages: batch });
+      (state.pendingSteers ??= []).push({ marker, messageIds: batch.map((message) => message.id) });
       save();
-      setStatus(ctx);
-      return;
+      try {
+        pi.sendMessage(
+          {
+            customType: NOTIFICATION_TYPE,
+            content: `${buildBatchMessage(batch.map(buildCoordinationMessage), label)}\n\n${marker}`,
+            display: true,
+            details: notificationDetails(label, batch),
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      } catch (error) {
+        state.pendingSteers = (state.pendingSteers ?? []).filter((steer) => steer.marker !== marker);
+        state.lastError = error instanceof Error ? error.message : String(error);
+        save();
+        setStatus(ctx);
+        return;
+      }
     }
     reconcileSteers(ctx);
     setStatus(ctx);
+  }
+
+  // A user answer's details name its question for the transcript row.
+  function notificationDetails(label: NotificationLabel, messages: CoordinationMessage[]): Record<string, unknown> {
+    const answer = label === "user-answer" ? messages[0]?.userAnswer : undefined;
+    return answer ? { label, question: { id: answer.questionId, question: answer.question } } : { label };
   }
 
   function markMessagesDelivered(ids: Set<string>): void {
@@ -2911,10 +3069,12 @@ export default function prWatch(pi: ExtensionAPI): void {
 
     if (!state.pendingDelivery) {
       const id = randomUUID();
-      const pendingPrUpdates = structuredClone(state.pendingPrUpdates);
-      const pendingShaUpdate = structuredClone(state.pendingShaUpdate);
-      const pendingWorkerSettlements = structuredClone(state.pendingWorkerSettlements);
-      const pendingMessages = structuredClone(state.pendingMessages ?? []);
+      // A user answer goes first, and alone, so it keeps its own message.
+      const answer = state.pendingMessages?.find((message) => message.userAnswer);
+      const pendingPrUpdates = answer ? [] : structuredClone(state.pendingPrUpdates);
+      const pendingShaUpdate = answer ? undefined : structuredClone(state.pendingShaUpdate);
+      const pendingWorkerSettlements = answer ? [] : structuredClone(state.pendingWorkerSettlements);
+      const pendingMessages = answer ? [structuredClone(answer)] : structuredClone(state.pendingMessages ?? []);
       state.pendingDelivery = {
         id,
         message: `${buildPendingMessage(
@@ -2940,7 +3100,7 @@ export default function prWatch(pi: ExtensionAPI): void {
           customType: NOTIFICATION_TYPE,
           content: asHarnessNotification(state.pendingDelivery.message, label),
           display: true,
-          details: { label },
+          details: notificationDetails(label, state.pendingDelivery.pendingMessages ?? []),
         },
         { triggerTurn: true },
       );
@@ -3296,6 +3456,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     agentRunning = false;
     lastPublishedMembership = undefined;
     standby = undefined;
+    openQuestions = [];
+    questionsWidgetShown = true;
+    setQuestionsWidget(ctx);
     // spawn-worker launches a worker with its parent's ID. No variable makes
     // a session an orchestrator; exportOrchestrationSessionId below replaces
     // or removes an inherited PI_ORCHESTRATION_SESSION_ID.
@@ -3349,6 +3512,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     reconcileSteers(ctx, true);
     if (state.workerOrchestrationSessionId) await refreshWorkerBranch();
     await receiveMessages(ctx);
+    await refreshOpenQuestions(ctx);
     startInboxPolling(ctx);
     reconcileDelivery(ctx);
 
@@ -3599,6 +3763,86 @@ export default function prWatch(pi: ExtensionAPI): void {
     return state.orchestrationSessionId;
   }
 
+  function requireOrchestrator(tool: string): string {
+    const orchestrationId = state.orchestrationSessionId;
+    if (!orchestrationId) throw new Error(`${tool} requires an orchestrator session`);
+    if (standby) throw new Error(`Another live Pi process holds this orchestration; ${tool} works only there`);
+    return orchestrationId;
+  }
+
+  async function askUser(ctx: ExtensionContext, context: string, question: string): Promise<Question> {
+    const orchestrationId = requireOrchestrator("ask_user");
+    context = context.trim();
+    question = question.trim();
+    if (!context) throw new Error("ask_user requires non-empty context");
+    if (!question) throw new Error("ask_user requires a non-empty question");
+    if (context.length > MAX_CONTEXT_LENGTH) throw new Error(`ask_user context must be at most ${MAX_CONTEXT_LENGTH} characters`);
+    if (question.length > MAX_QUESTION_LENGTH) throw new Error(`ask_user question must be at most ${MAX_QUESTION_LENGTH} characters`);
+    if (/[\r\n]/.test(question)) throw new Error("ask_user takes the question in one line; put the rest in context");
+    const asked = await serialized(() => askQuestion(orchestrationDirectory(orchestrationId), { context, question }));
+    if (!disposed && state.orchestrationSessionId === orchestrationId) {
+      openQuestions = [...openQuestions, asked];
+      setQuestionsWidget(ctx);
+    }
+    return asked;
+  }
+
+  async function withdrawQuestion(ctx: ExtensionContext, id: string, reason: string): Promise<void> {
+    const orchestrationId = requireOrchestrator("withdraw_question");
+    id = id.trim();
+    reason = reason.trim();
+    if (!reason) throw new Error("withdraw_question requires a reason");
+    if (reason.length > MAX_REASON_LENGTH) throw new Error(`withdraw_question reason must be at most ${MAX_REASON_LENGTH} characters`);
+    // An answer already in the store wins over the withdrawal and is delivered.
+    if (await receiveMessages(ctx) > 0) flushPending(ctx);
+    const directory = orchestrationDirectory(orchestrationId);
+    await serialized(async () => {
+      if (state.orchestrationSessionId !== orchestrationId) throw new Error("withdraw_question requires an orchestrator session");
+      const question = isQuestionId(id) ? await readQuestion(directory, id) : undefined;
+      if (question?.state === "answered") throw new Error(`${id} was already answered; its answer is in a <user-answer> message`);
+      if (question?.state !== "open") throw new Error(`${id} is not an open question`);
+      await writeQuestion(directory, { ...question, state: "withdrawn", reason });
+    });
+    openQuestions = openQuestions.filter((open) => open.id !== id);
+    setQuestionsWidget(ctx);
+  }
+
+  async function withdrawOpenQuestions(orchestrationId: string, reason: string): Promise<void> {
+    const directory = orchestrationDirectory(orchestrationId);
+    await serialized(async () => {
+      for (const question of await readQuestions(directory).catch(() => [])) {
+        if (question.state === "open") await writeQuestion(directory, { ...question, state: "withdrawn", reason }).catch(() => undefined);
+      }
+    });
+  }
+
+  // Reads the open questions from the store, such as on startup.
+  async function refreshOpenQuestions(ctx: ExtensionContext): Promise<void> {
+    const orchestrationId = state.orchestrationSessionId;
+    const questions = orchestrationId && !standby
+      ? await serialized(() => readQuestions(orchestrationDirectory(orchestrationId))).catch(() => [])
+      : [];
+    if (disposed || state.orchestrationSessionId !== orchestrationId) return;
+    openQuestions = questions.filter((question) => question.state === "open");
+    setQuestionsWidget(ctx);
+  }
+
+  // The line above the editor while this orchestrator has open questions.
+  function setQuestionsWidget(ctx: ExtensionContext): void {
+    if (disposed) return;
+    const open = state.orchestrationSessionId && !standby ? [...openQuestions] : [];
+    if (open.length === 0) {
+      if (questionsWidgetShown) ctx.ui.setWidget(QUESTIONS_WIDGET, undefined);
+      questionsWidgetShown = false;
+      return;
+    }
+    questionsWidgetShown = true;
+    ctx.ui.setWidget(QUESTIONS_WIDGET, (_tui, theme) => ({
+      render: (width: number) => [questionsLine(open, width, (role, text) => theme.fg(role, text))],
+      invalidate() {},
+    }));
+  }
+
   // PRs it explicitly watched stay; PRs enrolled only through workers are dropped.
   function dropOrchestratorRole(): void {
     state.orchestrationSessionId = undefined;
@@ -3613,7 +3857,8 @@ export default function prWatch(pi: ExtensionAPI): void {
     state.pendingWorkerSettlements = [];
     state.resolvedOrchestrationPrUrls = undefined;
     state.resolvedWorkerSettlementIds = undefined;
-    state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !message.worker);
+    state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !message.worker && !message.userAnswer);
+    openQuestions = [];
   }
 
   // Reverses orchestrate: the session returns to an ordinary role. PRs it
@@ -3621,7 +3866,10 @@ export default function prWatch(pi: ExtensionAPI): void {
   async function stopOrchestrating(ctx: ExtensionContext): Promise<string> {
     const orchestrationId = state.orchestrationSessionId;
     if (!orchestrationId) throw new Error("This session is not an orchestrator");
+    // Nothing could withdraw its questions afterwards, so they leave the user's list now.
+    if (!standby) await withdrawOpenQuestions(orchestrationId, "The orchestrator stopped orchestrating.");
     dropOrchestratorRole();
+    setQuestionsWidget(ctx);
     stopInboxPolling();
     await releaseRole();
     const wasStandby = Boolean(standby);
@@ -3720,6 +3968,36 @@ export default function prWatch(pi: ExtensionAPI): void {
         content: [{ type: "text", text: `Queued request ${id} for your orchestrator. It steers an active run or starts a turn when idle; this is not acknowledgment of a reply.` }],
         details: { messageId: id, orchestrationId },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "ask_user",
+    label: "Ask user",
+    description: "Put a question to the user that only they can decide, while the orchestration keeps running. The user reads it cold, in a questions popup away from this chat, possibly hours later, having seen none of this session: not the worker's report, not your replies, not the map. Write `context` for that reader: what happened, what you verified and how, what you haven't verified, why it needs them, and the ways forward with your recommendation. One question per call. Returns the question's id at once; the answer arrives later as a <user-answer> message. The question stays in front of the user until it's answered or withdrawn, so your replies leave it out.",
+    parameters: Type.Object({
+      context: Type.String({ minLength: 1, maxLength: MAX_CONTEXT_LENGTH, description: "Markdown. Everything needed to answer, for a reader who has seen nothing else" }),
+      question: Type.String({ minLength: 1, maxLength: MAX_QUESTION_LENGTH, description: "The question, in one line" }),
+    }),
+    executionMode: "sequential",
+    async execute(_id, { context, question }, _signal, _onUpdate, ctx) {
+      const asked = await askUser(ctx, context, question);
+      return { content: [{ type: "text", text: `Asked ${asked.id}.` }], details: { id: asked.id } };
+    },
+  });
+
+  pi.registerTool({
+    name: "withdraw_question",
+    label: "Withdraw question",
+    description: "Withdraw an open ask_user question once it no longer needs the user: events settled it, or the user answered it in chat.",
+    parameters: Type.Object({
+      id: Type.String({ description: "The id ask_user returned, such as q4" }),
+      reason: Type.String({ minLength: 1, maxLength: MAX_REASON_LENGTH, description: "Why it no longer needs the user, in one sentence. The user sees it if they were mid-answer" }),
+    }),
+    executionMode: "sequential",
+    async execute(_id, { id, reason }, _signal, _onUpdate, ctx) {
+      await withdrawQuestion(ctx, id, reason);
+      return { content: [{ type: "text", text: `Withdrew ${id.trim()}.` }], details: { id: id.trim() } };
     },
   });
 
@@ -3887,7 +4165,9 @@ export default function prWatch(pi: ExtensionAPI): void {
         ...state.pendingWorkerSettlements.map(
           (settlement) => `  worker ${settlement.branch}: stopped`,
         ),
-        ...(state.pendingMessages ?? []).map((message) => message.worker ? `  worker ${message.worker.branch}: message` : "  orchestrator message"),
+        ...(state.pendingMessages ?? []).map((message) => message.userAnswer
+          ? `  user answer to ${message.userAnswer.questionId}`
+          : message.worker ? `  worker ${message.worker.branch}: message` : "  orchestrator message"),
       ];
       const lines = [
         `PR watch mode: ${state.mode}`,

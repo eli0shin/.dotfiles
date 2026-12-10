@@ -279,12 +279,15 @@ test("context excludes system, tool outputs, thinking and harness notifications 
   h.manager.appendMessage({ role: "assistant", content: [{ type: "thinking", thinking: "private thoughts" }], timestamp: 1 } as any);
   h.manager.appendMessage({ role: "toolResult", content: [{ type: "text", text: "secret tool output" }], timestamp: 1 } as any);
   h.manager.appendMessage({ role: "user", content: "<worker-message>notification</worker-message>", timestamp: 1 });
+  h.manager.appendMessage({ role: "user", content: "<user-answer>\nThe user answered a question you asked. notification\n</user-answer>", timestamp: 1 });
   h.manager.appendCustomMessageEntry("watch", "unrelated notification", true);
   const result = namingContext(h.manager.getBranch());
   assert.equal(result.count, 1);
   assert.ok(result.conversation.includes("😀".repeat(10000)), "messages must never be truncated");
   assert.match(result.conversation, /actual answer/);
   assert.doesNotMatch(result.conversation, /private|secret|notification/);
+  // /rename reads past the first exchange and still leaves harness deliveries out.
+  assert.doesNotMatch(namingContext(h.manager.getBranch(), true).conversation, /notification/);
 });
 
 test("the request restates the task after the conversation, and answers parse strictly", () => {
