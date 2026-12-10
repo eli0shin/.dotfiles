@@ -633,8 +633,13 @@ export function prStatusIdentity(
 export const TERMINAL_LABEL = "dotfiles.pi_pr_watch";
 
 // JSON for TERMINAL_LABEL, or "" (which removes the label) when there is
-// nothing to show. PRs use the status line's names.
-export function terminalLabelValue(state: WatchState, currentRepo: string | undefined): string {
+// nothing to show. PRs use the status line's names. An orchestrator lists its
+// open questions, oldest first, for Horde's questions popup.
+export function terminalLabelValue(
+  state: WatchState,
+  currentRepo: string | undefined,
+  openQuestions: ReadonlyArray<Pick<Question, "id" | "question" | "asked_ms">> = [],
+): string {
   const orchestration = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
   const watching = state.mode !== "off";
   const prs = watching ? state.watchedPrs.map(({ pr }) => prStatusIdentity(pr, currentRepo)) : [];
@@ -654,9 +659,13 @@ export function terminalLabelValue(state: WatchState, currentRepo: string | unde
       .filter((key): key is string => key !== undefined);
     ticket = keys.length > 0 && keys.every((key) => key === keys[0]) ? keys[0] : undefined;
   }
+  const questions = state.orchestrationSessionId
+    ? openQuestions.map(({ id, question, asked_ms }) => ({ id, question, asked_ms }))
+    : [];
   return JSON.stringify({
     ...(orchestration && { role: state.orchestrationSessionId ? "orchestrator" : "worker", orchestration }),
     ...(ticket && { ticket }),
+    ...(questions.length > 0 && { questions }),
     ...(prs.length > 0 && { prs, refs }),
     ...(sha && { sha }),
     ...(state.mode === "paused" && { paused: true }),
@@ -1223,7 +1232,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   // Queued so labels land in order; a failed write is retried on the next change.
   function publishLabel(): void {
     if (disposed || !labelTerminal) return;
-    const value = terminalLabelValue(state, currentRepo);
+    const value = terminalLabelValue(state, currentRepo, visibleOpenQuestions());
     if (value === publishedLabel) return;
     publishedLabel = value;
     const terminal = labelTerminal;
@@ -3467,8 +3476,9 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     disposed = false;
-    // Headless modes share the terminal of the Pi that started them.
-    labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
+    // Set once the saved state, role and open questions are back, so a
+    // reload never labels the terminal with less in between.
+    labelTerminal = undefined;
     publishedLabel = undefined;
     stopInboxPolling();
     sessionGeneration += 1;
@@ -3518,6 +3528,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     }
     state.pendingWorkerSettlements ??= [];
     const held = await claimRole(ctx);
+    // The first label after a reload keeps the open questions it had.
+    if (held) await refreshOpenQuestions(ctx);
+    // Headless modes share the terminal of the Pi that started them.
+    labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
     exportOrchestrationSessionId();
     syncRoleTools();
     if (!held) {
@@ -3848,10 +3862,17 @@ export default function prWatch(pi: ExtensionAPI): void {
     setQuestionsWidget(ctx);
   }
 
-  // The line above the editor while this orchestrator has open questions.
+  // The open questions this session shows: none on standby, where the holder shows them.
+  function visibleOpenQuestions(): Question[] {
+    return state.orchestrationSessionId && !standby ? [...openQuestions] : [];
+  }
+
+  // The line above the editor while this orchestrator has open questions, and
+  // the questions in the terminal label.
   function setQuestionsWidget(ctx: ExtensionContext): void {
     if (disposed) return;
-    const open = state.orchestrationSessionId && !standby ? [...openQuestions] : [];
+    publishLabel();
+    const open = visibleOpenQuestions();
     if (open.length === 0) {
       if (questionsWidgetShown) ctx.ui.setWidget(QUESTIONS_WIDGET, undefined);
       questionsWidgetShown = false;

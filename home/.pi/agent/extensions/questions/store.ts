@@ -165,6 +165,25 @@ export async function readAnswer(orchestrationDirectory: string, id: string): Pr
   return value;
 }
 
+// Writes a question's answer file atomically. Creating it with link() fails
+// on an existing file, so a question takes one answer: "exists" when it has
+// one already.
+export async function writeAnswer(orchestrationDirectory: string, answer: Answer): Promise<"written" | "exists"> {
+  const directory = answersDirectory(orchestrationDirectory);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temporary = join(directory, `.${answer.id}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, serialize(answer), { mode: 0o600 });
+    await link(temporary, answerPath(orchestrationDirectory, answer.id));
+    return "written";
+  } catch (error) {
+    if (isObject(error) && error.code === "EEXIST") return "exists";
+    throw error;
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 // Ids of the answer files waiting in the store, in question order.
 export async function answerIds(orchestrationDirectory: string): Promise<string[]> {
   return questionIds(answersDirectory(orchestrationDirectory));
