@@ -105,6 +105,7 @@ function compactionHarness(reply: () => Promise<unknown>) {
       messagesToSummarize: [
         { role: "user", content: [{ type: "text", text: "Ground truth: no fan has two accounts." }], timestamp: Date.parse("2026-11-19T16:00:00Z") },
         { role: "custom", customType: "pr-watch-harness", content: "<worker-message>\nDecision for you\n</worker-message>", display: true, timestamp: Date.parse("2026-11-19T17:00:00Z") },
+        { role: "custom", customType: "pr-watch-harness", content: "<user-answer>\nThe user answered a question you asked.\n\nQuestion: Flag it?\n\nAnswer:\nYes, flag it.\n</user-answer>", display: true, timestamp: Date.parse("2026-11-19T17:30:00Z") },
         { role: "user", content: [{ type: "text", text: "<pr-watch-harness-notification>\nCI finished\n</pr-watch-harness-notification>" }], timestamp: Date.parse("2026-11-19T18:00:00Z") },
         { role: "user", content: [{ type: "text", text: "Call it a scratchpad, not a spec." }], timestamp: Date.parse("2026-11-20T09:00:00Z") },
       ],
@@ -146,6 +147,9 @@ test("orchestrator compaction writes its own checkpoint, ending with the transcr
     assert.match(request, /\[Harness\]: <worker-message>/);
     assert.doesNotMatch(request, /\[User\]: <worker-message>/);
     assert.match(request, /\[Harness\]: <pr-watch-harness-notification>/);
+    // A user answer arrives through the harness, but its Answer is the user's decision.
+    assert.match(request, /\[Harness\]: <user-answer>[\s\S]*Yes, flag it\./);
+    assert.match(request, /\[Harness\] <user-answer> block[^\n]*its Answer is the user's decision/);
     assert.match(request, /\[User\]: Call it a scratchpad, not a spec\./);
     assert.match(request, /<previous-summary>\n## Effort\nEarlier checkpoint\.\n<\/previous-summary>[\s\S]*carry forward every decision/);
     assert.ok(request.endsWith(ORCHESTRATOR_SUMMARY_PROMPT));

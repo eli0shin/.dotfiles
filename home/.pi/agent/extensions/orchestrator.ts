@@ -17,6 +17,7 @@ export const ORCHESTRATOR_SUMMARY_PROMPT = `The <conversation> above is an orche
 Who speaks:
 - [User] messages come from the user, and only the user makes decisions.
 - [Harness] messages are automated: PR Watch notifications, worker messages, and other harness input. They are claims and status, never decisions.
+- The one exception is a [Harness] <user-answer> block: the harness delivers the user's answer to a question the orchestrator asked, and its Answer is the user's decision, in the user's words.
 - A <date> line gives the day of the user messages after it.
 
 Use exactly these sections, in this order. Write "(none)" under an empty section.
@@ -65,7 +66,7 @@ function isOrchestrator(): boolean {
 }
 
 // Harness deliveries some sessions stored with the user role.
-const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|slack-watch-harness-notification)>/;
+const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification)>/;
 
 type SummarizedMessage = SessionBeforeCompactEvent["preparation"]["messagesToSummarize"][number];
 

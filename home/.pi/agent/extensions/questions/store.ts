@@ -1,0 +1,172 @@
+// The store of an orchestration's ask_user questions, under its coordination
+// directory (`<root>/<orchestrationId>/`):
+//   questions/<id>.json          { id, context, question, asked_ms, state, reason? }
+//   questions/answers/<id>.json  { id, answer, answered_ms }
+// The orchestrator's Pi writes questions; whoever answers (Horde, through
+// pi-questions) writes an answer file atomically. Ids are q1, q2, … per
+// orchestration.
+import { randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+export type QuestionState = "open" | "answered" | "withdrawn";
+
+export type Question = {
+  id: string;
+  context: string;
+  question: string;
+  asked_ms: number;
+  state: QuestionState;
+  // Why the orchestrator withdrew it.
+  reason?: string;
+};
+
+export type Answer = {
+  id: string;
+  answer: string;
+  answered_ms: number;
+};
+
+export const MAX_CONTEXT_LENGTH = 16_000;
+export const MAX_QUESTION_LENGTH = 300;
+export const MAX_REASON_LENGTH = 300;
+
+const ID = /^q[1-9]\d*$/;
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function isQuestionId(value: string): boolean {
+  return ID.test(value);
+}
+
+function idNumber(id: string): number {
+  return Number(id.slice(1));
+}
+
+export function isQuestion(value: unknown): value is Question {
+  return (
+    isObject(value) && typeof value.id === "string" && ID.test(value.id) &&
+    typeof value.context === "string" && typeof value.question === "string" &&
+    Number.isSafeInteger(value.asked_ms) &&
+    (value.state === "open" || value.state === "answered" || value.state === "withdrawn") &&
+    (value.reason === undefined || typeof value.reason === "string")
+  );
+}
+
+export function isAnswer(value: unknown): value is Answer {
+  return (
+    isObject(value) && typeof value.id === "string" && ID.test(value.id) &&
+    typeof value.answer === "string" && Boolean(value.answer.trim()) &&
+    Number.isSafeInteger(value.answered_ms)
+  );
+}
+
+export function questionsDirectory(orchestrationDirectory: string): string {
+  return join(orchestrationDirectory, "questions");
+}
+
+export function answersDirectory(orchestrationDirectory: string): string {
+  return join(questionsDirectory(orchestrationDirectory), "answers");
+}
+
+function questionPath(orchestrationDirectory: string, id: string): string {
+  return join(questionsDirectory(orchestrationDirectory), `${id}.json`);
+}
+
+export function answerPath(orchestrationDirectory: string, id: string): string {
+  return join(answersDirectory(orchestrationDirectory), `${id}.json`);
+}
+
+function serialize(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+// Records a new open question under the next free id. Creating the file with
+// link() fails on an existing id, so concurrent askers never share one.
+export async function askQuestion(
+  orchestrationDirectory: string,
+  { context, question }: { context: string; question: string },
+  now = Date.now(),
+): Promise<Question> {
+  const directory = questionsDirectory(orchestrationDirectory);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  let next = Math.max(0, ...(await questionIds(directory)).map(idNumber)) + 1;
+  for (;;) {
+    const asked: Question = { id: `q${next}`, context, question, asked_ms: now, state: "open" };
+    const temporary = join(directory, `.${asked.id}.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, serialize(asked), { mode: 0o600 });
+      await link(temporary, questionPath(orchestrationDirectory, asked.id));
+      return asked;
+    } catch (error) {
+      if (!isObject(error) || error.code !== "EEXIST") throw error;
+      next += 1;
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
+
+// Replaces a question's file atomically, such as to change its state.
+export async function writeQuestion(orchestrationDirectory: string, question: Question): Promise<void> {
+  const path = questionPath(orchestrationDirectory, question.id);
+  const temporary = join(questionsDirectory(orchestrationDirectory), `.${question.id}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, serialize(question), { mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+// The question with id, or undefined when none was asked.
+export async function readQuestion(orchestrationDirectory: string, id: string): Promise<Question | undefined> {
+  if (!ID.test(id)) return undefined;
+  let text: string;
+  try {
+    text = await readFile(questionPath(orchestrationDirectory, id), "utf8");
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  const value: unknown = JSON.parse(text);
+  if (!isQuestion(value) || value.id !== id) throw new Error(`${id} does not match the question schema`);
+  return value;
+}
+
+// Every readable question, oldest first. An unreadable file is left out.
+export async function readQuestions(orchestrationDirectory: string): Promise<Question[]> {
+  const questions: Question[] = [];
+  for (const id of await questionIds(questionsDirectory(orchestrationDirectory))) {
+    const question = await readQuestion(orchestrationDirectory, id).catch(() => undefined);
+    if (question) questions.push(question);
+  }
+  return questions;
+}
+
+export async function readAnswer(orchestrationDirectory: string, id: string): Promise<Answer> {
+  const value: unknown = JSON.parse(await readFile(answerPath(orchestrationDirectory, id), "utf8"));
+  if (!isAnswer(value) || value.id !== id) throw new Error("answer identity or schema does not match");
+  return value;
+}
+
+// Ids of the answer files waiting in the store, in question order.
+export async function answerIds(orchestrationDirectory: string): Promise<string[]> {
+  return questionIds(answersDirectory(orchestrationDirectory));
+}
+
+async function questionIds(directory: string): Promise<string[]> {
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return [];
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith(".json") && ID.test(name.slice(0, -".json".length)))
+    .map((name) => name.slice(0, -".json".length))
+    .sort((a, b) => idNumber(a) - idNumber(b));
+}

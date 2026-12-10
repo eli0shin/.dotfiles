@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -22,6 +22,7 @@ import prWatch, {
   prStatusIdentity,
   pullRequestUrlFromText,
   pullRequestUrlsFromText,
+  questionsLine,
   shouldTrackActivity,
   TERMINAL_LABEL,
   terminalLabelValue,
@@ -82,7 +83,8 @@ function createHarness(options: {
   const messageRenderers = new Map<string, MessageRenderer>();
   const tools = new Map<string, {
     parameters: { required?: string[]; properties: Record<string, unknown> };
-    execute: (id: string, params: { pr?: string; request?: string; context?: string }, signal: undefined, onUpdate: undefined, ctx: any) => Promise<any>;
+    description: string;
+    execute: (id: string, params: Record<string, string | undefined>, signal: undefined, onUpdate: undefined, ctx: any) => Promise<any>;
   }>();
   let activeTools = ["bash", "read"];
   const execCalls: Array<{ command: string; args: string[]; cwd?: string }> = [];
@@ -102,6 +104,9 @@ function createHarness(options: {
   const savedStates: any[] = [];
   const notifications: string[] = [];
   const statuses: Array<string | undefined> = [];
+  // The questions widget as the editor shows it, at 100 columns; undefined when none.
+  let questionsWidget: ((tui: unknown, theme: unknown) => { render(width: number): readonly string[] }) | undefined;
+  let widgetCalls = 0;
   const issueComments = new Map<number, unknown[]>();
   const reviews = new Map<number, unknown[]>();
   const reviewComments = new Map<number, unknown[]>();
@@ -393,6 +398,12 @@ function createHarness(options: {
         assertActive();
         statuses.push(text);
       },
+      setWidget(key: string, content: typeof questionsWidget): void {
+        assertActive();
+        assert.equal(key, "pr-watch-questions");
+        widgetCalls += 1;
+        questionsWidget = content;
+      },
     },
     cwd: "/work/repos",
     isIdle: () => idle,
@@ -605,6 +616,21 @@ function createHarness(options: {
       const params = name === "ask_orchestrator" ? { request: value, context } : value === undefined ? {} : { pr: value };
       return withFakeTimer(() => tool.execute("manual-watch", params, undefined, undefined, ctx));
     },
+    async askUser(question: string, context = `Context for: ${question}`) {
+      const tool = tools.get("ask_user");
+      assert.ok(tool, "ask_user must be registered");
+      return withFakeTimer(() => tool.execute("ask", { context, question }, undefined, undefined, ctx));
+    },
+    async withdrawQuestion(id: string, reason = "Events settled it.") {
+      const tool = tools.get("withdraw_question");
+      assert.ok(tool, "withdraw_question must be registered");
+      return withFakeTimer(() => tool.execute("withdraw", { id, reason }, undefined, undefined, ctx));
+    },
+    // The line above the editor, plain, or undefined when it is hidden.
+    questionsLine(width = 100): string | undefined {
+      return questionsWidget?.(undefined, { fg: (_color: string, text: string) => text }).render(width).join("\n");
+    },
+    widgetCalls: () => widgetCalls,
     setMessageDelivery(value: boolean) {
       autoDeliverMessages = value;
     },
@@ -5736,4 +5762,396 @@ test("a claimant that died while taking over a dead claim does not block the nex
     (holder) => holder.pid !== exited);
   assert.deepEqual(claim, { held: true });
   assert.equal(JSON.parse(await readFile(path, "utf8")).token, "next");
+});
+
+// ask_user questions live in the orchestration's store; Horde answers them
+// through answer files, which tests write directly.
+function questionsDirectory(harness: ReturnType<typeof createHarness>): string {
+  return join(harness.stateRoot, "session-123", "questions");
+}
+
+async function readStoredQuestion(harness: ReturnType<typeof createHarness>, id: string): Promise<any> {
+  return JSON.parse(await readFile(join(questionsDirectory(harness), `${id}.json`), "utf8"));
+}
+
+async function writeAnswer(harness: ReturnType<typeof createHarness>, id: string, answer: string): Promise<string> {
+  const directory = join(questionsDirectory(harness), "answers");
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, `${id}.json`);
+  await writeFile(`${path}.tmp`, JSON.stringify({ id, answer, answered_ms: Date.now() }));
+  await rename(`${path}.tmp`, path);
+  return path;
+}
+
+const withoutMarker = (message: string) => message.replace(/\n\n<!-- pr-watch-(?:delivery|steer):[^>]+ -->$/, "");
+
+test("ask_user and withdraw_question are declared only to orchestrators, with the agreed schemas", async () => {
+  const questionTools = (harness: ReturnType<typeof createHarness>) =>
+    harness.activeTools().filter((name) => ["ask_user", "withdraw_question"].includes(name));
+  const ordinary = createHarness();
+  try {
+    await ordinary.startSession();
+    assert.deepEqual(questionTools(ordinary), []);
+    await assert.rejects(ordinary.askUser("Which way?"), /ask_user requires an orchestrator session/);
+    await assert.rejects(ordinary.withdrawQuestion("q1"), /withdraw_question requires an orchestrator session/);
+    const ask = ordinary.tools.get("ask_user")!;
+    assert.deepEqual(ask.parameters.required, ["context", "question"]);
+    assert.deepEqual(ask.parameters.properties, {
+      context: { type: "string", minLength: 1, maxLength: 16000, description: "Markdown. Everything needed to answer, for a reader who has seen nothing else" },
+      question: { type: "string", minLength: 1, maxLength: 300, description: "The question, in one line" },
+    });
+    assert.match(ask.description, /^Put a question to the user that only they can decide, while the orchestration keeps running\./);
+    assert.match(ask.description, /so your replies leave it out\.$/);
+    const withdraw = ordinary.tools.get("withdraw_question")!;
+    assert.deepEqual(withdraw.parameters.required, ["id", "reason"]);
+    assert.deepEqual(withdraw.parameters.properties, {
+      id: { type: "string", description: "The id ask_user returned, such as q4" },
+      reason: { type: "string", minLength: 1, maxLength: 300, description: "Why it no longer needs the user, in one sentence. The user sees it if they were mid-answer" },
+    });
+    assert.equal(withdraw.description, "Withdraw an open ask_user question once it no longer needs the user: events settled it, or the user answered it in chat.");
+  } finally {
+    await ordinary.shutdown();
+  }
+  await withWorker(async (worker) => {
+    assert.deepEqual(questionTools(worker), []);
+    await assert.rejects(worker.askUser("Which way?"), /requires an orchestrator session/);
+  });
+  await withOrchestrator(async (parent) => {
+    assert.deepEqual(questionTools(parent), ["ask_user", "withdraw_question"]);
+    parent.handlers.get("session_tree")?.({}, undefined);
+    assert.deepEqual(questionTools(parent), ["ask_user", "withdraw_question"]);
+    await parent.callTool("stop_orchestrating");
+    assert.deepEqual(questionTools(parent), []);
+  });
+});
+
+test("ask_user stores each question under the next id and returns at once", async () => {
+  await withOrchestrator(async (parent) => {
+    const first = await parent.askUser("  Ship the fix behind a flag?  ", "  ## Worker report\nCI fails on main.  ");
+    assert.deepEqual(first.content, [{ type: "text", text: "Asked q1." }]);
+    assert.deepEqual(first.details, { id: "q1" });
+    const second = await parent.askUser("Retire the old endpoint?");
+    assert.deepEqual(second.details, { id: "q2" });
+
+    const stored = await readStoredQuestion(parent, "q1");
+    assert.deepEqual(stored, {
+      id: "q1", context: "## Worker report\nCI fails on main.", question: "Ship the fix behind a flag?",
+      asked_ms: stored.asked_ms, state: "open",
+    });
+    assert.ok(Number.isSafeInteger(stored.asked_ms) && stored.asked_ms > 0);
+    assert.equal((await stat(join(questionsDirectory(parent), "q1.json"))).mode & 0o777, 0o600);
+    assert.equal((await stat(questionsDirectory(parent))).mode & 0o777, 0o700);
+    assert.deepEqual((await readdir(questionsDirectory(parent))).sort(), ["q1.json", "q2.json"]);
+    // Asking never delivers anything or waits on the user.
+    assert.deepEqual(parent.sentMessages, []);
+
+    await assert.rejects(parent.askUser("   "), /non-empty question/);
+    await assert.rejects(parent.askUser("Which way?", "  "), /non-empty context/);
+    await assert.rejects(parent.askUser("Which way?\nAnd why?"), /in one line/);
+    await assert.rejects(parent.askUser("x".repeat(301)), /at most 300/);
+    await assert.rejects(parent.askUser("Which way?", "x".repeat(16_001)), /at most 16000/);
+    assert.deepEqual((await readdir(questionsDirectory(parent))).sort(), ["q1.json", "q2.json"]);
+  });
+});
+
+test("question ids continue after the store's highest id, also across restarts", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("First?");
+    await parent.askUser("Second?");
+    await parent.withdrawQuestion("q2");
+  });
+  const stateRoot = tempDir("questions-restart-");
+  await withOrchestrator(async (parent) => {
+    await mkdir(questionsDirectory(parent), { recursive: true });
+    await writeFile(join(questionsDirectory(parent), "q7.json"), JSON.stringify({
+      id: "q7", context: "Earlier", question: "Earlier?", asked_ms: 1, state: "answered",
+    }));
+    assert.deepEqual((await parent.askUser("Next?")).details, { id: "q8" });
+  }, { stateRoot });
+});
+
+test("withdraw_question withdraws an open question with its reason and refuses any other", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship the fix behind a flag?");
+    const result = await parent.withdrawQuestion(" q1 ", "  The worker found the flag already exists.  ");
+    assert.deepEqual(result.content, [{ type: "text", text: "Withdrew q1." }]);
+    assert.deepEqual(result.details, { id: "q1" });
+    const stored = await readStoredQuestion(parent, "q1");
+    assert.equal(stored.state, "withdrawn");
+    assert.equal(stored.reason, "The worker found the flag already exists.");
+
+    await assert.rejects(parent.withdrawQuestion("q1"), { message: "q1 is not an open question" });
+    await assert.rejects(parent.withdrawQuestion("q9"), { message: "q9 is not an open question" });
+    await assert.rejects(parent.withdrawQuestion("../owner"), { message: "../owner is not an open question" });
+    await parent.askUser("Another?");
+    await assert.rejects(parent.withdrawQuestion("q2", "   "), /requires a reason/);
+    assert.equal((await readStoredQuestion(parent, "q2")).state, "open");
+  });
+});
+
+test("withdrawing a question the user already answered fails, and the answer is delivered", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship the fix behind a flag?");
+    await writeAnswer(parent, "q1", "Yes, behind a flag.");
+    await parent.startAgent();
+    await assert.rejects(parent.withdrawQuestion("q1"), {
+      message: "q1 was already answered; its answer is in a <user-answer> message",
+    });
+    assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
+    assert.equal(parent.sentMessages.length, 1);
+    assert.match(parent.sentMessages[0]!, /^<user-answer>[\s\S]*Yes, behind a flag\.\n<\/user-answer>/);
+    assert.deepEqual(parent.sentMessageOptions[0], { triggerTurn: true, deliverAs: "steer" });
+    // An answered question stays answered on later attempts too.
+    await assert.rejects(parent.withdrawQuestion("q1"), /q1 was already answered/);
+  });
+});
+
+test("an answer wakes an idle orchestrator with the exact <user-answer> message", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship the fix behind a flag?", "## Worker report\nCI fails on main.\n\nI recommend a flag.");
+    const answerFile = await writeAnswer(parent, "q1", "  Yes, but remove the flag next sprint.  ");
+    await parent.runInboxPoll();
+
+    assert.equal(parent.sentMessages.length, 1);
+    assert.equal(withoutMarker(parent.sentMessages[0]!), [
+      "<user-answer>",
+      "The user answered a question you asked.",
+      "",
+      "Context you gave:",
+      "## Worker report\nCI fails on main.\n\nI recommend a flag.",
+      "",
+      "Question: Ship the fix behind a flag?",
+      "",
+      "Answer:",
+      "Yes, but remove the flag next sprint.",
+      "</user-answer>",
+    ].join("\n"));
+    assert.deepEqual(parent.sentMessageOptions[0], { triggerTurn: true });
+    assert.deepEqual(parent.sentMessageDetails[0], {
+      label: "user-answer", question: { id: "q1", question: "Ship the fix behind a flag?" },
+    });
+    assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
+    // The delivery reached the transcript on disk, so the answer file goes.
+    await assert.rejects(stat(answerFile), { code: "ENOENT" });
+    assert.deepEqual(parent.savedStates.at(-1)?.pendingMessages, []);
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, 1);
+  });
+});
+
+test("answers steer a running orchestrator, each in its own message apart from worker messages", async () => {
+  await withWorker(async (worker) => {
+    await withOrchestrator(async (parent) => {
+      await parent.askUser("First?");
+      await parent.askUser("Second?");
+      await parent.startAgent();
+      await worker.callTool("ask_orchestrator", "A worker needs a decision.");
+      await writeAnswer(parent, "q1", "Answer one.");
+      await writeAnswer(parent, "q2", "Answer two.");
+      await parent.runInboxPoll();
+
+      assert.equal(parent.sentMessages.length, 3);
+      assert.ok(parent.sentMessageOptions.every((options) => JSON.stringify(options) === JSON.stringify({ triggerTurn: true, deliverAs: "steer" })));
+      assert.match(parent.sentMessages[0]!, /^<worker-message>[\s\S]*A worker needs a decision\./);
+      assert.doesNotMatch(parent.sentMessages[0]!, /user-answer/);
+      assert.match(withoutMarker(parent.sentMessages[1]!), /^<user-answer>[\s\S]*Question: First\?\n\nAnswer:\nAnswer one\.\n<\/user-answer>$/);
+      assert.match(withoutMarker(parent.sentMessages[2]!), /^<user-answer>[\s\S]*Question: Second\?\n\nAnswer:\nAnswer two\.\n<\/user-answer>$/);
+      assert.deepEqual(parent.sentMessageDetails.slice(1), [
+        { label: "user-answer", question: { id: "q1", question: "First?" } },
+        { label: "user-answer", question: { id: "q2", question: "Second?" } },
+      ]);
+      assert.deepEqual(parent.savedStates.at(-1)?.pendingSteers, []);
+      assert.deepEqual(parent.savedStates.at(-1)?.pendingMessages, []);
+    }, { stateRoot: worker.stateRoot });
+  });
+});
+
+test("an idle orchestrator gets a waiting answer alone first, then the rest after the run", async () => {
+  await withWorker(async (worker) => {
+    await withOrchestrator(async (parent) => {
+      await parent.askUser("Which way?");
+      parent.setIdle(false); // Busy without a run, such as a manual compaction.
+      await worker.callTool("ask_orchestrator", "Worker blocker.");
+      await writeAnswer(parent, "q1", "The left way.");
+      await parent.runInboxPoll();
+      assert.deepEqual(parent.sentMessages, []);
+
+      parent.setIdle(true);
+      await parent.runInboxPoll();
+      assert.equal(parent.sentMessages.length, 1);
+      assert.match(parent.sentMessages[0]!, /^<user-answer>[\s\S]*The left way\./);
+      assert.doesNotMatch(parent.sentMessages[0]!, /Worker blocker/);
+
+      // The answer's turn steers the worker message in.
+      await parent.startAgent();
+      assert.equal(parent.sentMessages.length, 2);
+      assert.match(parent.sentMessages[1]!, /^<worker-message>[\s\S]*Worker blocker\./);
+    }, { stateRoot: worker.stateRoot });
+  });
+});
+
+test("an answer is delivered once even across a restart before its delivery reached the transcript", async () => {
+  const stateRoot = tempDir("answer-restart-");
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Which way?");
+    parent.setMessageDelivery(false);
+    const answerFile = await writeAnswer(parent, "q1", "The left way.");
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, 1);
+    assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
+    // Never acknowledged: the file stays for the next session.
+    assert.ok((await stat(answerFile)).isFile());
+  }, { stateRoot });
+  // A new session of the orchestration, without the first one's state.
+  await rm(join(stateRoot, "session-123", "holders", "owner.json"));
+  await withOrchestrator(async (parent) => {
+    assert.equal(parent.sentMessages.length, 1);
+    assert.match(parent.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Which way\?[\s\S]*The left way\./);
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, 1);
+    assert.deepEqual(await readdir(join(questionsDirectory(parent), "answers")), []);
+  }, { stateRoot });
+});
+
+test("an answer that raced a withdrawal still reaches the orchestrator", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Which way?");
+    await parent.withdrawQuestion("q1", "The worker found the way.");
+    await writeAnswer(parent, "q1", "Right, as I wrote before the withdrawal.");
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, 1);
+    assert.match(parent.sentMessages[0]!, /Right, as I wrote before the withdrawal\./);
+    const stored = await readStoredQuestion(parent, "q1");
+    assert.equal(stored.state, "answered");
+    assert.equal(stored.reason, undefined);
+  });
+});
+
+test("an answer without a question, or that does not match its file, is set aside and reported", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Which way?");
+    const stray = await writeAnswer(parent, "q5", "No such question.");
+    const mismatched = join(questionsDirectory(parent), "answers", "q1.json");
+    await writeFile(mismatched, JSON.stringify({ id: "q2", answer: "Wrong file", answered_ms: 1 }));
+    await parent.runInboxPoll();
+    assert.deepEqual(parent.sentMessages, []);
+    assert.ok((await stat(`${stray}.invalid`)).isFile());
+    assert.ok((await stat(`${mismatched}.invalid`)).isFile());
+    assert.match(parent.savedStates.at(-1)?.lastError ?? "", /Could not read user answers: q1: answer identity or schema does not match; q5: no question q5 was asked/);
+    assert.equal((await readStoredQuestion(parent, "q1")).state, "open");
+  });
+});
+
+test("a worker never reads its orchestrator's answers", async () => {
+  await withWorker(async (worker) => {
+    await writeAnswer(worker, "q1", "For the orchestrator only.");
+    await worker.runInboxPoll();
+    assert.deepEqual(worker.sentMessages, []);
+  });
+});
+
+test("a user answer renders as one collapsible line naming its question", () => {
+  initTheme("dark");
+  const renderer = createHarness().messageRenderers.get("pr-watch-harness")!;
+  const content = "<user-answer>\nThe user answered a question you asked.\n\nAnswer:\nYes.\n</user-answer>";
+  const component = new CustomMessageComponent({ role: "custom", customType: "pr-watch-harness", content, display: true,
+    details: { label: "user-answer", question: { id: "q1", question: "Ship the fix behind a flag?" } }, timestamp: 0 }, renderer);
+  const plain = () => component.render(80).map(stripTerminalSequences).map((line) => line.trimEnd());
+  assert.deepEqual(plain(), ["", " \u25b8 answer to q1 \u00b7 Ship the fix behind a flag?"]);
+  component.setExpanded(true);
+  assert.match(plain().join("\n"), /\u25be answer to q1 \u00b7 Ship the fix behind a flag\?[\s\S]*Yes\./);
+});
+
+test("the line above the orchestrator's editor counts open questions and shows the newest", async () => {
+  await withOrchestrator(async (parent) => {
+    assert.equal(parent.questionsLine(), undefined);
+    await parent.askUser("Ship the fix behind a flag?");
+    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag? \u00b7 ctrl-g a in Horde");
+    await parent.askUser("Retire the old endpoint?");
+    assert.equal(parent.questionsLine(), " ? 2 questions waiting on you \u00b7 Retire the old endpoint? \u00b7 ctrl-g a in Horde");
+    await parent.withdrawQuestion("q2");
+    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag? \u00b7 ctrl-g a in Horde");
+    await writeAnswer(parent, "q1", "Yes.");
+    await parent.runInboxPoll();
+    assert.equal(parent.questionsLine(), undefined);
+    // Polls without a change leave the widget alone.
+    const calls = parent.widgetCalls();
+    await parent.runInboxPoll();
+    assert.equal(parent.widgetCalls(), calls);
+  });
+});
+
+test("the questions line keeps its count and key in a narrow pane, cutting the question", () => {
+  const open = [{ question: "First?" }, { question: "Should the migration run before the deploy or after it finishes?" }];
+  const line = questionsLine(open, 70);
+  assert.equal(visibleWidth(line), 70);
+  assert.match(line, /^ \? 2 questions waiting on you \u00b7 Should the.*\u2026 \u00b7 ctrl-g a in Horde$/);
+  for (const width of [10, 30, 45]) assert.ok(visibleWidth(questionsLine(open, width)) <= width, `width ${width}`);
+});
+
+test("a restarted orchestrator shows its open questions from the store", async () => {
+  const stateRoot = tempDir("questions-reload-");
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship the fix behind a flag?");
+    await parent.askUser("Retire the old endpoint?");
+    await parent.withdrawQuestion("q2");
+  }, { stateRoot });
+  await withOrchestrator(async (parent) => {
+    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag? \u00b7 ctrl-g a in Horde");
+  }, { stateRoot });
+});
+
+test("stop_orchestrating withdraws the open questions and hides the line", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.askUser("Ship the fix behind a flag?");
+    await parent.askUser("Retire the old endpoint?");
+    await parent.withdrawQuestion("q2", "Settled.");
+    await parent.callTool("stop_orchestrating");
+    assert.equal(parent.questionsLine(), undefined);
+    const stored = await readStoredQuestion(parent, "q1");
+    assert.equal(stored.state, "withdrawn");
+    assert.equal(stored.reason, "The orchestrator stopped orchestrating.");
+    assert.equal((await readStoredQuestion(parent, "q2")).reason, "Settled.");
+  });
+});
+
+test("a new orchestration in the same session gets its q1 answer, though the last one's q1 was delivered", async () => {
+  const harness = createHarness();
+  const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];
+  const saved = names.map((name) => process.env[name]);
+  const home = tempDir("pr-watch-home-");
+  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+  process.env.HOME = home;
+  delete process.env.PI_ORCHESTRATION_SESSION_ID;
+  delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+  const answer = async (orchestrationId: string, text: string) => {
+    const directory = join(harness.stateRoot, encodeURIComponent(orchestrationId), "questions", "answers");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "q1.json");
+    await writeFile(path, JSON.stringify({ id: "q1", answer: text, answered_ms: Date.now() }));
+    return path;
+  };
+  try {
+    await harness.startSession();
+    for (const [round, text] of ["First orchestration's answer.", "Second orchestration's answer."].entries()) {
+      await harness.callTool("orchestrate");
+      const orchestrationId = harness.savedStates.at(-1)?.orchestrationSessionId;
+      assert.deepEqual((await harness.askUser(`Question ${round + 1}?`)).details, { id: "q1" });
+      const answerFile = await answer(orchestrationId, text);
+      await harness.runInboxPoll();
+      assert.equal(harness.sentMessages.length, round + 1);
+      assert.match(harness.sentMessages[round]!, new RegExp(`^<user-answer>[\\s\\S]*Question: Question ${round + 1}\\?[\\s\\S]*${text.replace(/[.']/g, "\\$&")}`));
+      const stored = JSON.parse(await readFile(join(harness.stateRoot, encodeURIComponent(orchestrationId), "questions", "q1.json"), "utf8"));
+      assert.equal(stored.state, "answered");
+      await assert.rejects(stat(answerFile), { code: "ENOENT" });
+      await harness.callTool("stop_orchestrating");
+    }
+  } finally {
+    await harness.shutdown();
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+  }
 });
