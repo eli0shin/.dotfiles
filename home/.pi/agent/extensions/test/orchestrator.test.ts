@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import orchestratorExtension, { ORCHESTRATOR_SUMMARY_PROMPT } from "../orchestrator.ts";
-import { askQuestion, writeQuestion } from "../questions/store.ts";
+import { askQuestion, sessionStore, writeQuestion } from "../questions/store.ts";
 
 test("orchestrator system instructions follow the current environment, not conversation history", async () => {
   const home = await mkdtemp(join(tmpdir(), "orchestrator-prompt-"));
@@ -84,7 +84,7 @@ function compactionHarness(reply: () => Promise<unknown>) {
     hasUI: true,
     model: { provider: "claude-bridge", id: "claude-opus-5-5" },
     ui: { notify: (message: string) => notices.push(message) },
-    sessionManager: { getSessionFile: () => "/sessions/orchestrator.jsonl" },
+    sessionManager: { getSessionFile: () => "/sessions/orchestrator.jsonl", getSessionId: () => "orchestrator-session" },
     modelRegistry: {
       streamSimple: (_model: unknown, context: unknown, options: unknown) => {
         requests.push({ context, options });
@@ -193,6 +193,17 @@ test("orchestrator compaction lists the open ask_user questions, so they can sti
     ));
     // The checkpoint itself leaves ask_user questions to that list.
     assert.match(harness.requests[0]!.context.messages[0].content[0].text, /## Waiting on the user\n[^\n]*in chat[^\n]*Leave out ask_user questions/);
+
+    // So are the questions the session asked before it orchestrated, oldest first.
+    const own = join(root, encodeURIComponent(sessionStore("orchestrator-session")));
+    await mkdir(join(own, "questions"), { recursive: true });
+    await writeQuestion(own, { id: "q1", context: "Why", question: "Asked before orchestrating?", asked_ms: 1, state: "open" });
+    await writeQuestion(own, { id: "q2", context: "Why", question: "Answered before?", asked_ms: 2, state: "answered" });
+    assert.ok((await summary()).includes(
+      `## Open questions\nAsked with ask_user and still waiting on the user. Withdraw one with withdraw_question once it no longer needs them.\n` +
+        `- q1: Asked before orchestrating?\n- ${open.id}: Ship the relink before the migration?\n- ${later.id}: Keep the old endpoint?${transcript}`,
+    ));
+    await rm(own, { recursive: true });
 
     // Another orchestration's questions are not this one's.
     process.env.PI_ORCHESTRATION_SESSION_ID = "other-orchestration";

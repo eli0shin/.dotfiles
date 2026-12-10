@@ -1,8 +1,11 @@
-// pi-questions: the orchestrators' ask_user questions on this machine, for
-// Horde's questions popup, which runs it through herdr-core's machine.exec.
-//   pi-questions list                         open questions, oldest first
-//   pi-questions get <orchestration> <id>     one question in any state
-//   pi-questions answer <orchestration> <id>  answers it with stdin
+// pi-questions: the ask_user questions of the orchestrators and ordinary
+// sessions on this machine, for Horde's questions popup, which runs it through
+// herdr-core's machine.exec. A question's store is its orchestration ID, or
+// session-<sessionId> for one an ordinary session asked; list gives it as
+// `orchestration`, and get and answer take it first.
+//   pi-questions list                 open questions, oldest first
+//   pi-questions get <store> <id>     one question in any state
+//   pi-questions answer <store> <id>  answers it with stdin
 // Run by ~/.local/bin/pi-questions with Node, which strips the types.
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,8 +21,8 @@ import {
 } from "./store.ts";
 
 const USAGE = `usage: pi-questions list
-       pi-questions get <orchestration> <id>
-       pi-questions answer <orchestration> <id>   (the answer on stdin)
+       pi-questions get <store> <id>
+       pi-questions answer <store> <id>   (the answer on stdin)
 `;
 
 // An expected failure: its message alone goes to stderr, with exit code.
@@ -35,8 +38,8 @@ function idNumber(id: string): number {
   return Number(id.slice(1));
 }
 
-// A question with an answer file waiting for its orchestrator's Pi counts as
-// answered: the orchestrator marks it so when it picks the answer up.
+// A question with an answer file waiting for its session's Pi counts as
+// answered: the session marks it so when it picks the answer up.
 function withPendingAnswer(question: Question, pending: ReadonlySet<string>): Question {
   if (question.state === "answered" || !pending.has(question.id)) return question;
   const { reason: _reason, ...asked } = question;

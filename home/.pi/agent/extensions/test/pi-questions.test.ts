@@ -133,7 +133,7 @@ test("of answers sent at once, exactly one is written", async () => {
 
 test("anything else prints the usage and exits 2", () => {
   const root = tempRoot();
-  const usage = "usage: pi-questions list\n       pi-questions get <orchestration> <id>\n       pi-questions answer <orchestration> <id>   (the answer on stdin)\n";
+  const usage = "usage: pi-questions list\n       pi-questions get <store> <id>\n       pi-questions answer <store> <id>   (the answer on stdin)\n";
   for (const args of [[], ["ls"], ["list", "extra"], ["get", "orch-1"], ["answer", "orch-1", "q1", "extra"]]) {
     assert.deepEqual(run(root, args), { status: 2, stdout: "", stderr: usage }, args.join(" "));
   }

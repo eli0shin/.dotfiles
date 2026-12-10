@@ -1,6 +1,6 @@
 #!/bin/sh
-# Lists, reads and answers the orchestrators' ask_user questions on this
-# machine; see ~/.pi/agent/extensions/questions/cli.ts.
+# Lists, reads and answers the ask_user questions of the orchestrators and
+# ordinary Pi sessions on this machine; see ~/.pi/agent/extensions/questions/cli.ts.
 set -eu
 here=$(dirname "$(realpath "$0")")
 exec node "$here/../../.pi/agent/extensions/questions/cli.ts" "$@"
