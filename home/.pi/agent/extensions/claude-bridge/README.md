@@ -148,7 +148,10 @@ pi runs compaction and branch summaries natively. The bridge routes their `cache
 
 ### System prompt rejections
 
-Other extensions can change the system prompt. When the result still contains pi's built-in system prompt text, or the two documentation paths that Anthropic looks for (`docs/custom-provider.md` in the same prompt with `docs/packages.md`), the bridge stops the turn instead of sending it, since Anthropic may otherwise bill these requests as Extra Usage. Fix the source extension before retrying; `CLAUDE_BRIDGE_DEBUG=1` writes the full prompt to the bridge log when this happens.
+The bridge can reject a prompt locally for two different reasons:
+
+- **`no capture for this ... system prompt`**: the provider prompt neither matches nor embeds a prompt captured from pi. The bridge can't recover the project context, skills, and custom instructions to send to Claude Code. This can happen when an extension rewrites the prompt, or if the bridge reconstructs pi's transcript sections in a different order than pi does.
+- **`refusing to send this prompt`**: the instructions selected for Claude Code still contain pi's built-in preamble or both documentation paths (`docs/custom-provider.md` and `docs/packages.md`). The bridge blocks that request because Anthropic may otherwise bill it as Extra Usage. The rejection names the part of the prompt that triggered it.
 
 ### Plan usage for footers and quota extensions
 

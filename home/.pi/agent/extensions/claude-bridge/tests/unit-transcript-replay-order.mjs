@@ -2,7 +2,7 @@
 //
 // The bridge's prompt-capture registry records ctx.getSystemPrompt(), which pi renders
 // from the canonical section builder (preamble, tools, rules, docs, addendum,
-// project_context, skills, cwd, then customs). The transcript replays section patches
+// project_context, skills, model, cwd, then customs). The transcript replays section patches
 // in Map order, where a deleted-then-re-added section (skills vanishes while `read` and
 // `bash` are both disabled, then returns) or a mid-session first appearance (skills
 // becomes loadable) lands at the tail instead of its canonical slot. Re-emitting in
@@ -84,11 +84,21 @@ describe("toBridgeContext section replay order", () => {
 
 	it("puts a late-introduced custom section after cwd, matching pi's builder order", () => {
 		// pi's buildSystemPrompt renders: preamble, tools, rules, docs, addendum,
-		// project_context, skills, cwd, then every custom section.
+		// project_context, skills, model (Pi 1.9.1+), cwd, then every custom section.
 		assert.equal(
 			replayedSystemPrompt(MCP_SECTION_LATE),
 			["P", "T", "R", "D", "A", "C", "S", "/w", "M"].join("\n\n"),
 		);
+	});
+
+	it("puts Pi 1.9.1's model section between skills and cwd even when added on resume", () => {
+		const model = "<model>\nYou are powered by the model Claude (provider: claude-bridge).\n</model>";
+		const messages = [
+			systemMessage({ sections: { preamble: "P", skills: "S", cwd: "/w", myextension: "X" } }),
+			systemMessage({ sections: { model } }),
+			userMessage("go"),
+		];
+		assert.equal(replayedSystemPrompt(messages), ["P", "S", model, "/w", "X"].join("\n\n"));
 	});
 
 	it("keeps a custom section appended after the built-ins", () => {
