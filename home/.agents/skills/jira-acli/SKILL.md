@@ -90,7 +90,7 @@ Before changing Jira state or fields, confirm with the user.
 ```bash
 profile=$(awk '/^current_profile:/ {print $2}' ~/.config/acli/jira_config.yaml)  # <cloud_id>:<account_id>
 cloud_id=${profile%%:*}
-token=$(security find-generic-password -s acli -a "oauth:$profile" -w | python3 -c '
+token=$(security find-generic-password -s acli -a "jira:$profile" -w | python3 -c '
 import sys, json, base64, gzip
 print(json.loads(gzip.decompress(base64.b64decode(sys.stdin.read().strip().split(":", 1)[1])))["access_token"])')
 
@@ -104,7 +104,8 @@ unset token
 - The base URL is the OAuth gateway, `https://api.atlassian.com/ex/jira/<cloud_id>`, not the site URL.
 - A successful `PUT` returns `204`. Confirm with `acli jira workitem view <key> --fields parent --json`.
 - The same token works for any other REST call acli lacks. Keep it out of output and logs.
-- On a `401`, the token has expired: run `acli jira auth login`, then read it again. Adding a requested comment/link is low-risk, but still report exactly what was added.
+- Read the `jira:<profile>` entry, the one acli keeps current. The `oauth:<profile>` entry has the same format but acli stops refreshing it, so its token goes stale and returns `401`.
+- On a `401` from the `jira:` entry, the token has expired: run `acli jira auth login`, then read it again. To attach a file, `POST` to `/rest/api/3/issue/<key>/attachments` with `-H 'X-Atlassian-Token: no-check' -F file=@<path>`; acli has no upload command. Adding a requested comment/link is low-risk, but still report exactly what was added.
 
 ## Attachments
 
