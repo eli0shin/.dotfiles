@@ -121,7 +121,7 @@ Classify the event:
 
 Before review, confirm the successful checks belong to the current head. Apply the merge compatibility gate below when the PR is otherwise ready to merge.
 
-In `taskContext`, give the ticket, the PR, and the worker worktree, so the reviewer reviews the worker's change rather than your checkout.
+Pass the worker's branch as `worktree`, so the reviewer reviews the worker's change rather than your checkout, and give the ticket and the PR in `taskContext`.
 
 A PR's first review uses `run_code_review`. Every later head of that PR continues the same review sessions with `continue_code_review`, one call per session, so each reviewer checks its earlier findings against the new head instead of reviewing the whole change from scratch. Keep each PR's review session IDs with its worker.
 

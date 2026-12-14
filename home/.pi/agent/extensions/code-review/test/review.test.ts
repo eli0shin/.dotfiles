@@ -39,6 +39,14 @@ test("buildReviewPrompt adds task context without selecting review areas", () =>
   assert.doesNotMatch(buildReviewPrompt("   "), /\n\nTask context:/);
 });
 
+test("buildReviewPrompt names the worktree holding the changes", () => {
+  const prompt = buildReviewPrompt("FCC-114", " fcc-114-retry-limits ");
+  assert.match(prompt, /worktree for branch `fcc-114-retry-limits`/);
+  assert.match(prompt, /git worktree list/);
+  assert.match(prompt, /Task context: FCC-114$/);
+  assert.doesNotMatch(buildReviewPrompt("FCC-114", "  "), /worktree for branch/);
+});
+
 test("buildContinuedReviewPrompt permits retracting prior findings", () => {
   const prompt = buildContinuedReviewPrompt();
   assert.match(prompt, /prior review conversation in this session/);

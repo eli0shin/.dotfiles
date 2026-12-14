@@ -53,7 +53,9 @@ import {
 } from "./state.ts";
 import type { ReviewResult } from "./types.ts";
 
-const TASK_CONTEXT_DESCRIPTION = "The ticket key or path for this change.";
+const TASK_CONTEXT_DESCRIPTION = "The ticket key or ticket file for this change.";
+const WORKTREE_DESCRIPTION =
+  "Branch of the worktree holding the changes, as `repos list` names it. Omit it when the changes are in this session's own checkout.";
 const STATUS_KEY = "code-review";
 
 function modelDescription(): string {
@@ -458,8 +460,10 @@ export function registerCodeReview(
       "Treat run_code_review findings as advisory: verify each against the code and address only valid, in-scope issues.",
       "Omit run_code_review's model to use the configured review model; set it only when the user explicitly asks for a reviewer model.",
       "For reviews from several models, call run_code_review once per model.",
+      "Pass run_code_review's worktree whenever your changes are in a worktree other than the session's checkout, as after `repos work` or `repos stack`.",
     ],
     parameters: Type.Object({
+      worktree: Type.Optional(Type.String({ description: WORKTREE_DESCRIPTION })),
       taskContext: Type.Optional(Type.String({ description: TASK_CONTEXT_DESCRIPTION })),
       model: Type.Optional(Type.String({ description: modelDescription() })),
     }),
@@ -468,7 +472,7 @@ export function registerCodeReview(
       const model = reviewModel(ctx, params.model);
       const reviewer = model ? ` with ${model.id}` : "";
       onUpdate?.({ content: [{ type: "text", text: `Reviewing current changes${reviewer}…` }], details: {} });
-      return review(ctx, buildReviewPrompt(params.taskContext), {
+      return review(ctx, buildReviewPrompt(params.taskContext, params.worktree), {
         model,
         taskContext: params.taskContext,
         signal,

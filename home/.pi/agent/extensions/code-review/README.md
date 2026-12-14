@@ -12,7 +12,10 @@ Two entry points:
   In interactive Pi it returns the persistent review session ID at once and the
   review runs in the background (see [Background reviews](#background-reviews)).
   In print, JSON, and RPC modes it waits and returns the findings, because a
-  headless run can end before a background result arrives.
+  headless run can end before a background result arrives. Its `worktree`
+  names the branch of the worktree holding the changes; the reviewer still
+  starts in the caller's checkout and finds the worktree from the prompt, so a
+  continued review keeps it from the first prompt.
 - **`continue_code_review`** — tool the main agent can call with that exact ID to
   re-review changes in the same reviewer conversation. It runs the same way as
   `run_code_review` and has no slash command.

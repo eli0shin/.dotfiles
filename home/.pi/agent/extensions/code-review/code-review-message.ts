@@ -32,9 +32,21 @@ function appendTaskContext(prompt: string, taskContext?: string): string {
   return context ? `${prompt}\n\nTask context: ${context}` : prompt;
 }
 
+// The reviewer starts in the caller's checkout, which is often the main checkout
+// while the work sits in a worktree, so the worktree is named in the prompt.
+function appendWorktree(prompt: string, worktree?: string): string {
+  const branch = worktree?.trim();
+  if (!branch) return prompt;
+  return [
+    prompt,
+    `The changes are in the worktree for branch \`${branch}\`, not in your starting directory.`,
+    "Find its directory with `git worktree list` and review there.",
+  ].join("\n\n");
+}
+
 /** Build the prompt for a new review session. */
-export function buildReviewPrompt(taskContext?: string): string {
-  return appendTaskContext(BASE_PROMPT, taskContext);
+export function buildReviewPrompt(taskContext?: string, worktree?: string): string {
+  return appendTaskContext(appendWorktree(BASE_PROMPT, worktree), taskContext);
 }
 
 /** Build the prompt for a continued review session. */

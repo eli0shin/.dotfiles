@@ -103,7 +103,8 @@ test("run_code_review returns at once and records the review as active until its
   const harness = createHarness();
   await harness.emit("session_start", { reason: "startup" });
 
-  const started = await harness.callTool("run_code_review", { taskContext: "FCC-1 PR #12" });
+  const started = await harness.callTool("run_code_review", { taskContext: "FCC-1 PR #12", worktree: "fcc-1-branch" });
+  assert.match(harness.reviews[0]!.prompt, /worktree for branch `fcc-1-branch`/);
   const text = started.content[0].text;
   assert.match(text, /running in the background/);
   assert.match(text, /Review session ID: review-1/);

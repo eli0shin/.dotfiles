@@ -56,7 +56,7 @@ Sparky posts "Started working on …", then "Opened a draft PR: <url>". Call `wa
 
 The reviewer reads code from a local checkout, so give it one at the PR head. From the ffs-mono-repo checkout, `repos work <pr-branch> --no-tmux` creates a worktree tracking Sparky's branch and prints its path; on later heads, `git -C <path> pull`.
 
-When CI passes on a new head, call `run_code_review` with a `taskContext` naming the worktree path, PR URL, head SHA, ticket key, and spec link, and asking for the reviewed head SHA back. Treat its findings as you would a worker's:
+When CI passes on a new head, call `run_code_review` with the worktree's branch as `worktree` and a `taskContext` naming the PR URL, head SHA, ticket key, and spec link, and asking for the reviewed head SHA back. Treat its findings as you would a worker's:
 
 - **Actionable findings:** send the accepted ones to Sparky in the thread, mentioning it, and yield for the new head.
 - **Clean review with passing checks, and the reviewed SHA is the PR's current head:** approve and squash merge from Eli's account:
