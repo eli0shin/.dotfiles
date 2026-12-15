@@ -10,6 +10,7 @@
   "transport": "auto",
   "defaultProjectTrust": "always",
   "treeFilterMode": "no-tools",
+  "radiusIntroShown": true,
   "terminal": {
     "hyperlinks": true
   },
