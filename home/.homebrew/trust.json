@@ -32,6 +32,7 @@
     "anomalyco/tap/hex",
     "kitlangton/tap/scrawl",
     "nikitabobko/tap/aerospace",
+    "nikitabobko/tap/aerospace@0.21.3",
     "nkzw-tech/tap/codiff"
   ]
 }

@@ -84,7 +84,12 @@ if OS.mac?
   cask "claude"
   cask "chatgpt"
   cask "nkzw-tech/tap/codiff"
-  cask "aerospace"
+  # AeroSpace 0.22.x keeps a stale monitor size after a display change that
+  # leaves the same monitor count and origin, such as unplugging the external
+  # display. Tiled windows keep the old width until AeroSpace restarts.
+  # Move back to "aerospace" once a release contains the fix:
+  # https://github.com/nikitabobko/AeroSpace/pull/2405
+  cask "nikitabobko/tap/aerospace@0.21.3"
   cask "ghostty"
   cask "mitmproxy"
   cask "opencode-desktop"
