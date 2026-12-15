@@ -446,8 +446,9 @@ it("changes model and effort on the live process", { timeout: 3000 }, async () =
 });
 it("restarts when Pi instructions or a nested tool schema change", { timeout: 3000 }, async () => {
 	const prompt = "test assembled Pi instructions";
+	const ctx = { sessionManager: { getSessionId: () => "persistent-pi" } };
 	const capture = (customPrompt) => {
-		for (const fn of handlers.before_agent_start ?? []) fn({ systemPrompt: prompt, systemPromptOptions: { customPrompt } });
+		for (const fn of handlers.before_agent_start ?? []) fn({ systemPrompt: prompt, systemPromptOptions: { customPrompt } }, ctx);
 	};
 	capture("policy one");
 	const ask = user("one"),

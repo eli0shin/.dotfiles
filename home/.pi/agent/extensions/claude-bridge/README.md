@@ -130,13 +130,13 @@ The bridge forwards pi's structured parts — project context files, skills, cus
 | `before_agent_start` -> `message` | Yes, as literal prompt text in the user turn |
 | `context` editing the last user message | Yes, as literal prompt text |
 | `--append-system-prompt` | Yes, with pi's appended instructions |
-| `context_with_system` editing the system message | Yes when it wraps pi's prompt; the turn fails when it replaces one |
+| `context_with_system` editing the system message | No, dropped |
 | `before_agent_start` -> `systemPromptOptions.sections` | Yes, one `<name>` block per section |
 | `before_agent_start` -> `systemPrompt` | No, dropped |
 
-Two traps. Returning `systemPrompt` from `before_agent_start` makes pi replace the whole system prompt, discarding any `context_with_system` edit in the same run — only one reaches the request. And system-prompt edits work by *wrapping*: replacing pi's prompt leaves the bridge with nothing to match, so it refuses the turn rather than send Claude Code a request missing your context files, skills and custom instructions. The error names the closest known prompt and where it diverged.
+The bridge records these parts per pi session at `before_agent_start`, `agent_start` and `turn_start`, and looks them up by the request's session id. It never matches on the rendered prompt text, so pi re-rendering the prompt (a model switch rewriting its `<model>` section, an idle `triggerTurn`) can't fail a turn. A session with nothing recorded sends its turn with no appended instructions.
 
-To add instructions, use `message`, `context`, or a system-message edit that keeps pi's prompt intact.
+To add instructions, use `message`, `context`, `--append-system-prompt`, or a `systemPromptOptions.sections` entry.
 
 ### Hooks written for Claude Code
 
@@ -148,22 +148,13 @@ pi runs compaction and branch summaries natively. The bridge routes their `cache
 
 ### System prompt rejections
 
-The bridge can reject a prompt locally for two different reasons:
+The bridge rejects a prompt locally for one reason:
 
-- **`no capture for this ... system prompt`**: the provider prompt neither matches nor embeds a prompt captured from pi. The bridge can't recover the project context, skills, and custom instructions to send to Claude Code. This can happen when an extension rewrites the prompt, or if the bridge reconstructs pi's transcript sections in a different order than pi does.
 - **`refusing to send this prompt`**: the instructions selected for Claude Code still contain pi's built-in preamble or both documentation paths (`docs/custom-provider.md` and `docs/packages.md`). The bridge blocks that request because Anthropic may otherwise bill it as Extra Usage. The rejection names the part of the prompt that triggered it.
 
 ### Plan usage for footers and quota extensions
 
 The bridge does not show plan usage itself. Claude Code sends a `rate_limit_event` when a usage window changes, and the bridge passes it to pi's `after_provider_response` event as `anthropic-ratelimit-unified-*` headers. Events are not tied to one response: one that arrives after a turn has ended on a tool call is reported on the next provider call, and only the latest is kept. The headers use the names that the Anthropic API uses (for example `anthropic-ratelimit-unified-5h-utilization`). The bridge sends only the headers that it can make from the event: the status, the reset time, the representative claim, the overage status and reset, and the utilization and reset of each window. The status code is always 200. An extension that reads these headers for the built-in `anthropic` provider can also accept `claude-bridge` without other changes.
-
-### Using claude bridge with @gotgenes/pi-subagents
-
-Requires the following in `~/.pi/agent/subagents.json`:
-
-```json
-{"promptInheritance": {"claude-bridge": "portable"}}
-```
 
 ## Session history
 

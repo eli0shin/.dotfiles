@@ -1,8 +1,8 @@
 /**
- * A system prompt the bridge refuses to forward fails the turn through the returned
- * stream instead of throwing out of streamSimple: both the unresolvable prompt
- * (resolveOrDerive) and the sendability guard (projectPromptCapture). No query starts
- * and no stream is left claimed, so the next turn is unaffected.
+ * A session with nothing recorded still sends its turn. A recorded prompt the
+ * sendability guard refuses fails the turn through the returned stream instead of
+ * throwing out of streamSimple: no query starts and no stream is left claimed, so
+ * the next turn is unaffected.
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -44,22 +44,22 @@ beforeEach(() => {
 });
 afterEach(() => __test.setQuery(null));
 
-describe("a prompt the bridge refuses", () => {
-	it("fails the turn on the stream when no capture accounts for the prompt", async () => {
-		const result = await turn("a system prompt no capture boundary recorded").result();
-		assert.equal(result.stopReason, "error");
-		assert.match(result.errorMessage, /prompt-capture: no capture/);
-		assert.equal(queries, 0);
-		assert.equal(__test.activeQueryContexts.size, 0);
-		assert.ok(existsSync(join(agentDir, "claude-bridge-diag.log")));
+describe("prompt parts at turn start", () => {
+	it("sends the turn when nothing was recorded for the session", async () => {
+		__test.promptCaptures.forget("pi-session");
+		const result = await turn("a system prompt no hook recorded").result();
+		assert.doesNotMatch(String(result.errorMessage), /prompt-capture/);
+		assert.equal(queries, 1, "the turn must reach Claude Code");
 	});
 
 	it("fails the turn on the stream when the sendability guard refuses the capture", async () => {
 		const prompt = `${PI_PREAMBLE}, recorded with pi's harness in its custom prompt.`;
-		__test.promptCaptures.record(prompt, { custom: prompt, contextFiles: [], skills: [] });
-		const result = await turn(prompt).result();
+		__test.promptCaptures.record("pi-session", { custom: prompt, contextFiles: [], skills: [] });
+		const result = await turn("whatever pi rendered").result();
 		assert.equal(result.stopReason, "error");
 		assert.match(result.errorMessage, /prompt-capture: refusing to send this prompt/);
 		assert.equal(queries, 0);
+		assert.equal(__test.activeQueryContexts.size, 0);
+		assert.ok(existsSync(join(agentDir, "claude-bridge-diag.log")));
 	});
 });
