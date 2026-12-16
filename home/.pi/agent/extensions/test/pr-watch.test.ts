@@ -2802,7 +2802,8 @@ test("a merged PR switches to its merge commit and keeps a failed run lookup ret
 
   assert.equal(harness.sentMessages.length, 1);
   assert.match(harness.sentMessages[0] ?? "", /CI finished for the merge commit of PR #104 \(SHA merge-1\)/);
-  assert.match(harness.sentMessages[0] ?? "", /Fix every failure, whoever caused it/);
+  assert.match(harness.sentMessages[0] ?? "", /Find the cause of every failure and report it to the user/);
+  assert.match(harness.sentMessages[0] ?? "", /A fix starts when the user asks for one/);
   assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined, "a merge commit reports once");
 });
 
