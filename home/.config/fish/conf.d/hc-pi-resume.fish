@@ -6,6 +6,8 @@
 # its first prompt, a shell that finds a session labelled under another token
 # resumes it. Nothing here ever clears the label: a shutdown kills pi exactly
 # the way quitting it does, so the shell can't tell them apart.
+# A logout ends Pi but not its shell, so this hook never runs; the
+# hc-relogin-shells LaunchAgent reopens those shells under the new login.
 status is-interactive; or return
 set -q HC_TERMINAL_ID; or return
 

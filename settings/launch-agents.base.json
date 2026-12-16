@@ -12,5 +12,13 @@
     "run_at_load": true,
     "stdout_log": "~/Library/Logs/dotfiles/tap-touch.log",
     "stderr_log": "~/Library/Logs/dotfiles/tap-touch.err.log"
+  },
+  {
+    "label": "com.dotfiles.hc-relogin-shells",
+    "script": "~/.local/bin/hc-relogin-shells",
+    "run_at_load": true,
+    "start_interval_seconds": 30,
+    "stdout_log": "~/Library/Logs/dotfiles/hc-relogin-shells.log",
+    "stderr_log": "~/Library/Logs/dotfiles/hc-relogin-shells.err.log"
   }
 ]
