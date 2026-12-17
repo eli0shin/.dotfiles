@@ -56,10 +56,7 @@ private struct LauncherConfiguration: Decodable {
 
 private enum AeroSpaceClient {
     private static let commandTimeout: TimeInterval = 2
-    private static let executablePaths = [
-        "/opt/homebrew/bin/aerospace",
-        "/usr/local/bin/aerospace",
-    ]
+    private static let executablePath = NSHomeDirectory() + "/.local/bin/aerospace"
 
     static func focusedWorkspace() -> String? {
         run(["list-workspaces", "--focused"])?
@@ -92,8 +89,8 @@ private enum AeroSpaceClient {
 
     @discardableResult
     private static func run(_ arguments: [String]) -> String? {
-        guard let path = executablePaths.first(where: FileManager.default.isExecutableFile(atPath:)) else {
-            report("cannot find the aerospace executable")
+        guard FileManager.default.isExecutableFile(atPath: executablePath) else {
+            report("cannot find the aerospace executable at \(executablePath)")
             return nil
         }
 
@@ -101,7 +98,7 @@ private enum AeroSpaceClient {
         let output = Pipe()
         let errors = Pipe()
         let didExit = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: path)
+        process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
         process.standardOutput = output
         process.standardError = errors

@@ -4,7 +4,7 @@
 # and internal focused workspace out of sync.
 set -uo pipefail
 
-AEROSPACE_BIN=${AEROSPACE_BIN:-/opt/homebrew/bin/aerospace}
+AEROSPACE_BIN=${AEROSPACE_BIN:-$HOME/.local/bin/aerospace}
 OSASCRIPT_BIN=${OSASCRIPT_BIN:-/usr/bin/osascript}
 APP_LAUNCHER_BIN=${APP_LAUNCHER_BIN:-$HOME/.local/bin/app-launcher}
 poll_interval=${AEROSPACE_QUIT_POLL_INTERVAL:-0.05}

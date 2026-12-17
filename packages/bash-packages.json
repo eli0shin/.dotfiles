@@ -57,6 +57,16 @@
     "update": "horde update"
   },
   {
+    "command": "aerospace",
+    "check": "test -x \"$HOME/Applications/AeroSpace.app/Contents/Helpers/aerospace\"",
+    "platforms": {
+      "darwin": {
+        "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/AeroSpace/main/install.sh | bash",
+        "update": "curl -fsSL https://raw.githubusercontent.com/eli0shin/AeroSpace/main/install.sh | bash"
+      }
+    }
+  },
+  {
     "command": "cli-lsp-client",
     "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/cli-lsp-client/main/install.sh | bash",
     "update": "cli-lsp-client update"
