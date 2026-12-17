@@ -8,7 +8,6 @@
     "https://github.com/anomalyco/homebrew-tap.git",
     "jnsahaj/lumen",
     "launchdarkly/tap",
-    "nikitabobko/tap",
     "opencode-ai/tap",
     "plannotator/tap",
     "rjyo/moshi",
@@ -31,8 +30,6 @@
   "trustedcasks": [
     "anomalyco/tap/hex",
     "kitlangton/tap/scrawl",
-    "nikitabobko/tap/aerospace",
-    "nikitabobko/tap/aerospace@0.21.3",
     "nkzw-tech/tap/codiff"
   ]
 }

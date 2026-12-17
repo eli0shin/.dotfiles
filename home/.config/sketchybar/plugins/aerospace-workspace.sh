@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-AEROSPACE=$(command -v aerospace)
+AEROSPACE=$HOME/.local/bin/aerospace
 SKETCHYBAR=$(command -v sketchybar)
 
 if [[ $# -gt 0 ]]; then

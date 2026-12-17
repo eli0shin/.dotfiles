@@ -50,6 +50,44 @@ _remove_conflicting_macos_window_managers() {
     fi
 }
 
+# eli0shin/AeroSpace, a bash package, replaces upstream's AeroSpace cask, pinned
+# or not. The cask comes out only once the fork is installed and no AeroSpace
+# runs from another copy, so nothing quits AeroSpace or deletes its app from
+# under it: quitting AeroSpace and opening the fork lets the next run finish.
+_remove_aerospace_cask() {
+    local fork_app="$HOME/Applications/AeroSpace.app"
+    local casks cask pids
+
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        return 0
+    fi
+    casks=$(brew list --cask 2>/dev/null | grep -E '^aerospace(@.+)?$') || return 0
+
+    if [[ ! -x "$fork_app/Contents/Helpers/aerospace" ]]; then
+        warn "Keeping Homebrew's AeroSpace cask: eli0shin/AeroSpace is not installed at $fork_app"
+        return 0
+    fi
+    pids=$(pgrep -x AeroSpace | paste -sd , -) || true
+    if [[ -n "$pids" ]] &&
+        ps -wwo comm= -p "$pids" | grep -qvxF "$fork_app/Contents/MacOS/AeroSpace"; then
+        warn "Keeping Homebrew's AeroSpace cask while an AeroSpace other than $fork_app runs. Quit AeroSpace and open $fork_app; the next dot run removes the cask."
+        return 0
+    fi
+
+    for cask in $casks; do
+        info "Removing Homebrew's $cask cask, replaced by eli0shin/AeroSpace..."
+        if HOMEBREW_NO_AUTOREMOVE=1 brew uninstall --cask "$cask"; then
+            success "Removed the $cask cask"
+        else
+            warn "Failed to remove the $cask cask (continuing...)"
+        fi
+    done
+
+    if brew tap | grep -qxF nikitabobko/tap; then
+        brew untap nikitabobko/tap || warn "Failed to untap nikitabobko/tap (continuing...)"
+    fi
+}
+
 _ensure_bash_packages_file() {
     local file="$1"
     if [[ ! -f "$file" ]]; then
@@ -546,6 +584,7 @@ cmd_package() {
 
             echo ""
             _install_bash_packages
+            _remove_aerospace_cask
 
             echo ""
             _install_npm_packages
