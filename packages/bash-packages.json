@@ -67,6 +67,15 @@
     }
   },
   {
+    "command": "macparakeet-cli",
+    "platforms": {
+      "darwin": {
+        "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/macparakeet/main/install.sh | bash",
+        "update": "macparakeet-cli update"
+      }
+    }
+  },
+  {
     "command": "cli-lsp-client",
     "install": "curl -fsSL https://raw.githubusercontent.com/eli0shin/cli-lsp-client/main/install.sh | bash",
     "update": "cli-lsp-client update"
