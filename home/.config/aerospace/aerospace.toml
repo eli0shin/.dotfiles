@@ -18,20 +18,12 @@ on-focus-changed = [
     "exec-and-forget sketchybar --trigger aerospace_focus_change FOCUSED_WINDOW_ID=${AEROSPACE_WINDOW_ID:-}",
 ]
 
-# System Settings reports its main window as a dialog. Keep the application in
-# the tiling layout while AeroSpace continues to float normal dialog windows.
-on-window-detected = [
-    {
-        if = "test %{app-bundle-id} = com.apple.systempreferences",
-        run = "layout tiling",
-    },
-    # Horde draws a borderless window without a full-screen button.
-    # AeroSpace floats such windows unless the app is on its built-in list.
-    {
-        if = "test %{app-bundle-id} = com.eli0shin.horde",
-        run = "layout tiling",
-    },
-]
+# Tile every window. AeroSpace floats windows it guesses are dialogs, such as
+# borderless windows (Horde), windows without a full-screen button (System
+# Settings) and real dialogs, and floating windows end up hidden behind tiles.
+# cmd-semicolon still floats a window by hand. Popups that are not windows
+# (menus, tooltips, the app launcher) never reach this callback.
+on-window-detected = [{ if = "true", run = "layout tiling" }]
 
 # Keep the layout tree predictable as windows open and close.
 enable-normalization-flatten-containers = true
