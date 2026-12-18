@@ -37,7 +37,7 @@ const RUNS_SHELL = /(?:^|[|&;(]|\bdo|\bthen)\s*(?:\S*\/)?(?:sh|bash|zsh|dash)(?=
 
 // Heredoc bodies are text written somewhere, not commands that run, unless
 // the line that opens them runs a shell (`bash <<EOF`, `cat <<EOF | sh`).
-function stripHeredocs(command: string): string {
+export function stripHeredocs(command: string): string {
   const kept: string[] = [];
   const pending: { word: string; tabs: boolean; runs: boolean }[] = [];
   let terminator: (typeof pending)[number] | undefined;

@@ -16,10 +16,11 @@ Run `scripts/workbench-intel status` (add `--json` for every field). It prints o
 - **fresh**: covered recently enough for its cadence.
 - **stale**: its coverage is older than twice its cadence.
 - **failing**: the last attempt failed; its earlier coverage still holds.
+- **waiting**: a run finished, but an uncommitted edit in the Workbench overlaps its files, so it hasn't landed. It lands once the edit is committed or dropped.
 - **unavailable**: it has never succeeded, or its prerequisites are missing.
 - **running**: a run is in progress.
 
-Coverage is evidence only up to its `covers through` time. With a stale, failing or unavailable collector, what happened after that time is unknown, which is different from nothing happening. When a fact matters, check its source yourself.
+Coverage is evidence only up to its `covers through` time. With a stale, failing, waiting or unavailable collector, what happened after that time is unknown, which is different from nothing happening. When a fact matters, check its source yourself.
 
 `latest material` names the artifact holding the newest material result, such as `changes/2026-12-18-1300.md` in the Workbench. Read that file for the substance. A quiet run updates coverage only. A new artifact is a result for you to read. It isn't a message for Eli: you decide separately whether it bears on what he is doing.
 
@@ -41,7 +42,7 @@ Change the schedule only when Eli asks. Enabling starts real unattended runs on 
 - `disable <collector>`: take one collector off the schedule. Removing the last one also removes the LaunchAgent.
 - `stop`: take every collector off and remove the LaunchAgent.
 
-`collectors` lists what exists. The schedule, statuses, run logs and run transcripts are private state under `~/.local/state/workbench-intel/`. A run's directory, named in its status, holds its log, reply, result and any partial edits it left.
+`collectors` lists what exists. Runs work in a private worktree, and their results reach the Workbench only by fast-forward, which leaves uncommitted edits alone. The schedule, statuses, worktrees, run logs and run transcripts are private state under `~/.local/state/workbench-intel/`. A run's directory, named in its status, holds its log, reply, result and any partial edits it left.
 
 ## Add a collector
 

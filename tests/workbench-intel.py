@@ -31,6 +31,13 @@ mode=${mode:-quiet}
 echo "$name $mode" >> "$RUN_LOG"
 out=$WORKBENCH_DIR/$name
 mkdir -p "$out"
+main=$WORKBENCH_INTEL_CHECKOUT
+commit_main() { git -C "$main" add -A && git -C "$main" commit -qm "$1"; }
+case "$mode" in
+  edit-same) echo "Eli's edit" > "$main/$name/cursor" ;;
+  commit-other) echo "Eli's note" >> "$main/people.md"; commit_main "people: note" ;;
+  commit-same) echo "Eli's cursor" > "$main/$name/cursor"; commit_main "$name: by hand" ;;
+esac
 case "$mode" in
   fail) echo "partial" > "$out/partial.md"; echo "source unreachable" >&2; exit 4 ;;
   hang) echo "partial" > "$out/partial.md"; sleep 30 ;;
@@ -38,6 +45,7 @@ case "$mode" in
 esac
 echo "$WORKBENCH_INTEL_NOW" > "$out/cursor"
 artifacts='[]'
+case "$mode" in edit-same|commit-other|commit-same) mode=quiet ;; esac
 if [ "$mode" = material ]; then
   echo "# Report" > "$out/report.md"
   artifacts="[\\"$name/report.md\\"]"
@@ -51,8 +59,11 @@ EOF
 # Stands in for `pi --print` running the ffs-changes skill, per STUB_PI.
 STUB_PI = """#!/usr/bin/env python3
 import json, os, sys, pathlib
-pathlib.Path(os.environ["PI_ARGS"]).write_text(json.dumps(sys.argv[1:]))
+pathlib.Path(os.environ["PI_ARGS"]).write_text(json.dumps(
+    {"argv": sys.argv[1:], "cwd": os.getcwd(), "trusted": os.environ.get("WORKBENCH_INTEL_TRUSTED_COMMANDS")}))
 mode = os.environ.get("STUB_PI", "quiet")
+if mode != "noguard":  # the real guard records this when Pi loads it
+    pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "guard-loaded.json").write_text("{}")
 efforts = pathlib.Path("changes/efforts.md")
 if mode == "crash":
     print("provider error", file=sys.stderr); sys.exit(1)
@@ -219,6 +230,62 @@ class RunTests(Harness):
         self.assertIn("alpha: fresh; covers through 2026-12-18T19:00:00Z (30m ago)", line)
         self.assertIn("latest material: alpha material [alpha/report.md]", line)
 
+    def test_a_run_never_touches_the_checkout_until_it_lands(self):
+        self.collector("alpha")
+        write(self.workbench / "people.md", "# People\n\nStaged by hand.\n")
+        self.git("add", "people.md")
+        write(self.workbench / "notes.md", "untracked by hand\n")
+        self.cli("refresh", "alpha", STUB_ALPHA="material")
+        self.assertEqual(sorted(self.git("status", "--porcelain").splitlines()), ["?? notes.md", "M  people.md"])
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["alpha/cursor", "alpha/report.md"])
+        self.assertFalse((self.state / "collectors/alpha/worktree").exists())
+        self.assertNotIn("worktree", self.git("worktree", "list"))
+
+    def test_an_uncommitted_edit_to_the_same_file_waits_and_is_kept(self):
+        self.collector("alpha")
+        self.cli("enable", "alpha")
+        self.cli("tick")
+        result = self.cli("refresh", "alpha", STUB_ALPHA="edit-same", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("alpha: waiting: uncommitted Workbench edits stand in the way", result.stdout)
+        self.assertEqual((self.workbench / "alpha/cursor").read_text(), "Eli's edit\n")
+        self.assertEqual(self.subjects()[0], "alpha: through 2026-12-18T18:00:00Z")
+        entry = self.status("alpha")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("waiting", "2026-12-18T18:00:00Z"))
+        self.assertIn("hasn't landed in the Workbench", self.cli("status", "alpha").stdout)
+        # While Eli's edit stands, ticks only retry landing; nothing new is collected.
+        self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T20:05:00Z")
+        self.assertEqual(len(self.runs()), 2)
+        self.assertEqual((self.workbench / "alpha/cursor").read_text(), "Eli's edit\n")
+        self.git("checkout", "--", "alpha/cursor")  # Eli drops the edit
+        self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T20:10:00Z")
+        self.assertEqual(self.subjects()[0], "alpha: through 2026-12-18T19:00:00Z")
+        entry = self.status("alpha")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("fresh", "2026-12-18T19:00:00Z"))
+        self.assertEqual(entry["last_attempt"]["landed_run"], "20261218T190000Z")
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_a_commit_to_other_files_during_a_run_is_kept_and_the_run_lands_on_top(self):
+        self.collector("alpha")
+        result = self.cli("refresh", "alpha", STUB_ALPHA="commit-other")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.subjects()[:2], ["alpha: through 2026-12-18T18:00:00Z", "people: note"])
+        self.assertIn("Eli's note", (self.workbench / "people.md").read_text())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_commit_to_the_same_file_during_a_run_is_a_conflict_and_wins(self):
+        self.collector("alpha")
+        self.cli("refresh", "alpha")
+        result = self.cli("refresh", "alpha", STUB_ALPHA="commit-same", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("alpha: conflict: couldn't replay the run", result.stdout)
+        self.assertEqual(self.subjects()[0], "alpha: by hand")
+        self.assertEqual((self.workbench / "alpha/cursor").read_text(), "Eli's cursor\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        kept = self.git("for-each-ref", "--format=%(refname)", "refs/workbench-intel/").split()
+        self.assertEqual(kept, ["refs/workbench-intel/alpha/20261218T190000Z"])
+        self.assertEqual(self.status("alpha")["covers_through"], "2026-12-18T18:00:00Z")
+
     def test_failed_run_restores_its_paths_and_keeps_old_coverage(self):
         self.collector("alpha")
         self.cli("refresh", "alpha")
@@ -270,7 +337,7 @@ class RunTests(Harness):
     def test_missing_requirement_is_unavailable(self):
         self.collector("alpha", requires=["skills/alpha/SKILL.md"])
         result = self.cli("refresh", "alpha")
-        self.assertEqual(result.stdout, "alpha: unavailable: missing skills/alpha/SKILL.md\n")
+        self.assertEqual(result.stdout, "alpha: unavailable: missing committed skills/alpha/SKILL.md\n")
         self.assertEqual(self.status("alpha")["state"], "unavailable")
 
     def test_stale_after_twice_the_cadence(self):
@@ -303,13 +370,17 @@ class RunTests(Harness):
         self.cli("enable", "alpha")
         dead = subprocess.Popen(["true"])
         dead.wait()
-        write(self.workbench / "alpha/half-written.md", "half\n")
+        tree = self.state / "collectors/alpha/worktree"
+        tree.parent.mkdir(parents=True)
+        self.git("worktree", "add", "--detach", "-q", str(tree), "HEAD")
+        write(tree / "alpha/half-written.md", "half\n")
+        write(self.workbench / "people.md", "# People\n\nEli's uncommitted edit.\n")
         (self.state / "workbench.lock").mkdir(parents=True)
         write(self.state / "workbench.lock/owner.json", json.dumps({"pid": dead.pid, "collector": "alpha", "run_id": "old"}))
         write(self.state / "collectors/alpha/status.json", json.dumps({
             "collector": "alpha",
             "running": {"run_id": "20261218T170000Z", "trigger": "schedule", "started": "2026-12-18T17:00:00Z",
-                        "pid": dead.pid, "child_pid": dead.pid, "clean_at_start": True},
+                        "pid": dead.pid, "child_pid": dead.pid},
             "last_counted_attempt": {"started": "2026-12-18T16:00:00Z"},
         }))
         self.assertEqual(self.cli("tick").returncode, 0)
@@ -317,22 +388,23 @@ class RunTests(Harness):
         saved = self.state / "collectors/alpha/runs/20261218T170000Z/partial-untracked/alpha/half-written.md"
         self.assertEqual(saved.read_text(), "half\n")
         self.assertFalse((self.workbench / "alpha/half-written.md").exists())
+        self.assertEqual((self.workbench / "people.md").read_text(), "# People\n\nEli's uncommitted edit.\n")
         self.assertEqual(self.status("alpha")["consecutive_failures"], 0)
 
-    def test_commit_failure_keeps_results_and_commits_them_next_time(self):
+    def test_commit_failure_lands_nothing_and_the_next_run_covers_the_window(self):
         self.collector("alpha")
         hook = write(self.workbench / ".git/hooks/pre-commit", "#!/bin/sh\necho signing unavailable >&2\nexit 1\n", 0o755)
         result = self.cli("refresh", "alpha")
-        self.assertEqual(result.returncode, 0)
-        entry = self.status("alpha")
-        self.assertEqual(entry["covers_through"], "2026-12-18T18:00:00Z")
-        self.assertIn("signing unavailable", entry["pending_commit"]["error"])
-        self.assertTrue((self.workbench / "alpha/cursor").exists())
-        self.assertIn("saved but not committed", self.cli("status", "alpha").stdout)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("couldn't commit the results", result.stdout)
+        self.assertIn("signing unavailable", result.stdout)
+        self.assertEqual(self.subjects(), ["init"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.status("alpha")["state"], "unavailable")
         hook.unlink()
         self.cli("refresh", "alpha", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
-        self.assertEqual(self.subjects()[:2], ["alpha: through 2026-12-18T19:00:00Z", "alpha: through 2026-12-18T18:00:00Z"])
-        self.assertNotIn("pending_commit", self.status("alpha"))
+        self.assertEqual(self.subjects()[0], "alpha: through 2026-12-18T19:00:00Z")
+        self.assertEqual(self.status("alpha")["last_success"]["coverage"]["from"], "start")
 
     def test_runs_are_pruned(self):
         self.collector("alpha")
@@ -354,15 +426,22 @@ class FfsChangesTests(Harness):
         self.agent_dir = self.home / ".pi/agent"
         write(self.agent_dir / "settings.json", json.dumps({"defaultProvider": "fake-bridge"}))
         write(self.agent_dir / "extensions/fake-bridge/index.ts", "export default () => {};\n")
+        self.skills = self.home / ".agents/skills"
+        for name in ("search-meetings", "slack"):
+            write(self.skills / name / "SKILL.md", f"---\nname: {name}\n---\n")
         self.env.update({
+            "WORKBENCH_INTEL_AGENTS_SKILLS": str(self.skills),
             "WORKBENCH_INTEL_PI": str(write(self.bin / "pi", STUB_PI, 0o755)),
             "WORKBENCH_INTEL_GUARD": str(GUARD),
             "PI_ARGS": str(self.tmp / "pi-args.json"),
             "STUB_THROUGH": "2026-12-18T18:00:00Z",
         })
 
-    def pi_args(self):
+    def pi_call(self):
         return json.loads(Path(self.env["PI_ARGS"]).read_text())
+
+    def pi_args(self):
+        return self.pi_call()["argv"]
 
     def test_quiet_window_advances_the_cursor_and_commits_with_the_skill_message(self):
         result = self.cli("refresh", "ffs-changes")
@@ -375,11 +454,16 @@ class FfsChangesTests(Harness):
 
     def test_pi_runs_unattended_with_restricted_capabilities(self):
         self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_MODEL="ignored-because-only-the-schedule-sets-it")
-        args = self.pi_args()
-        for flag in ("--print", "--no-extensions", "--no-mcp", "--no-approve", "--no-prompt-templates"):
+        call = self.pi_call()
+        args = call["argv"]
+        tree = self.state / "collectors/ffs-changes/worktree"
+        self.assertEqual(Path(call["cwd"]).resolve(), tree.resolve())
+        for flag in ("--print", "--no-extensions", "--no-mcp", "--no-skills", "--no-approve", "--no-prompt-templates"):
             self.assertIn(flag, args)
         self.assertEqual(args[args.index("--tools") + 1], "read,bash,edit,write")
-        self.assertEqual(args[args.index("--skill") + 1], str(self.workbench / ".agents/skills/ffs-changes"))
+        skills = [args[i + 1] for i, arg in enumerate(args) if arg == "--skill"]
+        self.assertEqual(skills, [str(tree / ".agents/skills/ffs-changes"), str(self.skills / "search-meetings"), str(self.skills / "slack")])
+        self.assertEqual(call["trusted"], f"{tree}/.agents/skills/ffs-changes/scripts:{self.skills}/slack/scripts")
         extensions = [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
         self.assertEqual(extensions, [str(GUARD), str(self.agent_dir / "extensions/fake-bridge/index.ts")])
         self.assertTrue(args[args.index("--session-dir") + 1].startswith(str(self.state)))
@@ -408,6 +492,12 @@ class FfsChangesTests(Harness):
         self.assertIn("Covers-Through did not advance past 2026-12-18T17:00:00Z: GitHub: gh auth expired", result.stdout)
         self.assertEqual(self.status("ffs-changes")["state"], "unavailable")
 
+    def test_a_run_without_the_guard_lands_nothing(self):
+        result = self.cli("refresh", "ffs-changes", STUB_PI="noguard")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not load; discarding this run", result.stdout)
+        self.assertEqual(self.subjects()[0], "changes: seed")
+
     def test_pi_crash_restores_changes(self):
         result = self.cli("refresh", "ffs-changes", STUB_PI="crash")
         self.assertIn("ffs-changes: failed: exit 1", result.stdout)
@@ -415,7 +505,8 @@ class FfsChangesTests(Harness):
 
     def test_missing_skill_is_unavailable(self):
         (self.workbench / ".agents/skills/ffs-changes/SKILL.md").unlink()
-        self.assertIn("unavailable: missing .agents/skills/ffs-changes/SKILL.md", self.cli("refresh", "ffs-changes").stdout)
+        self.git("commit", "-qam", "drop skill")
+        self.assertIn("unavailable: missing committed .agents/skills/ffs-changes/SKILL.md", self.cli("refresh", "ffs-changes").stdout)
 
     def test_collectors_lists_ffs_changes(self):
         self.assertIn("ffs-changes: What changed in FFS", self.cli("collectors").stdout)

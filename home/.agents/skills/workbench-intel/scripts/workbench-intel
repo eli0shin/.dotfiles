@@ -174,62 +174,121 @@ def save_schedule(schedule: dict) -> None:
 
 
 # --- workbench git ----------------------------------------------------------
+#
+# A run never edits Eli's Workbench checkout. It works in a private worktree
+# at the checkout's HEAD; the runner commits the collector's owned paths there
+# and lands the commit with `git merge --ff-only`, which keeps every
+# uncommitted edit in the checkout and refuses rather than overwrite one.
 
 
-def git(*args: str, check: bool = True) -> str:
-    result = subprocess.run(["git", "-C", str(workbench_dir()), *args], capture_output=True, text=True)
+def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
+    result = subprocess.run(["git", "-C", str(cwd or workbench_dir()), *args], capture_output=True, text=True)
     if check and result.returncode != 0:
         raise Fail(f"git {' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout
 
 
-def dirty(paths: list[str]) -> list[str]:
+def try_git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cwd or workbench_dir()), *args], capture_output=True, text=True)
+
+
+def dirty(paths: list[str], cwd: Path | None = None) -> list[str]:
     if not paths:
         return []
-    out = git("status", "--porcelain", "--untracked-files=all", "--", *paths)
+    out = git("status", "--porcelain", "--untracked-files=all", "--", *paths, cwd=cwd)
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
-def tree_id(paths: list[str]) -> str:
-    # One id for HEAD's version of the owned paths, so a commit by another writer shows.
-    if not paths:
-        return ""
-    return git("ls-tree", "-r", "HEAD", "--", *paths, check=False)
+def head(cwd: Path | None = None) -> str:
+    return git("rev-parse", "HEAD", cwd=cwd).strip()
 
 
-def preserve_and_restore(paths: list[str], run_dir: Path) -> list[str]:
-    """Save a run's partial edits to owned paths in its run dir, then put them back to HEAD."""
-    changed = dirty(paths)
+def worktree_path(name: str) -> Path:
+    return state_dir() / "collectors" / name / "worktree"
+
+
+def remove_worktree(name: str) -> None:
+    path = worktree_path(name)
+    try_git("worktree", "remove", "--force", str(path))
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)  # our private directory, never Eli's checkout
+    try_git("worktree", "prune")
+
+
+def add_worktree(name: str, commit: str) -> Path:
+    remove_worktree(name)
+    path = worktree_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--detach", "--quiet", str(path), commit)
+    return path
+
+
+def keep_commit(name: str, run_id: str, sha: str) -> str:
+    # A private ref, so a commit that didn't land can't be garbage-collected.
+    ref = f"refs/workbench-intel/{name}/{run_id}"
+    git("update-ref", ref, sha)
+    return ref
+
+
+def save_partial(name: str, paths: list[str], run_dir: Path) -> bool:
+    """Copy a run's uncommitted edits to owned paths from its worktree into its run dir."""
+    tree = worktree_path(name)
+    if not (tree / ".git").exists() or not paths:
+        return False
+    changed = dirty(paths, cwd=tree)
     if not changed:
-        return []
+        return False
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "partial.patch").write_text(git("diff", "HEAD", "--", *paths, check=False))
-    untracked = git("ls-files", "--others", "--exclude-standard", "--", *paths).splitlines()
-    for rel in untracked:
+    (run_dir / "partial.patch").write_text(git("diff", "HEAD", "--", *paths, cwd=tree, check=False))
+    for rel in git("ls-files", "--others", "--exclude-standard", "--", *paths, cwd=tree).splitlines():
         target = run_dir / "partial-untracked" / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(workbench_dir() / rel, target)
-    git("restore", "--source=HEAD", "--staged", "--worktree", "--", *paths, check=False)
-    git("clean", "-fdq", "--", *paths, check=False)
-    return changed
+        shutil.copy2(tree / rel, target)
+    return True
 
 
-def commit(paths: list[str], message: str) -> str | None:
-    if not dirty(paths):
+def commit_in(tree: Path, paths: list[str], message: str) -> str | None:
+    if not dirty(paths, cwd=tree):
         return None
-    git("add", "-A", "--", *paths)
-    for attempt in range(5):
-        result = subprocess.run(
-            ["git", "-C", str(workbench_dir()), "commit", "-q", "-m", message, "--", *paths],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            return git("rev-parse", "HEAD").strip()
-        if "index.lock" not in result.stderr or attempt == 4:
-            raise Fail(f"git commit: {result.stderr.strip() or result.stdout.strip()}")
-        time.sleep(2)
-    return None
+    for path in paths:
+        if next((tree / path).rglob(".git"), None) is not None:
+            raise Fail(f"{path} holds a .git entry; refusing to commit it")
+    git("add", "-A", "--", *paths, cwd=tree)
+    git("commit", "-q", "-m", message, "--", *paths, cwd=tree)
+    return head(cwd=tree)
+
+
+def land(name: str, run_id: str, sha: str) -> tuple[str, str | None, str]:
+    """Bring a collector commit into the checkout.
+
+    Returns (result, error, sha): `landed`; `waiting` when uncommitted edits in
+    the checkout stand in the way (nothing is touched; retried later); or
+    `conflict` when someone else changed the same files (the commit is kept on
+    a private ref).
+    """
+    tree = worktree_path(name)
+    if not (tree / ".git").exists() or head(cwd=tree) != sha:
+        tree = add_worktree(name, sha)
+    for _ in range(3):
+        target = head()
+        if try_git("merge-base", "--is-ancestor", target, sha).returncode != 0:
+            rebased = try_git("rebase", "--quiet", target, cwd=tree)
+            if rebased.returncode != 0:
+                try_git("rebase", "--abort", cwd=tree)
+                ref = keep_commit(name, run_id, sha)
+                detail = " ".join((rebased.stderr or rebased.stdout).split())[:300]
+                return "conflict", f"couldn't replay the run onto the Workbench's newer commits ({detail}); the run's commit is kept as {ref}", sha
+            sha = head(cwd=tree)
+        merged = try_git("merge", "--ff-only", "--quiet", sha)
+        if merged.returncode == 0:
+            return "landed", None, sha
+        if head() != target:
+            continue  # someone committed between our rebase and merge
+        keep_commit(name, run_id, sha)
+        detail = " ".join(merged.stderr.split())[:300]
+        return "waiting", f"uncommitted Workbench edits stand in the way: {detail}", sha
+    keep_commit(name, run_id, sha)
+    return "waiting", "the Workbench kept moving while landing", sha
 
 
 # --- the Workbench lock -----------------------------------------------------
@@ -297,19 +356,22 @@ def kill_group(pid: int | None) -> None:
             time.sleep(0.2)
 
 
+def run_dir_for(name: str, run_id: str) -> Path:
+    return state_dir() / "collectors" / name / "runs" / run_id
+
+
 def recover_interrupted(spec: dict, status: dict) -> None:
     """A run whose runner died (crash, logout, reboot) is finished as interrupted."""
     running = status.get("running")
     if not running or holder_alive(running):
         return
     kill_group(running.get("child_pid"))
-    run_dir = state_dir() / "collectors" / spec["name"] / "runs" / running["run_id"]
-    restored = []
-    if running.get("clean_at_start"):
-        restored = preserve_and_restore(spec["owned_paths"], run_dir)
+    run_dir = run_dir_for(spec["name"], running["run_id"])
     note = "interrupted before it finished"
-    if restored:
+    if save_partial(spec["name"], spec["owned_paths"], run_dir):
         note += f"; its partial edits are saved in {run_dir}"
+    if not status.get("pending"):
+        remove_worktree(spec["name"])
     record_attempt(spec["name"], status, running, "interrupted", error=note)
 
 
@@ -328,9 +390,9 @@ def record_attempt(name: str, status: dict, running: dict, result: str, error: s
     status["last_attempt"] = attempt
     if result in ("material", "quiet"):
         status["consecutive_failures"] = 0
-    elif result != "deferred":
+    elif result not in ("deferred", "waiting"):
         status["consecutive_failures"] = status.get("consecutive_failures", 0) + 1
-    if result != "deferred":
+    if result not in ("deferred", "waiting"):
         status["last_counted_attempt"] = attempt
     save_status(name, status)
     return attempt
@@ -348,24 +410,43 @@ def pi_model(name: str) -> str | None:
     return load_schedule()["collectors"].get(name, {}).get("model")
 
 
+def finish_landing(name: str, status: dict, running: dict, pending: dict) -> dict:
+    """Land a committed result; only a landed result counts as coverage."""
+    result, error, sha = land(name, pending["run_id"], pending["sha"])
+    if result == "waiting":
+        status["pending"] = {**pending, "sha": sha, "error": error}
+        return record_attempt(name, status, running, "waiting", error=error)
+    status.pop("pending", None)
+    remove_worktree(name)
+    if result == "conflict":
+        return record_attempt(name, status, running, "conflict", error=error)
+    success = {**pending["success"], "commit": sha, "landed": iso(now())}
+    status["last_success"] = success
+    if success["outcome"] == "material":
+        status["latest_material"] = success
+    extra = {"coverage": success["coverage"]}
+    if pending["run_id"] != running["run_id"]:
+        extra["landed_run"] = pending["run_id"]
+    return record_attempt(name, status, running, success["outcome"], **extra)
+
+
 def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
     spec = load_collector(name)
     status = load_status(name)
     started = now()
-    runs = state_dir() / "collectors" / name / "runs"
     run_id = base = started.strftime("%Y%m%dT%H%M%SZ")
     suffix = 0
-    while (runs / run_id).exists():
+    while run_dir_for(name, run_id).exists():
         suffix += 1
         run_id = f"{base}-{suffix}"
     expires = started + timedelta(minutes=float(spec["timeout_minutes"]) + 15)
     running = {"run_id": run_id, "trigger": trigger, "started": iso(started), "expires": iso(expires)}
 
-    missing = [p for p in spec["requires"] if not (workbench_dir() / p).exists()]
     if not (workbench_dir() / ".git").exists():
-        missing.insert(0, f"{workbench_dir()} (a git checkout)")
+        return record_attempt(name, status, running, "unavailable", error=f"missing {workbench_dir()} (a git checkout)")
+    missing = [p for p in spec["requires"] if try_git("cat-file", "-e", f"HEAD:{p}").returncode != 0]
     if missing:
-        return record_attempt(name, status, running, "unavailable", error="missing " + ", ".join(missing))
+        return record_attempt(name, status, running, "unavailable", error="missing committed " + ", ".join(missing))
 
     deadline = time.time() + float(os.environ.get("WORKBENCH_INTEL_LOCK_WAIT_SECONDS", 1800))
     while not acquire_lock(name, run_id, expires):
@@ -375,28 +456,20 @@ def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
         time.sleep(5)
 
     try:
+        recover_interrupted(spec, load_status(name))
         status = load_status(name)
-        recover_interrupted(spec, status)
-        status = load_status(name)
-        owned = spec["owned_paths"]
-        pending = status.get("pending_commit")
-        if pending:
-            try:
-                commit(owned, pending["message"])
-            except Fail as err:
-                return record_attempt(name, status, running, "deferred", error=f"results of run {pending['run_id']} are still uncommitted: {err}")
-            status.pop("pending_commit", None)
-            if status.get("last_success", {}).get("run_id") == pending["run_id"]:
-                status["last_success"]["commit"] = git("rev-parse", "HEAD").strip()
-            save_status(name, status)
-        busy = dirty(owned)
+        if status.get("pending"):
+            # Land the last result before collecting again from a newer cursor.
+            attempt = finish_landing(name, status, running, status["pending"])
+            if attempt["result"] == "waiting" or trigger == "schedule":
+                return attempt
+            status = load_status(name)
+            running["run_id"] = run_id = f"{run_id}-next"
+        busy = dirty(spec["owned_paths"])
         if busy:
             return record_attempt(
-                name,
-                status,
-                running,
-                "deferred",
-                error="uncommitted edits in " + ", ".join(busy[:5]) + "; another Workbench writer is mid-change",
+                name, status, running, "deferred",
+                error="uncommitted Workbench edits in " + ", ".join(busy[:5]) + "; collecting resumes once they are committed",
             )
         return execute(spec, status, running)
     finally:
@@ -407,18 +480,21 @@ def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
 def execute(spec: dict, status: dict, running: dict) -> dict:
     name = spec["name"]
     owned = spec["owned_paths"]
-    run_dir = state_dir() / "collectors" / name / "runs" / running["run_id"]
+    run_dir = run_dir_for(name, running["run_id"])
     run_dir.mkdir(parents=True, exist_ok=True)
     result_path = run_dir / "result.json"
     previous = status.get("last_success") or {}
+    base = head()
+    tree = add_worktree(name, base)
     env = {
         **os.environ,
         "PATH": os.pathsep.join(PATH_DIRS + [os.environ.get("PATH", "")]),
-        "WORKBENCH_DIR": str(workbench_dir()),
+        "WORKBENCH_DIR": str(tree),
+        "WORKBENCH_INTEL_CHECKOUT": str(workbench_dir()),
         "WORKBENCH_INTEL_COLLECTOR": name,
         "WORKBENCH_INTEL_RUN_DIR": str(run_dir),
         "WORKBENCH_INTEL_RESULT": str(result_path),
-        "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(workbench_dir() / p) for p in owned] + [str(run_dir)]),
+        "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(tree / p) for p in owned] + [str(run_dir)]),
         "WORKBENCH_INTEL_PREVIOUS_THROUGH": (previous.get("coverage") or {}).get("through") or "",
     }
     env.pop("WORKBENCH_INTEL_MODEL", None)
@@ -428,12 +504,11 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     for key in ("PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID", "HC_TERMINAL_ID"):
         env.pop(key, None)  # a collector is nobody's worker and lives in no terminal
 
-    head_tree = tree_id(owned)
     with open(run_dir / "output.log", "wb") as out:
         try:
             child = subprocess.Popen(
                 [str(spec["run"])],
-                cwd=workbench_dir(),
+                cwd=tree,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
@@ -441,8 +516,9 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
                 start_new_session=True,
             )
         except OSError as err:
+            remove_worktree(name)
             return record_attempt(name, status, running, "unavailable", error=f"can't start {spec['run']}: {err}")
-        running.update({"pid": os.getpid(), "child_pid": child.pid, "clean_at_start": True})
+        running.update({"pid": os.getpid(), "child_pid": child.pid})
         status["running"] = running
         save_status(name, status)
         try:
@@ -452,12 +528,9 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
             code = None
 
     def failed(result: str, error: str) -> dict:
-        if tree_id(owned) == head_tree:
-            saved = preserve_and_restore(owned, run_dir)
-            if saved:
-                error += f"; partial edits saved in {run_dir}"
-        else:
-            error += "; another writer committed the same files during the run, so its edits were left in place"
+        if save_partial(name, owned, run_dir):
+            error += f"; partial edits saved in {run_dir}"
+        remove_worktree(name)
         return record_attempt(name, status, running, result, error=error, log=str(run_dir / "output.log"))
 
     if code is None:
@@ -470,36 +543,25 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         assert result.get("outcome") in ("material", "quiet")
     except (FileNotFoundError, json.JSONDecodeError, AssertionError):
         return failed("failed", "finished without a valid result.json")
-    if tree_id(owned) != head_tree:
-        return failed("conflict", "another writer committed the collector's files during the run")
 
-    message = result.get("commit_message") or f"{name}: {running['started']}"
-    commit_error = None
-    try:
-        sha = commit(owned, message)
-    except Fail as err:
-        # The results are real; keep them in place and commit them before the next run.
-        sha, commit_error = None, str(err)
-        status["pending_commit"] = {"run_id": running["run_id"], "message": message, "error": commit_error}
-
-    finished = iso(now())
     success = {
         "run_id": running["run_id"],
-        "finished": finished,
+        "finished": iso(now()),
         "outcome": result["outcome"],
         "coverage": result.get("coverage") or {},
         "summary": result.get("summary"),
         "artifacts": result.get("artifacts") or [],
         "sources": result.get("sources") or [],
-        "commit": sha,
     }
-    status["last_success"] = success
-    if result["outcome"] == "material":
-        status["latest_material"] = success
-    extra = {"coverage": success["coverage"]}
-    if commit_error:
-        extra["commit_error"] = commit_error
-    return record_attempt(name, status, running, result["outcome"], **extra)
+    try:
+        sha = commit_in(tree, owned, result.get("commit_message") or f"{name}: {running['started']}")
+    except Fail as err:
+        return failed("failed", f"couldn't commit the results: {err}")
+    if sha is None:
+        remove_worktree(name)
+        status["last_success"] = {**success, "commit": None}
+        return record_attempt(name, status, running, result["outcome"], coverage=success["coverage"])
+    return finish_landing(name, status, running, {"run_id": running["run_id"], "sha": sha, "success": success})
 
 
 # --- freshness --------------------------------------------------------------
@@ -520,13 +582,16 @@ def describe(name: str, reference: datetime) -> dict:
     through = parse_time((success.get("coverage") or {}).get("through")) or parse_time(success.get("finished"))
     running = status.get("running")
 
+    pending = status.get("pending")
     if running and holder_alive(running):
         state = "running"
+    elif pending:
+        state = "waiting"
     elif not success:
         state = "unavailable"
     elif through and reference - through > timedelta(minutes=stale_after):
         state = "stale"
-    elif attempt.get("result") not in (None, "material", "quiet", "deferred"):
+    elif attempt.get("result") not in (None, "material", "quiet", "deferred", "waiting"):
         state = "failing"
     else:
         state = "fresh"
@@ -545,8 +610,8 @@ def describe(name: str, reference: datetime) -> dict:
     }
     if running:
         entry["running"] = running
-    if status.get("pending_commit"):
-        entry["pending_commit"] = status["pending_commit"]
+    if pending:
+        entry["pending"] = {k: pending.get(k) for k in ("run_id", "sha", "error")}
     return entry
 
 
@@ -559,17 +624,17 @@ def status_line(entry: dict, reference: datetime) -> str:
     else:
         parts.append("no coverage yet")
     attempt = entry.get("last_attempt") or {}
-    if attempt and attempt.get("result") not in ("material", "quiet"):
+    if attempt and attempt.get("result") not in ("material", "quiet", "waiting"):
         parts.append(f"last attempt {attempt.get('result')} {ago(parse_time(attempt.get('finished')), reference)}: {attempt.get('error', '')}".rstrip(": "))
-    if entry["state"] in ("stale", "failing", "unavailable"):
+    pending = entry.get("pending")
+    if pending:
+        parts.append(f"run {pending['run_id']} finished but hasn't landed in the Workbench: {pending['error']}")
+    if entry["state"] in ("stale", "failing", "unavailable", "waiting"):
         parts.append("nothing after that is known, which is not the same as nothing happening")
     material = entry.get("latest_material")
     if material:
         artifacts = ", ".join(material.get("artifacts") or []) or "no artifact"
         parts.append(f"latest material: {material.get('summary') or artifacts} [{artifacts}] ({ago(parse_time(material.get('finished')), reference)})")
-    pending = entry.get("pending_commit")
-    if pending:
-        parts.append(f"results of run {pending['run_id']} are saved but not committed: {pending['error']}")
     parts.append(f"scheduled every {entry['every_minutes']}m" if entry["scheduled"] else "not scheduled")
     return "; ".join(parts)
 
@@ -667,7 +732,7 @@ def summarize(name: str, attempt: dict) -> str:
 def cmd_refresh(args) -> int:
     attempt = run_collector(args.collector, "refresh", wait_for_lock=True)
     print(summarize(args.collector, attempt))
-    return 0 if attempt.get("result") in ("material", "quiet", "busy") else 1
+    return 0 if attempt.get("result") in ("material", "quiet", "busy", "deferred", "waiting") else 1
 
 
 def cmd_enable(args) -> int:
@@ -731,7 +796,7 @@ def cmd_tick(_args) -> int:
         if last and reference - last < timedelta(minutes=every_minutes(name, spec, schedule)):
             continue
         attempt = run_collector(name, "schedule")
-        if attempt.get("result") not in ("material", "quiet", "busy", "deferred"):
+        if attempt.get("result") not in ("material", "quiet", "busy", "deferred", "waiting"):
             print(f"{iso(now())} {summarize(name, attempt)}", file=sys.stderr)
             code = 1
     return code
