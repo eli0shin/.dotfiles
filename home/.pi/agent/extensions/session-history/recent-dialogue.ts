@@ -473,12 +473,14 @@ const isDialogueMessage = (entry: LinkedEntry & { role?: string }): boolean =>
   entry.type === "message" && (entry.role === "user" || entry.role === "assistant");
 
 /**
- * Recover the recent dialogue on a Pi session's active path, newest last.
+ * Recover the recent dialogue on a Pi session's active path, oldest first.
  *
- * Reads backwards from the end of the file until about `budgetTokens` of dialogue are
- * collected (extended to the user message that opened the oldest exchange, up to twice the
- * budget), and further until the checkpoint is found when one is given, so dialogue after
- * the checkpoint that did not fit is counted. Tool calls and results, thinking, harness
+ * Reads backwards from the end of the file. The returned window holds about `budgetTokens`
+ * of dialogue (extended to the user message that opened the oldest exchange, up to twice the
+ * budget). Without a checkpoint the scan stops at the window. With one, it reads further,
+ * until the checkpoint (or, for one on a discarded branch, its branch point) is found,
+ * counting the uncovered dialogue that did not fit. Every scan also stops at the start of
+ * the path, a missing parent, or `maxScanBytes`. Tool calls and results, thinking, harness
  * deliveries and discarded branches are left out.
  */
 export async function readRecentDialogue(options: ReadRecentDialogueOptions): Promise<RecentDialogue> {
