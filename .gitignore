@@ -93,3 +93,4 @@ fishd.tmp*
 .opencode/plan/
 **/node_modules/**/*
 plans/
+swiftly.fish
