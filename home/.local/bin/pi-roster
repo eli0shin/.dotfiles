@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""List every live Pi session herdr-core can see, on this machine and the
+machines added to it, as JSON. Read-only: it contacts no session.
+
+  pi-roster [--timeout SECONDS]
+
+One `hc connect` session makes every read: this core's identity, one
+terminal list (every connected machine's terminals with their labels), and
+each connected machine's Horde layout. No transcript, PR, or per-terminal
+read. Pi's own terminal labels give the rest: `dotfiles.pi_session` (its
+session file, from hc-session-label.ts) and `dotfiles.pi_pr_watch` (role,
+orchestration, PRs, and open questions, from pr-watch.ts).
+
+When no core is running it reads nothing, because hc would start one.
+docs/agents/pi-roster.md documents the output.
+"""
+
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = 1
+LAYOUT_DOC = "herdr-app"
+SESSION_LABEL = "dotfiles.pi_session"
+WATCH_LABEL = "dotfiles.pi_pr_watch"
+SEEN_LABEL = "herdr.seen"
+COMPACTING = "Compacting context"
+# Pi names session files <timestamp>_<session id>.jsonl.
+SESSION_ID = re.compile(r"_([0-9a-fA-F][0-9a-fA-F-]{7,})\.jsonl$")
+
+
+class Unavailable(Exception):
+    def __init__(self, kind, message=""):
+        super().__init__(message or kind)
+        self.kind = kind
+
+
+class Core:
+    """One `hc connect` session in plain JSON-RPC mode. A reply that misses
+    its deadline is given up on; it is skipped by id if it arrives later."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.proc = subprocess.Popen(
+            ["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.next_id = 0
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def call(self, method, **params):
+        self.next_id += 1
+        request = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
+        try:
+            self.proc.stdin.write(json.dumps(request) + "\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise Unavailable("disconnected", f"hc connect ended before {method}")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise Unavailable("timeout", f"{method} took over {self.timeout:g}s")
+            if line is None:
+                raise Unavailable("disconnected", f"hc connect ended before answering {method}")
+            try:
+                reply = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if reply.get("id") != self.next_id:
+                continue  # an event, or a reply that missed its deadline
+            if "error" in reply:
+                error = reply["error"]
+                raise Unavailable((error.get("data") or {}).get("kind") or "error", f"{method}: {error.get('message')}")
+            return reply.get("result")
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+
+
+def core_running():
+    """Without asking hc, which starts a core when none is running."""
+    if os.environ.get("HC_TERMINAL_ID"):
+        return True
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.exists(os.path.join(state, "herdr-core", "default", "default.sock"))
+
+
+def blocks(node):
+    """Every pane under a layout node, in layout order."""
+    if node.get("type") == "block":
+        yield node
+    for child in node.get("children") or []:
+        yield from blocks(child)
+
+
+def terminal_of(block):
+    content = block.get("content")
+    return content.get("terminal") if isinstance(content, dict) else None
+
+
+def qualify(machine, address):
+    """The address this core uses: `t3` here, `vps/t3` on machine vps."""
+    if not address or machine is None or "/" in address:
+        return address
+    return f"{machine}/{address}"
+
+
+def folder_name(folder, local):
+    """Horde's name for a folder: its last part, ~ for this machine's home."""
+    folder = (folder or "").rstrip("/") or "/"
+    if local and folder == os.path.expanduser("~"):
+        return "~"
+    return os.path.basename(folder) or folder
+
+
+def checkout(folder):
+    top = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return top.stdout.strip() if top.returncode == 0 else folder
+
+
+def space_name(space, machine, cwd_of):
+    """Its name, else Horde's: its first terminal's checkout, else that
+    terminal's folder, else the space's. Another machine's checkout would
+    need a call there, so its spaces use the folder."""
+    if space.get("name"):
+        return space["name"]
+    first = next((t for tab in space.get("tabs") or [] for t in map(terminal_of, blocks(tab.get("root") or {})) if t), None)
+    folder = cwd_of(qualify(machine, first)) if first else None
+    if folder and machine is None and os.path.isdir(folder):
+        folder = checkout(folder)
+    return folder_name(folder or space.get("folder"), machine is None)
+
+
+def places(layout, machine, cwd_of):
+    """Each terminal in a machine's Horde layout: where it is shown."""
+    found = {}
+    for space in layout.get("spaces") or []:
+        name = None
+        for t_index, tab in enumerate(space.get("tabs") or []):
+            for block in blocks(tab.get("root") or {}):
+                address = qualify(machine, terminal_of(block))
+                if not address or address in found:
+                    continue
+                if name is None:
+                    name = space_name(space, machine, cwd_of)
+                found[address] = {
+                    "workspace": name,
+                    "tab": tab.get("name") or str(t_index + 1),
+                    "space_id": space.get("id"),
+                    "tab_id": tab.get("id"),
+                    "pane_id": block.get("id"),
+                }
+    return found
+
+
+def machine_of(address):
+    return address.split("/", 1)[0] if "/" in address else None
+
+
+def watch_label(raw):
+    """pr-watch's label, or None with a warning when it can't be read."""
+    if not raw:
+        return {}, None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, f"unreadable {WATCH_LABEL} label"
+    if not isinstance(value, dict):
+        return None, f"unreadable {WATCH_LABEL} label"
+    return value, None
+
+
+def session_entry(term, machine, place, this_terminal):
+    address = term["address"]
+    labels = term.get("labels") or {}
+    status = term.get("status") or {}
+    warnings = []
+
+    session_file = labels.get(SESSION_LABEL) or None
+    match = SESSION_ID.search(session_file or "")
+    session_id = match.group(1) if match else None
+    if not session_file:
+        warnings.append("session unknown: Pi started before hc-session-label loaded; /reload in it fixes this")
+    elif not session_id:
+        warnings.append(f"no session id in its {SESSION_LABEL} label")
+
+    watch, problem = watch_label(labels.get(WATCH_LABEL))
+    if problem:
+        warnings.append(problem)
+        role = "unknown"
+        watch = {}
+    else:
+        role = watch.get("role") if isinstance(watch.get("role"), str) and watch.get("role") else "independent"
+    orchestration = watch.get("orchestration") if isinstance(watch.get("orchestration"), str) else None
+    if role in ("orchestrator", "worker") and not orchestration:
+        warnings.append(f"{role} label without an orchestration")
+
+    turn = term.get("turn")
+    state = status.get("state")
+    local_address = address.split("/", 1)[1] if machine["name"] is not None else address
+    if machine.get("layout") != "read":
+        warnings.append("its machine's Horde layout could not be read")
+    elif not place:
+        warnings.append("not shown in a Horde tab")
+    questions = [q for q in watch.get("questions") or [] if isinstance(q, dict)]
+    return {
+        "id": f"{machine['id']}/{local_address}",
+        "session": {
+            "key": f"{machine['id']}/{session_id}" if session_id else None,
+            "id": session_id,
+            "file": session_file,
+        },
+        "machine": {"name": machine["name"], "id": machine["id"], "local": machine["local"]},
+        "terminal": address,
+        "this": machine["local"] and address == this_terminal,
+        "role": role,
+        "orchestration": orchestration,
+        "orchestrator": None,
+        "workers": [],
+        "ticket": watch.get("ticket") if isinstance(watch.get("ticket"), str) else None,
+        "status": {
+            "state": state,
+            "message": status.get("msg") or None,
+            # A done turn Eli has seen (on any client) is no news.
+            "unseen": state == "done" and labels.get(SEEN_LABEL) != str(turn),
+            "since_ms": term.get("status_ms"),
+            "turn": turn,
+        },
+        # Pi reports its session name only while working or done; otherwise
+        # the word is a dialog title, an error, or compaction.
+        "title": (status.get("msg") or None)
+        if state in ("working", "done") and status.get("msg") != COMPACTING else None,
+        "cwd": (term.get("foreground") or {}).get("cwd") or term.get("cwd"),
+        "place": place and {"workspace": place["workspace"], "tab": place["tab"]},
+        "route": {
+            "terminal": address,
+            "space_id": place and place["space_id"],
+            "tab_id": place and place["tab_id"],
+            "pane_id": place and place["pane_id"],
+        },
+        "prs": [r for r in watch.get("refs") or [] if isinstance(r, str)],
+        "sha": watch.get("sha") if isinstance(watch.get("sha"), str) else None,
+        "paused": watch.get("paused") is True,
+        "questions": [{k: q.get(k) for k in ("id", "question", "asked_ms", "store")} for q in questions],
+        "warnings": warnings,
+    }
+
+
+def link(sessions):
+    """Workers to their orchestrator by orchestration id, across machines.
+    A standby copy of an orchestrator publishes the same label as the
+    holder, so with several candidates the link is left unknown."""
+    orchestrations = {}
+    for s in sessions:
+        if s["role"] in ("orchestrator", "worker") and s["orchestration"]:
+            o = orchestrations.setdefault(s["orchestration"], {"orchestrator": None, "candidates": [], "workers": []})
+            o["workers" if s["role"] == "worker" else "candidates"].append(s["id"])
+    for o in orchestrations.values():
+        if len(o["candidates"]) == 1:
+            o["orchestrator"] = o["candidates"][0]
+    for s in sessions:
+        o = orchestrations.get(s["orchestration"]) if s["orchestration"] else None
+        if not o:
+            continue
+        several = len(o["candidates"]) > 1
+        if s["role"] == "worker":
+            s["orchestrator"] = o["orchestrator"]
+            if several:
+                s["warnings"].append("several terminals label its orchestration as orchestrator; one is on standby")
+            elif o["orchestrator"] is None:
+                s["warnings"].append("its orchestrator is not running on any reachable machine")
+        elif s["role"] == "orchestrator":
+            if several:
+                s["warnings"].append("several terminals label this orchestration as orchestrator; one is on standby")
+            else:
+                s["workers"] = list(o["workers"])
+
+    by_key = {}
+    for s in sessions:
+        if s["session"]["key"]:
+            by_key.setdefault(s["session"]["key"], []).append(s["id"])
+    for s in sessions:
+        others = [i for i in by_key.get(s["session"]["key"], []) if i != s["id"]]
+        if others:
+            s["warnings"].append(f"the same session also runs in {', '.join(others)}")
+    return orchestrations
+
+
+def roster(timeout):
+    out = {"version": VERSION, "generated_ms": int(time.time() * 1000), "complete": False,
+           "machines": [], "sessions": [], "orchestrations": {}, "unconfirmed": []}
+    if not core_running():
+        out["machines"].append({"name": None, "id": None, "host": None, "local": True, "state": "not_running",
+                                "why": "no herdr-core is running here", "since_ms": None,
+                                "sessions_known": False, "layout": None})
+        return out
+
+    core = Core(timeout)
+    try:
+        identity = (core.call("server.status") or {}).get("core") or {}
+        listing = core.call("terminal.list")
+        local = {"name": None, "id": identity.get("id"), "host": identity.get("name"), "local": True,
+                 "state": "connected", "why": None, "since_ms": None, "sessions_known": True}
+        machines = [local] + [{
+            "name": m.get("name"), "id": m.get("id"), "host": m.get("host"), "local": False,
+            "state": m.get("state"), "why": m.get("why"), "since_ms": m.get("since_ms"),
+            # A machine that is not connected lists no terminals: its sessions are unknown, not absent.
+            "sessions_known": m.get("state") == "connected",
+        } for m in listing.get("machines") or []]
+
+        terminals = [t for t in listing.get("terminals") or [] if t.get("state", "live") == "live"]
+        by_address = {t["address"]: t for t in terminals}
+
+        def cwd_of(address):
+            term = by_address.get(address) or {}
+            return (term.get("foreground") or {}).get("cwd") or term.get("cwd")
+
+        placed = {}
+        for m in machines:
+            if not m["sessions_known"]:
+                m["layout"] = None
+                continue
+            try:
+                result = core.call("doc.get", name=LAYOUT_DOC, **({"on": m["name"]} if m["name"] else {}))
+                layout = result.get("value") if isinstance(result, dict) else None
+                placed.update(places(layout if isinstance(layout, dict) else {}, m["name"], cwd_of))
+                m["layout"] = "read"
+            except Unavailable as error:
+                m["layout"] = f"unavailable: {error.kind}"
+    finally:
+        core.close()
+
+    by_name = {m["name"]: m for m in machines}
+    this_terminal = os.environ.get("HC_TERMINAL_ID")
+    for term in terminals:
+        machine = by_name.get(machine_of(term["address"]))
+        if machine is None:
+            continue
+        labels = term.get("labels") or {}
+        if (term.get("status") or {}).get("app") == "pi":
+            out["sessions"].append(session_entry(term, machine, placed.get(term["address"]), this_terminal))
+        elif labels.get(SESSION_LABEL) or labels.get(WATCH_LABEL):
+            # Pi's labels outlive it: the shell keeps them after Pi exits.
+            local_address = term["address"].split("/", 1)[-1]
+            out["unconfirmed"].append({
+                "id": f"{machine['id']}/{local_address}",
+                "terminal": term["address"],
+                "machine": {"name": machine["name"], "id": machine["id"], "local": machine["local"]},
+                "session_file": labels.get(SESSION_LABEL) or None,
+                "reason": "Pi labels, but no Pi status: Pi has exited, or runs without status reports",
+            })
+
+    out["orchestrations"] = link(out["sessions"])
+    out["machines"] = machines
+    out["complete"] = all(m["sessions_known"] and m["layout"] == "read" for m in machines)
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="pi-roster", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--timeout", type=float, default=10.0, help="seconds to wait for each hc reply (default 10)")
+    args = parser.parse_args()
+    try:
+        result = roster(args.timeout)
+    except FileNotFoundError:
+        print("pi-roster: hc is not on PATH", file=sys.stderr)
+        return 1
+    except Unavailable as error:
+        print(f"pi-roster: {error}", file=sys.stderr)
+        return 1
+    json.dump(result, sys.stdout, indent=2)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
