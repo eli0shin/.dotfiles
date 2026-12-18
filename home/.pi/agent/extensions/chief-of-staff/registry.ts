@@ -15,18 +15,23 @@ type Registry = {
   listeners: Set<(sessionId: string) => void>;
   // Tokens of the Chief role holders in this process, live until they release.
   holderTokens: Set<string>;
+  // Rereads a session's Chief role from the record, per session.
+  refreshers: Map<string, () => Promise<void>>;
 };
 
 const REGISTRY = Symbol.for("dotfiles.chief-of-staff.registry");
 
+// The record outlives a /reload, which can load a newer version of this
+// file, so every field is filled in on its own.
 function registry(): Registry {
-  const globals = globalThis as typeof globalThis & { [REGISTRY]?: Registry };
-  return (globals[REGISTRY] ??= {
-    chief: new Map(),
-    coordination: new Map(),
-    listeners: new Set(),
-    holderTokens: new Set(),
-  });
+  const globals = globalThis as typeof globalThis & { [REGISTRY]?: Partial<Registry> };
+  const record = (globals[REGISTRY] ??= {});
+  record.chief ??= new Map();
+  record.coordination ??= new Map();
+  record.listeners ??= new Set();
+  record.holderTokens ??= new Set();
+  record.refreshers ??= new Map();
+  return record as Registry;
 }
 
 function notify(sessionId: string): void {
@@ -68,4 +73,19 @@ export function onRoleChange(listener: (sessionId: string) => void): () => void 
 
 export function chiefHolderTokens(): Set<string> {
   return registry().holderTokens;
+}
+
+// The Chief extension instance running a session registers how to reread its
+// role. Another Pi process running a copy of the session can take the role
+// up at any time, so PR Watch rereads it before an action that would give the
+// session a role or a watch, rather than wait for the periodic check.
+export function setChiefRefresher(sessionId: string, refresh: (() => Promise<void>) | undefined): void {
+  const refreshers = registry().refreshers;
+  if (refresh) refreshers.set(sessionId, refresh);
+  else refreshers.delete(sessionId);
+}
+
+export async function refreshChiefRole(sessionId: string | undefined): Promise<void> {
+  const refresh = sessionId ? registry().refreshers.get(sessionId) : undefined;
+  await refresh?.().catch(() => undefined);
 }

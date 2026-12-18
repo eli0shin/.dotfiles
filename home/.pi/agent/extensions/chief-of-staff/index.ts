@@ -11,11 +11,20 @@ import { homedir } from "node:os";
 import { join, relative, resolve, isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { RoleHolder } from "../pr-watch.ts";
-import { chiefHolderTokens, chiefRole, coordinationRole, onRoleChange, setChiefRole, type ChiefRole } from "./registry.ts";
+import { savedCoordinationRole, type RoleHolder } from "../pr-watch.ts";
+import {
+  chiefHolderTokens,
+  chiefRole,
+  coordinationRole,
+  onRoleChange,
+  setChiefRefresher,
+  setChiefRole,
+  type ChiefRole,
+} from "./registry.ts";
 import {
   chiefOfStaffRoot,
   holdsChiefRole,
+  readChiefRecord,
   releaseChiefRole,
   resumeChiefRole,
   stopChiefRole,
@@ -104,11 +113,6 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     if (sessionId) setChiefRole(sessionId, next);
     syncTools(ctx);
     ctx.ui.setStatus(STATUS_KEY, next === "held" ? "Chief of Staff" : next === "standby" ? "Chief of Staff: standby" : undefined);
-    if (next && !interval) interval = setInterval(() => check().catch(() => undefined), CHECK_INTERVAL_MS);
-    if (!next && interval) {
-      clearInterval(interval);
-      interval = undefined;
-    }
   }
 
   // Resolves the role of a session that already owns it.
@@ -132,15 +136,17 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     }
   }
 
-  // The holder confirms it still holds the role; a standby copy takes the
-  // role once the process holding it exits.
+  // Rereads the role: the holder confirms it still holds it, a standby copy
+  // takes it once the process holding it exits, and an ordinary copy of a
+  // session that another Pi process made the Chief of Staff goes on standby.
   async function check(): Promise<void> {
     const ctx = currentCtx;
     if (disposed || !ctx || !sessionId) return;
     await serialized(async () => {
-      if (disposed || !role) return;
+      if (disposed) return;
       try {
         if (role === "held" && await holdsChiefRole(root, sessionId!, token)) return;
+        if (!role && (await readChiefRecord(root))?.owner?.sessionId !== sessionId) return;
         if (disposed) return;
         await resume(ctx);
       } catch {
@@ -171,7 +177,9 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     if (role === "standby") {
       throw new Error(`Another live Pi process (${standbyHolder?.pid ?? "unknown"}) runs this session as the Chief of Staff; it is the Chief of Staff there`);
     }
-    const other = coordinationRole(sessionId);
+    // Another Pi process running a copy of this session may have given it an
+    // orchestration role since this one started; its saved state says so.
+    const other = coordinationRole(sessionId) ?? await savedCoordinationRole(sessionId!);
     if (other) throw new Error(`An ${other} session cannot become the Chief of Staff`);
     if (!inWorkbench(ctx.cwd)) throw new Error(`The Chief of Staff works from the Workbench, ${workbenchDirectory()}; start it in a Pi session there`);
     const sessionFile = ctx.sessionManager.getSessionFile();
@@ -208,6 +216,14 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     sessionId = ctx.sessionManager.getSessionId();
     unsubscribe?.();
     unsubscribe = onRoleChange(onRoleChanged);
+    setChiefRefresher(sessionId, check);
+    // Every saved session checks, so a copy notices another process taking
+    // the role up for its session.
+    if (interval) clearInterval(interval);
+    interval = undefined;
+    if (ctx.sessionManager.getSessionFile()) {
+      interval = setInterval(() => check().catch(() => undefined), CHECK_INTERVAL_MS);
+    }
     syncTools(ctx);
     await serialized(async () => {
       try {
@@ -225,6 +241,7 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     unsubscribe = undefined;
     if (interval) clearInterval(interval);
     interval = undefined;
+    if (sessionId) setChiefRefresher(sessionId, undefined);
     chiefHolderTokens().delete(token);
     if (sessionId) setChiefRole(sessionId, undefined);
     // On reload the holder file stays: this process still runs the session,

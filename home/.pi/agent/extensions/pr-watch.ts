@@ -29,7 +29,7 @@ import {
   type Question,
 } from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
-import { chiefRole, onRoleChange, setCoordinationRole } from "./chief-of-staff/registry.ts";
+import { chiefRole, onRoleChange, refreshChiefRole, setCoordinationRole } from "./chief-of-staff/registry.ts";
 
 type WatchedPr = {
   repo: string;
@@ -633,6 +633,13 @@ async function readSessionState(path: string): Promise<{ state?: WatchState } | 
   } catch (error) {
     return isObject(error) && error.code === "ENOENT" ? undefined : {};
   }
+}
+
+// The orchestration role a session's saved state gives it, such as one
+// another Pi process running a copy of the session saved.
+export async function savedCoordinationRole(sessionId: string): Promise<"orchestrator" | "worker" | undefined> {
+  const state = (await readSessionState(sessionStatePath(coordinationRoot(), sessionId)))?.state;
+  return state?.orchestrationSessionId ? "orchestrator" : state?.workerOrchestrationSessionId ? "worker" : undefined;
 }
 
 // The ID in a session file's header line.
@@ -1263,9 +1270,12 @@ export default function prWatch(pi: ExtensionAPI): void {
   let unsubscribeRoles: (() => void) | undefined;
 
   // The Chief of Staff extension sets this role, held or on standby. The
-  // Chief gets no orchestration or watch tools and watches no PR or SHA.
+  // Chief gets no orchestration or watch tools and watches no PR or SHA. An
+  // orchestration role in the session's state wins: that state is never put
+  // under the Chief's policy, and the Chief extension lets its role go.
   function isChief(): boolean {
-    return Boolean(chiefRole(currentSessionId));
+    return Boolean(chiefRole(currentSessionId)) &&
+      !state.orchestrationSessionId && !state.workerOrchestrationSessionId;
   }
 
   // Exported for spawn-worker, message-worker and orchestrator.ts, only while
@@ -2491,7 +2501,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     prTarget?: string,
     options: DiscoverOptions = {},
   ): Promise<boolean> {
-    if (state.mode === "off" || isChief()) return false;
+    if (state.mode === "off") return false;
+    // Another Pi process running this session may have made it the Chief.
+    await refreshChiefRole(currentSessionId);
+    if (disposed || isChief()) return false;
 
     const repoForCurrentDirectory = await ensureCurrentRepo(ctx);
     const repoName = (prTarget ? repositoryFromPrUrl(prTarget) : undefined) ?? repoForCurrentDirectory;
@@ -3945,8 +3958,10 @@ export default function prWatch(pi: ExtensionAPI): void {
       recordRecentGhOutput(output);
       save();
     }
-    // No command enrolls a PR or commit for the Chief of Staff.
-    if (isChief()) return;
+    // No command enrolls a PR or commit for the Chief of Staff, including
+    // one another Pi process running this session just made the Chief.
+    await refreshChiefRole(currentSessionId);
+    if (disposed || isChief()) return;
 
     // A merge may be followed by `gh pr view` in the same shell call. Observe
     // the merge first so the read-only lookup cannot hide who merged the PR.
@@ -4017,6 +4032,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   async function watchPr(target: string, ctx: ExtensionContext): Promise<string> {
+    await refreshChiefRole(currentSessionId);
     checkNotChief();
     target = validatePrTarget(target);
     const previousMode = state.mode;
@@ -4068,6 +4084,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (state.workerOrchestrationSessionId) {
       throw new Error("A worker session cannot become an orchestrator");
     }
+    await refreshChiefRole(currentSessionId);
     if (isChief()) {
       throw new Error("The Chief of Staff does not orchestrate; start an orchestrator in another session");
     }

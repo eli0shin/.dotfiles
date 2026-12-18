@@ -6,12 +6,12 @@ import { join, resolve } from "node:path";
 import test, { after, beforeEach } from "node:test";
 
 import chiefOfStaff, { BECOME_TOOL, STOP_TOOL } from "../chief-of-staff/index.ts";
-import { chiefRole, coordinationRole, setCoordinationRole } from "../chief-of-staff/registry.ts";
+import { chiefRole, coordinationRole, refreshChiefRole, setCoordinationRole } from "../chief-of-staff/registry.ts";
 import { CHIEF_OF_STAFF_ADDRESS, readChiefRecord } from "../chief-of-staff/role.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-of-staff-tests-"));
 const savedEnv = Object.fromEntries(
-  ["HOME", "PI_CHIEF_OF_STAFF_STATE_DIR", "PI_CHIEF_OF_STAFF_WORKBENCH"].map((name) => [name, process.env[name]]),
+  ["HOME", "PI_CHIEF_OF_STAFF_STATE_DIR", "PI_CHIEF_OF_STAFF_WORKBENCH", "PI_PR_WATCH_STATE_DIR"].map((name) => [name, process.env[name]]),
 );
 after(() => {
   for (const [name, value] of Object.entries(savedEnv)) {
@@ -31,9 +31,12 @@ process.env.HOME = home;
 const workbench = mkdtempSync(join(tempRoot, "workbench-"));
 process.env.PI_CHIEF_OF_STAFF_WORKBENCH = workbench;
 let stateRoot = "";
+let prWatchRoot = "";
 beforeEach(() => {
   stateRoot = mkdtempSync(join(tempRoot, "state-"));
   process.env.PI_CHIEF_OF_STAFF_STATE_DIR = stateRoot;
+  prWatchRoot = mkdtempSync(join(tempRoot, "pr-watch-"));
+  process.env.PI_PR_WATCH_STATE_DIR = prWatchRoot;
 });
 
 // A process that has exited, whose PID names no live process.
@@ -397,4 +400,64 @@ test("orchestrators and workers never hold the Chief role", async () => {
     await chief.shutdown();
   }
   assert.equal(coordinationRole("chief-orchestrator"), undefined);
+});
+
+// Two Pi processes run copies of one session. The other process is modeled
+// by what it writes: its holder file and the role's record.
+function anotherProcessTookTheRole(sessionId: string): void {
+  writeRecord({ version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: tenure(sessionId), predecessors: [] });
+  writeHolder(process.ppid, sessionId);
+}
+
+test("an ordinary copy of a session goes on standby once another process makes the session the Chief", async () => {
+  const copy = harness("chief-two-copies");
+  await copy.start();
+  try {
+    assert.deepEqual(copy.activeTools(), [BECOME_TOOL]);
+    anotherProcessTookTheRole("chief-two-copies");
+    // The periodic check runs for every saved session, not only role holders.
+    await copy.tick();
+    assert.equal(chiefRole("chief-two-copies"), "standby");
+    assert.equal(copy.status(), "Chief of Staff: standby");
+    assert.deepEqual(copy.activeTools(), []);
+    assert.deepEqual(await copy.sections(), {});
+    await assert.rejects(copy.call(BECOME_TOOL), /Another live Pi process \(\d+\) runs this session/);
+  } finally {
+    await copy.shutdown();
+  }
+});
+
+test("a reread before acting finds the other process's Chief role without waiting for the periodic check", async () => {
+  const copy = harness("chief-two-copies-reread");
+  await copy.start();
+  try {
+    anotherProcessTookTheRole("chief-two-copies-reread");
+    assert.equal(chiefRole("chief-two-copies-reread"), undefined);
+    await refreshChiefRole("chief-two-copies-reread");
+    assert.equal(chiefRole("chief-two-copies-reread"), "standby");
+  } finally {
+    await copy.shutdown();
+  }
+  // Each session rereads only through its own running instance.
+  await refreshChiefRole("chief-two-copies-reread");
+  assert.equal(chiefRole("chief-two-copies-reread"), undefined);
+});
+
+test("a copy cannot become the Chief once another process's saved state gives the session an orchestration role", async () => {
+  const copy = harness("chief-orchestrating-copy");
+  await copy.start();
+  try {
+    assert.deepEqual(copy.activeTools(), [BECOME_TOOL]);
+    for (const [field, role] of [["workerOrchestrationSessionId", "worker"], ["orchestrationSessionId", "orchestrator"]] as const) {
+      mkdirSync(join(prWatchRoot, ".sessions"), { recursive: true });
+      writeFileSync(join(prWatchRoot, ".sessions", "chief-orchestrating-copy.json"), JSON.stringify({
+        version: 4, mode: "active", watchedPrs: [], pendingPrUpdates: [], [field]: "orchestration-elsewhere",
+      }));
+      await assert.rejects(copy.call(BECOME_TOOL), new RegExp(`An ${role} session cannot become the Chief of Staff`));
+    }
+    assert.equal(await readChiefRecord(stateRoot), undefined);
+    assert.equal(existsSync(join(stateRoot, "holder.json")), false);
+  } finally {
+    await copy.shutdown();
+  }
 });
