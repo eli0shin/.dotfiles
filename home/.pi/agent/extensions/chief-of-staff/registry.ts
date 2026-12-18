@@ -1,0 +1,91 @@
+// Which sessions in this Pi process hold which role. Pi loads every extension
+// again for each session, and the Chief of Staff extension and PR Watch each
+// own one half of the roles, so the record lives on globalThis, keyed by
+// session ID. The Chief extension sets the Chief role; PR Watch sets the
+// orchestration roles. Each reads the other's to keep the roles apart.
+
+// "held": this process holds the Chief role. "standby": this session owns the
+// role but another live Pi process holds it, such as the copy it was resumed from.
+export type ChiefRole = "held" | "standby";
+export type CoordinationRole = "orchestrator" | "worker";
+
+type Registry = {
+  chief: Map<string, ChiefRole>;
+  coordination: Map<string, CoordinationRole>;
+  listeners: Set<(sessionId: string) => void>;
+  // Tokens of the Chief role holders in this process, live until they release.
+  holderTokens: Set<string>;
+  // Rereads a session's Chief role from the record, per session.
+  refreshers: Map<string, () => Promise<void>>;
+};
+
+const REGISTRY = Symbol.for("dotfiles.chief-of-staff.registry");
+
+// The record outlives a /reload, which can load a newer version of this
+// file, so every field is filled in on its own.
+function registry(): Registry {
+  const globals = globalThis as typeof globalThis & { [REGISTRY]?: Partial<Registry> };
+  const record = (globals[REGISTRY] ??= {});
+  record.chief ??= new Map();
+  record.coordination ??= new Map();
+  record.listeners ??= new Set();
+  record.holderTokens ??= new Set();
+  record.refreshers ??= new Map();
+  return record as Registry;
+}
+
+function notify(sessionId: string): void {
+  for (const listener of [...registry().listeners]) listener(sessionId);
+}
+
+// The session's Chief of Staff role in this process, if it owns the role.
+export function chiefRole(sessionId: string | undefined): ChiefRole | undefined {
+  return sessionId ? registry().chief.get(sessionId) : undefined;
+}
+
+export function setChiefRole(sessionId: string, role: ChiefRole | undefined): void {
+  const chief = registry().chief;
+  if (chief.get(sessionId) === role) return;
+  if (role) chief.set(sessionId, role);
+  else chief.delete(sessionId);
+  notify(sessionId);
+}
+
+// The session's orchestration role in this process, as PR Watch resolved it.
+export function coordinationRole(sessionId: string | undefined): CoordinationRole | undefined {
+  return sessionId ? registry().coordination.get(sessionId) : undefined;
+}
+
+export function setCoordinationRole(sessionId: string, role: CoordinationRole | undefined): void {
+  const coordination = registry().coordination;
+  if (coordination.get(sessionId) === role) return;
+  if (role) coordination.set(sessionId, role);
+  else coordination.delete(sessionId);
+  notify(sessionId);
+}
+
+// Calls listener with the session ID whenever either role of a session
+// changes. Returns the unsubscribe function; call it on session shutdown.
+export function onRoleChange(listener: (sessionId: string) => void): () => void {
+  registry().listeners.add(listener);
+  return () => registry().listeners.delete(listener);
+}
+
+export function chiefHolderTokens(): Set<string> {
+  return registry().holderTokens;
+}
+
+// The Chief extension instance running a session registers how to reread its
+// role. Another Pi process running a copy of the session can take the role
+// up at any time, so PR Watch rereads it before an action that would give the
+// session a role or a watch, rather than wait for the periodic check.
+export function setChiefRefresher(sessionId: string, refresh: (() => Promise<void>) | undefined): void {
+  const refreshers = registry().refreshers;
+  if (refresh) refreshers.set(sessionId, refresh);
+  else refreshers.delete(sessionId);
+}
+
+export async function refreshChiefRole(sessionId: string | undefined): Promise<void> {
+  const refresh = sessionId ? registry().refreshers.get(sessionId) : undefined;
+  await refresh?.().catch(() => undefined);
+}

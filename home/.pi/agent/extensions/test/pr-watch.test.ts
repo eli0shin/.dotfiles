@@ -11,6 +11,9 @@ import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
+import { chiefRole, coordinationRole, setChiefRole } from "../chief-of-staff/registry.ts";
+import chiefOfStaff from "../chief-of-staff/index.ts";
+import { CHIEF_OF_STAFF_ADDRESS } from "../chief-of-staff/role.ts";
 
 import prWatch, {
   claimRoleFile,
@@ -2505,6 +2508,279 @@ test("orchestrate refuses to promote a worker session", async () => {
     await assert.rejects(harness.callTool("orchestrate"), /worker session cannot become an orchestrator/);
     assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
   });
+});
+
+test("the Chief of Staff watches no PR or SHA and has no orchestrate or watch tools", async () => {
+  const harness = createHarness({ sessionId: "chief-pr-watch" });
+  setChiefRole("chief-pr-watch", "held");
+  try {
+    await harness.startSession();
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), false, name);
+    assert.equal(harness.activeTools().includes("ask_user"), true);
+    await assert.rejects(harness.callTool("orchestrate"), /Chief of Staff does not orchestrate/);
+    await assert.rejects(harness.callTool("watch_pr", "105"), /Chief of Staff watches no PRs/);
+    await assert.rejects(harness.callTool("unwatch_pr", "105"), /Chief of Staff watches no PRs/);
+    await harness.runCommand("pr-watch", "add 105");
+    assert.match(harness.notifications.at(-1) ?? "", /Chief of Staff watches no PRs/);
+
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    await harness.handlers.get("before_agent_start")?.(event, harness.ctx);
+    assert.match(event.systemPromptOptions.sections.pr_watch ?? "", /watches no PR or commit for the Chief of Staff/);
+    assert.doesNotMatch(event.systemPromptOptions.sections.pr_watch ?? "", /watch_pr|after supported PR commands/);
+
+    await harness.push();
+    await harness.activate(104);
+    await harness.merge();
+    harness.setCurrentBranch("main");
+    await runBash(harness, "git push origin main", "old-sha..tip-sha  main -> main\n");
+    await harness.rerun();
+    await harness.runCommand("pr-watch", "on");
+    await harness.runCommand("pr-watch", "reset");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs ?? [], []);
+    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+    assert.equal(harness.execCalls.some(({ command, args }) => command === "ghp" && args[0] === "branch-tip"), false);
+    assert.deepEqual(harness.sentMessages, []);
+  } finally {
+    setChiefRole("chief-pr-watch", undefined);
+    await harness.shutdown();
+  }
+});
+
+test("becoming the Chief of Staff drops every watch and buffered update, and leaving it restores ordinary watching", async () => {
+  const harness = createHarness({ sessionId: "chief-promoted" });
+  try {
+    await harness.startSession();
+    assert.equal(coordinationRole("chief-promoted"), undefined);
+    await harness.push();
+    assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+    await harness.activate(104);
+    await harness.callTool("watch_pr", "105");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104, 105]);
+    // Feedback that arrives while the agent runs waits for it to settle.
+    await harness.startAgent();
+    harness.issueComments.set(104, [{ id: 81, user: { login: "reviewer", type: "User" } }]);
+    harness.issueComments.set(105, [{ id: 82, user: { login: "reviewer", type: "User" } }]);
+    await harness.runPoll();
+    assert.equal(harness.savedStates.at(-1)?.pendingPrUpdates.length, 2);
+
+    setChiefRole("chief-promoted", "held");
+    const chiefState = harness.savedStates.at(-1);
+    assert.deepEqual(chiefState?.watchedPrs, []);
+    assert.deepEqual(chiefState?.pendingPrUpdates, []);
+    assert.equal(chiefState?.pendingDelivery, undefined);
+    assert.equal(chiefState?.watchedSha, undefined);
+    assert.deepEqual(chiefState?.prOverrides ?? {}, {});
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), false, name);
+
+    // Nothing buffered or newly posted reaches the Chief.
+    harness.issueComments.set(105, [...harness.issueComments.get(105)!, { id: 83, user: { login: "reviewer", type: "User" } }]);
+    await harness.settleAgent();
+    await harness.runPoll();
+    assert.deepEqual(harness.sentMessages, []);
+
+    // A resumed Chief does not bring the watches back either.
+    await harness.shutdown();
+    await harness.startSession("resume");
+    await harness.runPoll();
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs, []);
+    assert.deepEqual(harness.sentMessages, []);
+
+    setChiefRole("chief-promoted", undefined);
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), true, name);
+    await harness.push();
+    assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+    await harness.callTool("watch_pr", "105");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
+  } finally {
+    setChiefRole("chief-promoted", undefined);
+    await harness.shutdown();
+  }
+});
+
+// The Chief of Staff extension for the harness's session, in the same
+// process, with its role record in an isolated directory and the harness's
+// checkout as the Workbench.
+function chiefExtension(harness: ReturnType<typeof createHarness>) {
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>();
+  let tools: string[] = [];
+  chiefOfStaff({
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers.set(name, handler),
+    registerTool: (tool: any) => tools.push(tool.name),
+    getActiveTools: () => [...tools],
+    setActiveTools: (names: string[]) => { tools = [...names]; },
+  } as any);
+  return {
+    start: () => handlers.get("session_start")?.({ reason: "startup" }, harness.ctx),
+    shutdown: () => handlers.get("session_shutdown")?.({ reason: "quit" }, harness.ctx),
+  };
+}
+
+async function withChiefState<T>(action: (root: string) => Promise<T>): Promise<T> {
+  const names = ["PI_CHIEF_OF_STAFF_STATE_DIR", "PI_CHIEF_OF_STAFF_WORKBENCH"];
+  const saved = names.map((name) => process.env[name]);
+  const root = tempDir("chief-state-");
+  process.env.PI_CHIEF_OF_STAFF_STATE_DIR = root;
+  process.env.PI_CHIEF_OF_STAFF_WORKBENCH = "/work/repos";
+  try {
+    return await action(root);
+  } finally {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+  }
+}
+
+// Another Pi process running a copy of the session took the Chief role up.
+async function anotherProcessTookTheRole(root: string, sessionId: string): Promise<void> {
+  const tenure = { sessionId, sessionFile: `/sessions/${sessionId}.jsonl`, since: 1 };
+  await writeFile(join(root, "owner.json"), JSON.stringify({ version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: tenure, predecessors: [] }));
+  await writeFile(join(root, "holder.json"), JSON.stringify({ version: 1, pid: process.ppid, token: "other-process", sessionId, claimedAt: 1 }));
+}
+
+for (const action of ["orchestrate", "watch_pr", "push"] as const) {
+  test(`a copy whose session another process made the Chief rereads the role before ${action}, before any periodic check`, async () => {
+    await withChiefState(async (root) => {
+      const sessionId = `chief-copy-${action}`;
+      const harness = createHarness({ sessionId });
+      const chief = chiefExtension(harness);
+      const home = tempDir("pr-watch-home-");
+      await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+      await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+      const savedHome = process.env.HOME;
+      process.env.HOME = home;
+      try {
+        await chief.start();
+        await harness.startSession();
+        await harness.callTool("watch_pr", "104");
+        assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104]);
+
+        await anotherProcessTookTheRole(root, sessionId);
+        if (action === "orchestrate") {
+          await assert.rejects(harness.callTool("orchestrate"), /Chief of Staff does not orchestrate/);
+          assert.equal(harness.savedStates.at(-1)?.orchestrationSessionId, undefined);
+          assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
+        } else if (action === "watch_pr") {
+          await assert.rejects(harness.callTool("watch_pr", "105"), /Chief of Staff watches no PRs/);
+        } else {
+          await harness.push();
+        }
+        assert.equal(chiefRole(sessionId), "standby");
+        assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs, []);
+        assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+        for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), false, name);
+      } finally {
+        process.env.HOME = savedHome;
+        delete process.env.PI_ORCHESTRATION_SESSION_ID;
+        await harness.shutdown();
+        await chief.shutdown();
+      }
+    });
+  });
+}
+
+test("a session outside the Workbench keeps ordinary watching and orchestration, though the Chief record names it", async () => {
+  await withChiefState(async (root) => {
+    process.env.PI_CHIEF_OF_STAFF_WORKBENCH = tempDir("workbench-elsewhere-");
+    const sessionId = "chief-unrelated-session";
+    await anotherProcessTookTheRole(root, sessionId);
+    const harness = createHarness({ sessionId });
+    const chief = chiefExtension(harness);
+    const home = tempDir("pr-watch-home-");
+    await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+    await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      await chief.start();
+      await harness.startSession();
+      assert.equal(chiefRole(sessionId), undefined);
+      for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), true, name);
+      await harness.push();
+      assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+      await harness.callTool("watch_pr", "104");
+      assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104]);
+      await harness.callTool("orchestrate");
+      assert.match(harness.savedStates.at(-1)?.orchestrationSessionId ?? "", /^[0-9a-f-]{36}$/);
+      assert.equal(chiefRole(sessionId), undefined);
+    } finally {
+      process.env.HOME = savedHome;
+      delete process.env.PI_ORCHESTRATION_SESSION_ID;
+      await harness.shutdown();
+      await chief.shutdown();
+    }
+  });
+});
+
+for (const order of ["Chief of Staff first", "PR Watch first"] as const) {
+  test(`a saved orchestrator keeps its watches and opt-ins when the session is also the recorded Chief, ${order}`, async () => {
+    await withChiefState(async (root) => {
+      const sessionId = `chief-saved-orchestrator-${order.startsWith("Chief") ? "chief" : "pr-watch"}`;
+      const stateRoot = tempDir("pr-watch-test-");
+      const pr = { repo: "eli0shin/repos", number: 105, url: pr105Url, branch: "second-feature", headSha: "abc105", authorLogin: "eli0shin" };
+      const saved = {
+        version: 4, mode: "active", watchedPrs: [{ pr, seenActivityIds: [] }], pendingPrUpdates: [], pendingWorkerSettlements: [],
+        recentGhOutputs: [], orchestrationSessionId: "orchestration-saved", prOverrides: { "eli0shin/repos#105": "watch" },
+      };
+      await mkdir(join(stateRoot, ".sessions"), { recursive: true });
+      await writeFile(sessionStatePath(stateRoot, sessionId), JSON.stringify(saved));
+      // A stale record, such as one a copy of the session wrote.
+      const tenure = { sessionId, sessionFile: `/sessions/${sessionId}.jsonl`, since: 1 };
+      await writeFile(join(root, "owner.json"), JSON.stringify({ version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: tenure, predecessors: [] }));
+
+      const harness = createHarness({ sessionId, stateRoot });
+      const chief = chiefExtension(harness);
+      try {
+        if (order === "Chief of Staff first") {
+          await chief.start();
+          await harness.startSession();
+        } else {
+          await harness.startSession();
+          await chief.start();
+        }
+        const state = harness.savedStates.at(-1);
+        assert.equal(state?.orchestrationSessionId, "orchestration-saved");
+        assert.deepEqual(state?.prOverrides, { "eli0shin/repos#105": "watch" });
+        assert.deepEqual(state?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
+        assert.equal(coordinationRole(sessionId), "orchestrator");
+        assert.equal(harness.activeTools().includes("stop_orchestrating"), true);
+        // The Chief role lets go: no prompt, and the holder file is gone.
+        const deadline = Date.now() + 5_000;
+        while (chiefRole(sessionId) !== undefined || existsSync(join(root, "holder.json"))) {
+          assert.ok(Date.now() < deadline, "the Chief role was never let go");
+          await new Promise((done) => setTimeout(done, 5));
+        }
+      } finally {
+        await harness.shutdown();
+        await chief.shutdown();
+        delete process.env.PI_ORCHESTRATION_SESSION_ID;
+      }
+    });
+  });
+}
+
+test("PR Watch publishes the orchestration role that keeps a session from becoming the Chief of Staff", async () => {
+  const harness = createHarness({ sessionId: "chief-orchestration-role" });
+  const home = tempDir("pr-watch-home-");
+  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+  const savedHome = process.env.HOME;
+  const savedId = process.env.PI_ORCHESTRATION_SESSION_ID;
+  process.env.HOME = home;
+  try {
+    await harness.startSession();
+    await harness.callTool("orchestrate");
+    assert.equal(coordinationRole("chief-orchestration-role"), "orchestrator");
+    await harness.callTool("stop_orchestrating");
+    assert.equal(coordinationRole("chief-orchestration-role"), undefined);
+    await harness.callTool("orchestrate");
+  } finally {
+    await harness.shutdown();
+    process.env.HOME = savedHome;
+    if (savedId === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
+    else process.env.PI_ORCHESTRATION_SESSION_ID = savedId;
+  }
+  assert.equal(coordinationRole("chief-orchestration-role"), undefined);
 });
 
 test("only the coordination tools that fit the session role are declared to the model", async () => {
@@ -6466,6 +6742,40 @@ test("an ordinary session asks in its own store and gets each answer as an orche
     assert.equal(solo.sentMessages.length, 2);
     assert.match(solo.sentMessages[1]!, /^<user-answer>[\s\S]*Question: Drop the legacy endpoint\?\n\nAnswer:\nYes\.\n<\/user-answer>/);
     assert.deepEqual(solo.sentMessageOptions[1], { triggerTurn: true, deliverAs: "steer" });
+  });
+});
+
+test("the Chief of Staff still asks the user and gets each answer, which stays on record, with no PR updates", async () => {
+  await withOrdinary(async (solo) => {
+    await solo.activate(104);
+    await solo.startAgent();
+    solo.issueComments.set(104, [{ id: 91, user: { login: "reviewer", type: "User" } }]);
+    await solo.runPoll();
+    assert.equal(solo.savedStates.at(-1)?.pendingPrUpdates.length, 1);
+
+    setChiefRole("solo-session", "held");
+    try {
+      solo.setIdle(true);
+      await solo.settleAgent();
+      assert.deepEqual(solo.sentMessages, []);
+      assert.deepEqual((await solo.askUser("Ship the draft map?")).details, { id: "q1" });
+      const answerFile = await answerIn(solo, SOLO_STORE, "q1", "Yes, after one more read.");
+      const before = Date.now();
+      await solo.runInboxPoll();
+      assert.equal(solo.sentMessages.length, 1);
+      assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Answer:\nYes, after one more read\.\n<\/user-answer>/);
+      assert.doesNotMatch(solo.sentMessages[0]!, /issue-comment|#104/);
+      assert.equal((await readQuestionIn(solo, SOLO_STORE, "q1")).state, "answered");
+      await assertAnswerKept(answerFile, "Yes, after one more read.", before);
+
+      assert.deepEqual((await solo.askUser("Route it to the existing owner?")).details, { id: "q2" });
+      await solo.withdrawQuestion("q2", "The owner picked it up.");
+      const withdrawn = await readQuestionIn(solo, SOLO_STORE, "q2");
+      assert.deepEqual([withdrawn.state, withdrawn.reason], ["withdrawn", "The owner picked it up."]);
+      assert.ok(withdrawn.withdrawn_ms);
+    } finally {
+      setChiefRole("solo-session", undefined);
+    }
   });
 });
 
