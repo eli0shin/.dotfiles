@@ -178,6 +178,7 @@ test("only Workbench sessions with a saved session are offered the role", async 
     assert.deepEqual(nested.activeTools(), [BECOME_TOOL]);
 
     await unsaved.start();
+    assert.deepEqual(unsaved.activeTools(), []);
     await assert.rejects(unsaved.call(BECOME_TOOL), /needs a saved Pi session/);
     assert.equal(await readChiefRecord(stateRoot), undefined);
     assert.equal(existsSync(join(stateRoot, "holder.json")), false);

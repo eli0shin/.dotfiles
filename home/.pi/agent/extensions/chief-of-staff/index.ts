@@ -86,11 +86,11 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
   }
 
   // The Chief tools that fit this session: give the role up while holding
-  // it, take it up as an ordinary Workbench session, neither otherwise.
+  // it, take it up as an ordinary saved Workbench session, neither otherwise.
   function syncTools(ctx: ExtensionContext): void {
-    const visible = role === "held"
-      ? [STOP_TOOL]
-      : !role && !coordinationRole(sessionId) && inWorkbench(ctx.cwd) ? [BECOME_TOOL] : [];
+    const canBecome = !role && !coordinationRole(sessionId) && inWorkbench(ctx.cwd) &&
+      Boolean(ctx.sessionManager.getSessionFile());
+    const visible = role === "held" ? [STOP_TOOL] : canBecome ? [BECOME_TOOL] : [];
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !CHIEF_TOOLS.includes(name)), ...visible];
     if (CHIEF_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
