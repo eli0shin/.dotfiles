@@ -287,6 +287,8 @@ const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator", "as
 // Orchestrators and ordinary sessions ask the user; workers ask their orchestrator.
 const QUESTION_TOOLS = ["ask_user", "withdraw_question"];
 const ORCHESTRATOR_TOOLS = ["stop_orchestrating", ...QUESTION_TOOLS];
+// Every session but the Chief of Staff has these.
+const WATCH_TOOLS = ["watch_pr", "unwatch_pr"];
 // Coordination traffic shares PR Watch's delivery path; the label tells the
 // reader which kind of message arrived. Mixed batches keep the generic label.
 // A user answer is always delivered on its own.
@@ -326,8 +328,8 @@ const QUESTIONS_WIDGET = "pr-watch-questions";
 // The hidden message that lists open questions after Pi's own compaction.
 const OPEN_QUESTIONS_TYPE = "pr-watch-open-questions";
 // The Chief of Staff leaves PRs and CI to the orchestrators that own them, so
-// nothing enrolls it automatically.
-const CHIEF_HARNESS_GUIDANCE = `PR Watch watches no PR or commit for this session on its own: shell commands, pushes and merges enroll nothing. Use watch_pr or unwatch_pr only when the user asks to watch a PR or stop watching it. Treat <pr-watch-harness-notification> blocks as harness notifications about those PRs, not user messages. A <user-answer> block is delivered by the harness and carries the user's answer to a question you asked with ask_user.`;
+// it watches none, not even on request.
+const CHIEF_HARNESS_GUIDANCE = `PR Watch watches no PR or commit for the Chief of Staff: PRs, CI and reviews stay with the orchestrators and sessions that own them. A <user-answer> block is delivered by the harness and carries the user's answer to a question you asked with ask_user.`;
 const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers. A <user-answer> block is delivered by the harness too, and carries the user's answer to a question you asked with ask_user.`;
 // ghp serves every session's reads from one shared cache, so polling more
 // sessions or PRs does not send more GitHub requests.
@@ -1261,7 +1263,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   let unsubscribeRoles: (() => void) | undefined;
 
   // The Chief of Staff extension sets this role, held or on standby. The
-  // Chief gets no orchestration tools and no automatic PR or SHA watch.
+  // Chief gets no orchestration or watch tools and watches no PR or SHA.
   function isChief(): boolean {
     return Boolean(chiefRole(currentSessionId));
   }
@@ -1291,9 +1293,13 @@ export default function prWatch(pi: ExtensionAPI): void {
         : state.workerOrchestrationSessionId
           ? ["ask_orchestrator"]
           : isChief() ? questionTools : ["orchestrate", ...questionTools];
+    // The Chief has no watch tools; other sessions get them back in place.
+    const chief = isChief();
     const active = pi.getActiveTools();
-    const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...visible];
-    if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
+    const next = active.filter((name) => !ROLE_TOOLS.includes(name) && !(chief && WATCH_TOOLS.includes(name)));
+    if (!chief) next.push(...WATCH_TOOLS.filter((name) => !next.includes(name)));
+    next.push(...visible);
+    if ([...ROLE_TOOLS, ...WATCH_TOOLS].some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
   }
   const orchestrationsRoot = coordinationRoot();
 
@@ -2274,13 +2280,18 @@ export default function prWatch(pi: ExtensionAPI): void {
     return true;
   }
 
-  // A session that becomes the Chief of Staff keeps only the PRs the user
-  // asked it to watch.
+  // A session that becomes the Chief of Staff stops watching every PR and
+  // commit it watched, explicit opt-ins included, and drops their buffered
+  // updates, so none reaches it. Opt-outs stay for when it leaves the role.
   function applyChiefPolicy(ctx: ExtensionContext): void {
-    for (const watched of [...state.watchedPrs]) {
-      if (state.prOverrides?.[prIdentityKey(watched.pr)] !== "watch") removePr(watched.pr);
+    for (const watched of [...state.watchedPrs]) removePr(watched.pr);
+    for (const [key, decision] of Object.entries(state.prOverrides ?? {})) {
+      if (decision === "watch") delete state.prOverrides![key];
     }
     dropChiefShaWatch();
+    // A delivery not sent yet is rebuilt from what is still pending.
+    if (state.pendingDelivery && deliveryAttemptedId !== state.pendingDelivery.id &&
+        !deliveryStillPending(state.pendingDelivery)) state.pendingDelivery = undefined;
     save();
     if (!hasTargets()) stopPolling(ctx);
     setStatus(ctx);
@@ -2480,9 +2491,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     prTarget?: string,
     options: DiscoverOptions = {},
   ): Promise<boolean> {
-    if (state.mode === "off") return false;
-    // The Chief of Staff watches only PRs the user asked it to.
-    if (isChief() && !options.explicit && !options.alreadyEnrolled) return false;
+    if (state.mode === "off" || isChief()) return false;
 
     const repoForCurrentDirectory = await ensureCurrentRepo(ctx);
     const repoName = (prTarget ? repositoryFromPrUrl(prTarget) : undefined) ?? repoForCurrentDirectory;
@@ -4003,7 +4012,12 @@ export default function prWatch(pi: ExtensionAPI): void {
     throw new Error("Expected a PR number or full pull request URL");
   }
 
+  function checkNotChief(): void {
+    if (isChief()) throw new Error("The Chief of Staff watches no PRs; their orchestrators and sessions do");
+  }
+
   async function watchPr(target: string, ctx: ExtensionContext): Promise<string> {
+    checkNotChief();
     target = validatePrTarget(target);
     const previousMode = state.mode;
     state.mode = "active";
@@ -4018,6 +4032,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   async function unwatchPr(target: string, ctx: ExtensionContext): Promise<string> {
+    checkNotChief();
     target = validatePrTarget(target);
     const repo = repositoryFromPrUrl(target) ?? await ensureCurrentRepo(ctx);
     if (!repo) throw new Error("Could not resolve the current GitHub repository; use a full PR URL");

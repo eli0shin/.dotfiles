@@ -2508,19 +2508,23 @@ test("orchestrate refuses to promote a worker session", async () => {
   });
 });
 
-test("the Chief of Staff gets no orchestrate tool and no automatic PR or SHA watch", async () => {
+test("the Chief of Staff watches no PR or SHA and has no orchestrate or watch tools", async () => {
   const harness = createHarness({ sessionId: "chief-pr-watch" });
   setChiefRole("chief-pr-watch", "held");
   try {
     await harness.startSession();
-    assert.equal(harness.activeTools().includes("orchestrate"), false);
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), false, name);
     assert.equal(harness.activeTools().includes("ask_user"), true);
     await assert.rejects(harness.callTool("orchestrate"), /Chief of Staff does not orchestrate/);
+    await assert.rejects(harness.callTool("watch_pr", "105"), /Chief of Staff watches no PRs/);
+    await assert.rejects(harness.callTool("unwatch_pr", "105"), /Chief of Staff watches no PRs/);
+    await harness.runCommand("pr-watch", "add 105");
+    assert.match(harness.notifications.at(-1) ?? "", /Chief of Staff watches no PRs/);
 
     const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
     await harness.handlers.get("before_agent_start")?.(event, harness.ctx);
-    assert.match(event.systemPromptOptions.sections.pr_watch ?? "", /pushes and merges enroll nothing/);
-    assert.doesNotMatch(event.systemPromptOptions.sections.pr_watch ?? "", /after supported PR commands/);
+    assert.match(event.systemPromptOptions.sections.pr_watch ?? "", /watches no PR or commit for the Chief of Staff/);
+    assert.doesNotMatch(event.systemPromptOptions.sections.pr_watch ?? "", /watch_pr|after supported PR commands/);
 
     await harness.push();
     await harness.activate(104);
@@ -2528,26 +2532,19 @@ test("the Chief of Staff gets no orchestrate tool and no automatic PR or SHA wat
     harness.setCurrentBranch("main");
     await runBash(harness, "git push origin main", "old-sha..tip-sha  main -> main\n");
     await harness.rerun();
+    await harness.runCommand("pr-watch", "on");
+    await harness.runCommand("pr-watch", "reset");
     assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs ?? [], []);
     assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
     assert.equal(harness.execCalls.some(({ command, args }) => command === "ghp" && args[0] === "branch-tip"), false);
-
-    // The user can still ask it to watch a PR; its merge starts no SHA watch.
-    harness.setCurrentBranch("local-feature");
-    await harness.callTool("watch_pr", "105");
-    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
-    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
-    mergePr(harness, 105, "merge-105");
-    await harness.runPoll();
-    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs, []);
-    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+    assert.deepEqual(harness.sentMessages, []);
   } finally {
     setChiefRole("chief-pr-watch", undefined);
     await harness.shutdown();
   }
 });
 
-test("becoming the Chief of Staff keeps only explicitly watched PRs, and leaving it restores ordinary watching", async () => {
+test("becoming the Chief of Staff drops every watch and buffered update, and leaving it restores ordinary watching", async () => {
   const harness = createHarness({ sessionId: "chief-promoted" });
   try {
     await harness.startSession();
@@ -2557,17 +2554,41 @@ test("becoming the Chief of Staff keeps only explicitly watched PRs, and leaving
     await harness.activate(104);
     await harness.callTool("watch_pr", "105");
     assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104, 105]);
+    // Feedback that arrives while the agent runs waits for it to settle.
+    await harness.startAgent();
+    harness.issueComments.set(104, [{ id: 81, user: { login: "reviewer", type: "User" } }]);
+    harness.issueComments.set(105, [{ id: 82, user: { login: "reviewer", type: "User" } }]);
+    await harness.runPoll();
+    assert.equal(harness.savedStates.at(-1)?.pendingPrUpdates.length, 2);
 
     setChiefRole("chief-promoted", "held");
-    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
-    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
-    assert.equal(harness.activeTools().includes("orchestrate"), false);
+    const chiefState = harness.savedStates.at(-1);
+    assert.deepEqual(chiefState?.watchedPrs, []);
+    assert.deepEqual(chiefState?.pendingPrUpdates, []);
+    assert.equal(chiefState?.pendingDelivery, undefined);
+    assert.equal(chiefState?.watchedSha, undefined);
+    assert.deepEqual(chiefState?.prOverrides ?? {}, {});
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), false, name);
+
+    // Nothing buffered or newly posted reaches the Chief.
+    harness.issueComments.set(105, [...harness.issueComments.get(105)!, { id: 83, user: { login: "reviewer", type: "User" } }]);
+    await harness.settleAgent();
+    await harness.runPoll();
+    assert.deepEqual(harness.sentMessages, []);
+
+    // A resumed Chief does not bring the watches back either.
+    await harness.shutdown();
+    await harness.startSession("resume");
+    await harness.runPoll();
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs, []);
+    assert.deepEqual(harness.sentMessages, []);
 
     setChiefRole("chief-promoted", undefined);
-    assert.equal(harness.activeTools().includes("orchestrate"), true);
-    await harness.callTool("unwatch_pr", "105");
+    for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), true, name);
     await harness.push();
     assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+    await harness.callTool("watch_pr", "105");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
   } finally {
     setChiefRole("chief-promoted", undefined);
     await harness.shutdown();
