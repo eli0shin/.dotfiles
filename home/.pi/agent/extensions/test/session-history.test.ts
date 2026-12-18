@@ -297,7 +297,7 @@ test("a checkpoint on a discarded branch covers only what the paths share", asyn
     session.branch(shared);
     user(session, "plan X");
     const coveredX = assistant(session, "recorded X");
-    mock.timers.tick(1000);
+    // Same millisecond as the checkpoint: file order, not the clock, shows this came later.
     session.branch(side);
     user(session, "back to the side idea, forget X");
 

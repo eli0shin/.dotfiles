@@ -668,13 +668,16 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
       if (checkpoint?.status === "not-found" && state.limitReached) checkpoint.status = "not-reached";
     }
     if (checkpoint) {
-      // Items newer than the covered point: later when the checkpoint is on the path, else by time when one is known.
-      const orderMs = checkpoint.status === "discarded" ? Date.parse(checkpoint.ref!.timestamp) : checkpointMs;
+      // Items not covered: later when the checkpoint is on the path. For one on a discarded branch, the file is
+      // append-only, so an entry further into it was written later. Otherwise only a given time orders them.
       for (const item of collected) {
         if (item.coverage) continue;
         const later =
           checkpoint.status === "found" ||
-          (orderMs !== undefined && item.ref !== undefined && Date.parse(item.ref.timestamp) > orderMs);
+          (item.ref !== undefined &&
+            (checkpoint.status === "discarded"
+              ? item.ref.offset > checkpoint.ref!.offset
+              : checkpointMs !== undefined && Date.parse(item.ref.timestamp) > checkpointMs));
         item.coverage = later ? "after" : "uncovered";
       }
     }
