@@ -6,7 +6,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
@@ -5934,6 +5934,20 @@ async function writeAnswer(harness: ReturnType<typeof createHarness>, id: string
   return path;
 }
 
+// The record that an answer's delivery reached the transcript, beside the
+// answer file, which stays.
+async function readDelivered(answerFile: string): Promise<any> {
+  return JSON.parse(await readFile(join(dirname(dirname(answerFile)), "delivered", basename(answerFile)), "utf8"));
+}
+
+async function assertAnswerKept(answerFile: string, answer: string, deliveredAfter: number): Promise<void> {
+  assert.equal(JSON.parse(await readFile(answerFile, "utf8")).answer, answer);
+  const delivered = await readDelivered(answerFile);
+  assert.deepEqual(Object.keys(delivered).sort(), ["delivered_ms", "id"]);
+  assert.equal(delivered.id, basename(answerFile, ".json"));
+  assert.ok(delivered.delivered_ms >= deliveredAfter && delivered.delivered_ms <= Date.now());
+}
+
 const withoutMarker = (message: string) => message.replace(/\n\n<!-- pr-watch-(?:delivery|steer):[^>]+ -->$/, "");
 
 test("ask_user and withdraw_question are declared to orchestrators and ordinary sessions, never workers, with the agreed schemas", async () => {
@@ -6030,12 +6044,14 @@ test("question ids continue after the store's highest id, also across restarts",
 test("withdraw_question withdraws an open question with its reason and refuses any other", async () => {
   await withOrchestrator(async (parent) => {
     await parent.askUser("Ship the fix behind a flag?");
+    const before = Date.now();
     const result = await parent.withdrawQuestion(" q1 ", "  The worker found the flag already exists.  ");
     assert.deepEqual(result.content, [{ type: "text", text: "Withdrew q1." }]);
     assert.deepEqual(result.details, { id: "q1" });
     const stored = await readStoredQuestion(parent, "q1");
     assert.equal(stored.state, "withdrawn");
     assert.equal(stored.reason, "The worker found the flag already exists.");
+    assert.ok(stored.withdrawn_ms >= before && stored.withdrawn_ms <= Date.now());
 
     await assert.rejects(parent.withdrawQuestion("q1"), { message: "q1 is not an open question" });
     await assert.rejects(parent.withdrawQuestion("q9"), { message: "q9 is not an open question" });
@@ -6067,6 +6083,7 @@ test("an answer wakes an idle orchestrator with the exact <user-answer> message"
   await withOrchestrator(async (parent) => {
     await parent.askUser("Ship the fix behind a flag?", "## Worker report\nCI fails on main.\n\nI recommend a flag.");
     const answerFile = await writeAnswer(parent, "q1", "  Yes, but remove the flag next sprint.  ");
+    const before = Date.now();
     await parent.runInboxPoll();
 
     assert.equal(parent.sentMessages.length, 1);
@@ -6088,8 +6105,9 @@ test("an answer wakes an idle orchestrator with the exact <user-answer> message"
       label: "user-answer", question: { id: "q1", question: "Ship the fix behind a flag?" },
     });
     assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
-    // The delivery reached the transcript on disk, so the answer file goes.
-    await assert.rejects(stat(answerFile), { code: "ENOENT" });
+    // The delivery reached the transcript on disk, so it is recorded; the
+    // answer file stays as the question's history.
+    await assertAnswerKept(answerFile, "  Yes, but remove the flag next sprint.  ", before);
     assert.deepEqual(parent.savedStates.at(-1)?.pendingMessages, []);
     await parent.runInboxPoll();
     assert.equal(parent.sentMessages.length, 1);
@@ -6149,24 +6167,40 @@ test("an idle orchestrator gets a waiting answer alone first, then the rest afte
 
 test("an answer is delivered once even across a restart before its delivery reached the transcript", async () => {
   const stateRoot = tempDir("answer-restart-");
+  let answerFile = "";
   await withOrchestrator(async (parent) => {
     await parent.askUser("Which way?");
     parent.setMessageDelivery(false);
-    const answerFile = await writeAnswer(parent, "q1", "The left way.");
+    answerFile = await writeAnswer(parent, "q1", "The left way.");
     await parent.runInboxPoll();
     assert.equal(parent.sentMessages.length, 1);
     assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
-    // Never acknowledged: the file stays for the next session.
+    // Never acknowledged: the answer stays pending for the next session.
     assert.ok((await stat(answerFile)).isFile());
+    await assert.rejects(stat(join(questionsDirectory(parent), "delivered")), { code: "ENOENT" });
   }, { stateRoot });
   // A new session of the orchestration, without the first one's state.
   await rm(join(stateRoot, "session-123", "holders", "owner.json"));
+  const before = Date.now();
   await withOrchestrator(async (parent) => {
     assert.equal(parent.sentMessages.length, 1);
     assert.match(parent.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Which way\?[\s\S]*The left way\./);
     await parent.runInboxPoll();
     assert.equal(parent.sentMessages.length, 1);
-    assert.deepEqual(await readdir(join(questionsDirectory(parent), "answers")), []);
+    assert.deepEqual(await readdir(join(questionsDirectory(parent), "answers")), ["q1.json"]);
+    await assertAnswerKept(answerFile, "The left way.", before);
+  }, { stateRoot });
+  // Another, also without state: the kept answer was delivered, so it isn't again.
+  await rm(join(stateRoot, "session-123", "holders", "owner.json"));
+  await rm(join(stateRoot, ".sessions"), { recursive: true, force: true });
+  const delivered = await readDelivered(answerFile);
+  await withOrchestrator(async (parent) => {
+    await parent.startAgent();
+    await parent.runInboxPoll();
+    assert.deepEqual(parent.sentMessages, []);
+    assert.deepEqual(parent.savedStates.at(-1)?.pendingMessages ?? [], []);
+    assert.equal((await readStoredQuestion(parent, "q1")).state, "answered");
+    assert.deepEqual(await readDelivered(answerFile), delivered);
   }, { stateRoot });
 });
 
@@ -6174,14 +6208,33 @@ test("an answer that raced a withdrawal still reaches the orchestrator", async (
   await withOrchestrator(async (parent) => {
     await parent.askUser("Which way?");
     await parent.withdrawQuestion("q1", "The worker found the way.");
-    await writeAnswer(parent, "q1", "Right, as I wrote before the withdrawal.");
+    const withdrawn = await readStoredQuestion(parent, "q1");
+    const answerFile = await writeAnswer(parent, "q1", "Right, as I wrote before the withdrawal.");
+    const before = Date.now();
     await parent.runInboxPoll();
     assert.equal(parent.sentMessages.length, 1);
     assert.match(parent.sentMessages[0]!, /Right, as I wrote before the withdrawal\./);
-    const stored = await readStoredQuestion(parent, "q1");
-    assert.equal(stored.state, "answered");
-    assert.equal(stored.reason, undefined);
+    // Answered, and the withdrawal it raced stays on record.
+    assert.deepEqual(await readStoredQuestion(parent, "q1"), { ...withdrawn, state: "answered" });
+    assert.equal(withdrawn.reason, "The worker found the way.");
+    assert.ok(Number.isSafeInteger(withdrawn.withdrawn_ms));
+    await assertAnswerKept(answerFile, "Right, as I wrote before the withdrawal.", before);
   });
+});
+
+test("a question answered before answer files were kept stays answered, with nothing to deliver or record", async () => {
+  const stateRoot = tempDir("legacy-answer-");
+  const legacy = { id: "q1", context: "Earlier", question: "Earlier?", asked_ms: 1, state: "answered" };
+  await mkdir(join(stateRoot, "session-123", "questions"), { recursive: true });
+  await writeFile(join(stateRoot, "session-123", "questions", "q1.json"), JSON.stringify(legacy));
+  await withOrchestrator(async (parent) => {
+    await parent.startAgent();
+    await parent.runInboxPoll();
+    assert.deepEqual(parent.sentMessages, []);
+    assert.deepEqual(await readStoredQuestion(parent, "q1"), legacy);
+    assert.deepEqual(await readdir(questionsDirectory(parent)), ["q1.json"]);
+    await assert.rejects(parent.withdrawQuestion("q1"), /q1 was already answered/);
+  }, { stateRoot });
 });
 
 test("an answer without a question, or that does not match its file, is set aside and reported", async () => {
@@ -6296,12 +6349,13 @@ test("a new orchestration in the same session gets its q1 answer, though the las
       const orchestrationId = harness.savedStates.at(-1)?.orchestrationSessionId;
       assert.deepEqual((await harness.askUser(`Question ${round + 1}?`)).details, { id: "q1" });
       const answerFile = await answer(orchestrationId, text);
+      const before = Date.now();
       await harness.runInboxPoll();
       assert.equal(harness.sentMessages.length, round + 1);
       assert.match(harness.sentMessages[round]!, new RegExp(`^<user-answer>[\\s\\S]*Question: Question ${round + 1}\\?[\\s\\S]*${text.replace(/[.']/g, "\\$&")}`));
       const stored = JSON.parse(await readFile(join(harness.stateRoot, encodeURIComponent(orchestrationId), "questions", "q1.json"), "utf8"));
       assert.equal(stored.state, "answered");
-      await assert.rejects(stat(answerFile), { code: "ENOENT" });
+      await assertAnswerKept(answerFile, text, before);
       await harness.callTool("stop_orchestrating");
     }
   } finally {
@@ -6391,6 +6445,7 @@ test("an ordinary session asks in its own store and gets each answer as an orche
 
     // An idle session starts a turn with the answer.
     const answerFile = await answerIn(solo, SOLO_STORE, "q1", "Keep it until the next release.");
+    const before = Date.now();
     await solo.runInboxPoll();
     assert.equal(solo.sentMessages.length, 1);
     assert.equal(withoutMarker(solo.sentMessages[0]!), userAnswerMessage({
@@ -6399,7 +6454,7 @@ test("an ordinary session asks in its own store and gets each answer as an orche
     assert.deepEqual(solo.sentMessageOptions[0], { triggerTurn: true });
     assert.deepEqual(solo.sentMessageDetails[0], { label: "user-answer", question: { id: "q1", question: "Keep the old flag?" } });
     assert.equal((await readQuestionIn(solo, SOLO_STORE, "q1")).state, "answered");
-    await assert.rejects(stat(answerFile), { code: "ENOENT" });
+    await assertAnswerKept(answerFile, "Keep it until the next release.", before);
     assert.equal(solo.questionsLine(), undefined);
     await assert.rejects(solo.withdrawQuestion("q1"), { message: "q1 was already answered; its answer is in a <user-answer> message" });
 

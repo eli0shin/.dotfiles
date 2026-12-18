@@ -2,20 +2,23 @@
 // sessions on this machine, for Horde's questions popup, which runs it through
 // herdr-core's machine.exec. A question's store is its orchestration ID, or
 // session-<sessionId> for one an ordinary session asked; list gives it as
-// `orchestration`, and get and answer take it first.
+// `orchestration`, and get, answer and history take it.
 //   pi-questions list                 open questions, oldest first
 //   pi-questions get <store> <id>     one question in any state
 //   pi-questions answer <store> <id>  answers it with stdin
+//   pi-questions history [<store>]    every question in any state, with its
+//                                     answer and delivery, oldest first
 // Run by ~/.local/bin/pi-questions with Node, which strips the types.
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
 import {
   answerIds,
   coordinationRoot,
+  currentQuestion,
   isQuestionId,
   orchestrationDirectory,
   readQuestion,
+  readQuestionHistory,
   readQuestions,
+  storeDirectories,
   writeAnswer,
   type Question,
 } from "./store.ts";
@@ -23,6 +26,7 @@ import {
 const USAGE = `usage: pi-questions list
        pi-questions get <store> <id>
        pi-questions answer <store> <id>   (the answer on stdin)
+       pi-questions history [<store>]
 `;
 
 // An expected failure: its message alone goes to stderr, with exit code.
@@ -38,38 +42,16 @@ function idNumber(id: string): number {
   return Number(id.slice(1));
 }
 
-// A question with an answer file waiting for its session's Pi counts as
-// answered: the session marks it so when it picks the answer up.
-function withPendingAnswer(question: Question, pending: ReadonlySet<string>): Question {
-  if (question.state === "answered" || !pending.has(question.id)) return question;
-  const { reason: _reason, ...asked } = question;
-  return { ...asked, state: "answered" };
-}
-
 async function list(root: string): Promise<unknown[]> {
-  let names: string[];
-  try {
-    names = await readdir(root);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
   const open: Array<{ orchestration: string; id: string; question: string; context: string; asked_ms: number }> = [];
-  for (const name of names) {
-    let orchestration: string;
-    try {
-      orchestration = decodeURIComponent(name);
-    } catch {
-      continue;
-    }
+  for (const { store: orchestration, directory } of await storeDirectories(root)) {
     // Another orchestration's unreadable store must not hide the rest.
-    const directory = join(root, name);
-    const [questions, pending] = await Promise.all([
+    const [questions, answered] = await Promise.all([
       readQuestions(directory).catch(() => []),
       answerIds(directory).then((ids) => new Set(ids)).catch(() => new Set<string>()),
     ]);
     for (const question of questions) {
-      if (withPendingAnswer(question, pending).state !== "open") continue;
+      if (question.state !== "open" || answered.has(question.id)) continue;
       const { id, question: line, context, asked_ms } = question;
       open.push({ orchestration, id, question: line, context, asked_ms });
     }
@@ -84,7 +66,7 @@ async function question(root: string, orchestration: string, id: string): Promis
   const directory = orchestrationDirectory(root, orchestration);
   const found = isQuestionId(id) ? await readQuestion(directory, id) : undefined;
   if (!found) throw new Failure(`${id} is not a question in orchestration ${orchestration}`);
-  return withPendingAnswer(found, new Set(await answerIds(directory)));
+  return currentQuestion(found, (await answerIds(directory)).includes(id));
 }
 
 async function answer(root: string, orchestration: string, id: string, text: string, now: number): Promise<void> {
@@ -109,6 +91,9 @@ async function run(args: string[]): Promise<string> {
   const [command, orchestration, id, ...extra] = args;
   if (command === "-h" || command === "--help" || command === "help") return USAGE;
   if (command === "list" && args.length === 1) return `${JSON.stringify(await list(root))}\n`;
+  if (command === "history" && (args.length === 1 || (args.length === 2 && orchestration))) {
+    return `${JSON.stringify(await readQuestionHistory(root, orchestration))}\n`;
+  }
   if ((command === "get" || command === "answer") && orchestration && id && extra.length === 0) {
     if (command === "get") return `${JSON.stringify(await question(root, orchestration, id))}\n`;
     await answer(root, orchestration, id, await readStdin(), Date.now());
