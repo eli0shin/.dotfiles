@@ -216,15 +216,17 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
     sessionId = ctx.sessionManager.getSessionId();
     unsubscribe?.();
     unsubscribe = onRoleChange(onRoleChanged);
-    setChiefRefresher(sessionId, check);
-    // Every saved session checks, so a copy notices another process taking
-    // the role up for its session.
     if (interval) clearInterval(interval);
     interval = undefined;
-    if (ctx.sessionManager.getSessionFile()) {
-      interval = setInterval(() => check().catch(() => undefined), CHECK_INTERVAL_MS);
-    }
     syncTools(ctx);
+    // Only a saved Workbench session can hold the role, and Pi resumes a
+    // session in its own directory, so every copy of the Chief's session runs
+    // there too. Other sessions never read the role's record.
+    if (!ctx.sessionManager.getSessionFile() || !inWorkbench(ctx.cwd)) return;
+    // The check runs whether or not the session has the role, so a copy
+    // notices another Pi process taking the role up for its session.
+    setChiefRefresher(sessionId, check);
+    interval = setInterval(() => check().catch(() => undefined), CHECK_INTERVAL_MS);
     await serialized(async () => {
       try {
         await resume(ctx);

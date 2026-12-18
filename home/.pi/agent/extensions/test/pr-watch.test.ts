@@ -2679,6 +2679,39 @@ for (const action of ["orchestrate", "watch_pr", "push"] as const) {
   });
 }
 
+test("a session outside the Workbench keeps ordinary watching and orchestration, though the Chief record names it", async () => {
+  await withChiefState(async (root) => {
+    process.env.PI_CHIEF_OF_STAFF_WORKBENCH = tempDir("workbench-elsewhere-");
+    const sessionId = "chief-unrelated-session";
+    await anotherProcessTookTheRole(root, sessionId);
+    const harness = createHarness({ sessionId });
+    const chief = chiefExtension(harness);
+    const home = tempDir("pr-watch-home-");
+    await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+    await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      await chief.start();
+      await harness.startSession();
+      assert.equal(chiefRole(sessionId), undefined);
+      for (const name of ["orchestrate", "watch_pr", "unwatch_pr"]) assert.equal(harness.activeTools().includes(name), true, name);
+      await harness.push();
+      assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+      await harness.callTool("watch_pr", "104");
+      assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104]);
+      await harness.callTool("orchestrate");
+      assert.match(harness.savedStates.at(-1)?.orchestrationSessionId ?? "", /^[0-9a-f-]{36}$/);
+      assert.equal(chiefRole(sessionId), undefined);
+    } finally {
+      process.env.HOME = savedHome;
+      delete process.env.PI_ORCHESTRATION_SESSION_ID;
+      await harness.shutdown();
+      await chief.shutdown();
+    }
+  });
+});
+
 for (const order of ["Chief of Staff first", "PR Watch first"] as const) {
   test(`a saved orchestrator keeps its watches and opt-ins when the session is also the recorded Chief, ${order}`, async () => {
     await withChiefState(async (root) => {

@@ -122,6 +122,7 @@ function harness(sessionId: string, options: { cwd?: string; sessionFile?: strin
       assert.ok(tool, `${name} must be registered`);
       return (await tool.execute("call", {}, undefined, undefined, ctx)).content[0].text as string;
     }),
+    hasCheck: () => check !== undefined,
     // The interval that confirms the claim, or retries it on standby.
     tick: async () => {
       assert.ok(check, "the role check interval must be running");
@@ -459,5 +460,32 @@ test("a copy cannot become the Chief once another process's saved state gives th
     assert.equal(existsSync(join(stateRoot, "holder.json")), false);
   } finally {
     await copy.shutdown();
+  }
+});
+
+test("sessions outside the Workbench and unsaved sessions never read the role, even when the record names them", async () => {
+  for (const [sessionId, options] of [
+    ["chief-unrelated", { cwd: join(tempRoot, "other-repo") }],
+    ["chief-unrelated-unsaved", { sessionFile: null }],
+  ] as const) {
+    // A record naming the session, as a stale one or another process would leave.
+    writeRecord({ version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: tenure(sessionId), predecessors: [] });
+    const unrelated = harness(sessionId, options);
+    await unrelated.start("resume");
+    try {
+      assert.equal(unrelated.hasCheck(), false);
+      assert.equal(chiefRole(sessionId), undefined);
+      assert.equal(unrelated.status(), undefined);
+      assert.deepEqual(unrelated.activeTools(), []);
+      assert.deepEqual(await unrelated.sections(), {});
+      // A reread before a PR Watch action does nothing for it either.
+      writeHolder(process.ppid, sessionId);
+      await refreshChiefRole(sessionId);
+      assert.equal(chiefRole(sessionId), undefined);
+      assert.deepEqual(unrelated.notifications, []);
+    } finally {
+      await unrelated.shutdown();
+    }
+    rmSync(join(stateRoot, "holder.json"), { force: true });
   }
 });
