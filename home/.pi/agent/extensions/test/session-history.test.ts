@@ -257,6 +257,18 @@ test("counts dialogue after the checkpoint that is older than the window", async
   assert.ok(dialogue.checkpoint!.omittedTokens >= 1000);
   assert.ok(turns(dialogue).every((turn) => turn.afterCheckpoint));
   assert.match(renderRecentDialogue(dialogue), /10 turn\(s\) after the checkpoint/);
+
+  // A checkpoint from before this session (an earlier holder's entry or time): all of it comes after.
+  for (const checkpoint of [{ entryId: "earlier-session-entry" }, { timestamp: Date.parse(session.getHeader()!.timestamp) - 60_000 }]) {
+    const unmatched = await readRecentDialogue({ sessionFile: fileOf(session), budgetTokens: 200, checkpoint });
+    assert.equal(unmatched.checkpoint?.status, "not-found");
+    assert.equal(unmatched.checkpoint?.by, "entryId" in checkpoint ? "entry" : "time");
+    assert.equal(unmatched.checkpoint?.omittedTurns, 11);
+    assert.ok(turns(unmatched).every((turn) => turn.afterCheckpoint));
+    const rendered = renderRecentDialogue(unmatched);
+    assert.match(rendered, /every turn shown comes after it/);
+    assert.match(rendered, /11 turn\(s\) after the checkpoint are older than this window/);
+  }
 });
 
 test("a checkpoint on a discarded branch means the conversation was rewound past it", async () => {

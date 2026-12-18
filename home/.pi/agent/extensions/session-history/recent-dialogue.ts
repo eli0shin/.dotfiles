@@ -88,6 +88,8 @@ export interface CheckpointResult {
    * `not-reached`: the scan stopped (scan limit) before reaching it.
    */
   status: "found" | "discarded" | "not-found" | "not-reached";
+  /** Whether the caller's checkpoint named an entry or a time. */
+  by: "entry" | "time";
   ref?: SourceRef;
   /** Dialogue after the checkpoint that is older than the recovered window: a gap the caller should know about. */
   omittedTurns: number;
@@ -488,7 +490,9 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
     const checkpointMs =
       checkpointId === undefined && options.checkpoint?.timestamp !== undefined ? toMs(options.checkpoint.timestamp) : undefined;
     const hasCheckpoint = checkpointId !== undefined || (checkpointMs !== undefined && !Number.isNaN(checkpointMs));
-    const checkpoint: CheckpointResult | undefined = hasCheckpoint ? { status: "not-found", omittedTurns: 0, omittedTokens: 0 } : undefined;
+    const checkpoint: CheckpointResult | undefined = hasCheckpoint
+      ? { status: "not-found", by: checkpointId !== undefined ? "entry" : "time", omittedTurns: 0, omittedTokens: 0 }
+      : undefined;
     let checkpointFound = false;
     let checkpointDiscarded = false;
 
@@ -704,14 +708,21 @@ export function renderRecentDialogue(dialogue: RecentDialogue): string {
     else if (dialogue.start === "scan-limit") lines.push("The read stopped at its size limit; older dialogue may exist before the first turn shown.");
     else if (dialogue.start === "missing-parent") lines.push("History before the first turn shown is missing from the file.");
     const cp = dialogue.checkpoint;
-    if (cp?.status === "found" && cp.omittedTurns > 0) {
-      lines.push(`${cp.omittedTurns} turn(s) after the checkpoint (entry ${cp.ref!.entryId}) are older than this window and are not shown.`);
+    if (cp?.status === "found") {
+      lines.push(`The checkpoint is entry ${cp.ref!.entryId}; turns marked after-checkpoint="true" came after it.`);
     } else if (cp?.status === "discarded") {
-      lines.push("The checkpoint entry is on a discarded branch: the conversation was rewound past it.");
+      lines.push("The checkpoint entry is on a discarded branch: the conversation was rewound past it, so every turn shown comes after it.");
     } else if (cp?.status === "not-found") {
-      lines.push("The checkpoint entry is not on this session's path.");
+      lines.push(
+        cp.by === "time"
+          ? "No entry on this session's readable path is at or before the checkpoint time, so every turn shown comes after it."
+          : "The checkpoint entry is not on this session's path, so every turn shown comes after it.",
+      );
     } else if (cp?.status === "not-reached") {
       lines.push("The read stopped before reaching the checkpoint; dialogue between it and the first turn shown may be missing.");
+    }
+    if (cp && cp.omittedTurns > 0) {
+      lines.push(`${cp.omittedTurns} turn(s) after the checkpoint are older than this window and are not shown.`);
     }
     if (dialogue.items.length === 0) lines.push("No dialogue on the session's path.");
   }
