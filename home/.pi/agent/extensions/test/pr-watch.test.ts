@@ -6581,6 +6581,40 @@ test("an ordinary session asks in its own store and gets each answer as an orche
   });
 });
 
+test("the Chief of Staff still asks the user and gets each answer, which stays on record, with no PR updates", async () => {
+  await withOrdinary(async (solo) => {
+    await solo.activate(104);
+    await solo.startAgent();
+    solo.issueComments.set(104, [{ id: 91, user: { login: "reviewer", type: "User" } }]);
+    await solo.runPoll();
+    assert.equal(solo.savedStates.at(-1)?.pendingPrUpdates.length, 1);
+
+    setChiefRole("solo-session", "held");
+    try {
+      solo.setIdle(true);
+      await solo.settleAgent();
+      assert.deepEqual(solo.sentMessages, []);
+      assert.deepEqual((await solo.askUser("Ship the draft map?")).details, { id: "q1" });
+      const answerFile = await answerIn(solo, SOLO_STORE, "q1", "Yes, after one more read.");
+      const before = Date.now();
+      await solo.runInboxPoll();
+      assert.equal(solo.sentMessages.length, 1);
+      assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Answer:\nYes, after one more read\.\n<\/user-answer>/);
+      assert.doesNotMatch(solo.sentMessages[0]!, /issue-comment|#104/);
+      assert.equal((await readQuestionIn(solo, SOLO_STORE, "q1")).state, "answered");
+      await assertAnswerKept(answerFile, "Yes, after one more read.", before);
+
+      assert.deepEqual((await solo.askUser("Route it to the existing owner?")).details, { id: "q2" });
+      await solo.withdrawQuestion("q2", "The owner picked it up.");
+      const withdrawn = await readQuestionIn(solo, SOLO_STORE, "q2");
+      assert.deepEqual([withdrawn.state, withdrawn.reason], ["withdrawn", "The owner picked it up."]);
+      assert.ok(withdrawn.withdrawn_ms);
+    } finally {
+      setChiefRole("solo-session", undefined);
+    }
+  });
+});
+
 test("an ordinary session's label lists its questions with their store, which pi-questions lists and answers", { timeout: 20_000 }, async () => {
   await withFakeHc(async (lines) => {
     const solo = createHarness({ sessionId: "solo-session" });
