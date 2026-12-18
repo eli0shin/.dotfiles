@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { link, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -599,6 +600,50 @@ function isWatchState(value: unknown): value is WatchState {
   );
 }
 
+// A persisted session's watch state is one file, rewritten on each save.
+// Appending it to the transcript instead added a full copy per save.
+export function sessionStatePath(root: string, sessionId: string): string {
+  return join(root, ".sessions", `${encodeURIComponent(sessionId)}.json`);
+}
+
+function writeSessionState(path: string, state: WatchState): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+// Undefined when the session has no state file. An unreadable file, or one
+// that is not a watch state, restores nothing, as an invalid entry did.
+async function readSessionState(path: string): Promise<{ state?: WatchState } | undefined> {
+  try {
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    return isWatchState(value) ? { state: value } : {};
+  } catch (error) {
+    return isObject(error) && error.code === "ENOENT" ? undefined : {};
+  }
+}
+
+// The ID in a session file's header line.
+async function sessionIdOfFile(sessionFile: string): Promise<string | undefined> {
+  try {
+    const handle = await open(sessionFile, "r");
+    try {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(64 * 1024), 0, 64 * 1024, 0);
+      const header: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0]!);
+      return isObject(header) && header.type === "session" && typeof header.id === "string" ? header.id : undefined;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 function isBashToolResultLike(event: unknown): event is BashToolResultLike {
   if (!isObject(event) || event.toolName !== "bash" || !isObject(event.input)) return false;
   return typeof event.input.command === "string";
@@ -1175,6 +1220,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   // poll waiting on gh, must not write state, status, or messages: any call
   // throws, and a throw out of a timer callback exits Pi.
   let disposed = false;
+  // Undefined for a session Pi does not persist, whose state stays in its
+  // in-memory transcript.
+  let stateFile: string | undefined;
   let lastPublishedMembership: string | undefined;
   // Set at session_start for an interactive Pi in a herdr-core terminal.
   let labelTerminal: string | undefined;
@@ -1251,8 +1299,30 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   function save(): void {
     if (disposed) return;
-    pi.appendEntry(CUSTOM_STATE, state);
+    if (stateFile) writeSessionState(stateFile, state);
+    else pi.appendEntry(CUSTOM_STATE, state);
     publishLabel();
+  }
+
+  // The session's own state file. A fork has none yet, so it starts from its
+  // parent's. A session saved before state files has its latest transcript
+  // entry, which a fork's copied branch carries too.
+  async function savedState(
+    ctx: ExtensionContext,
+    path: string | undefined,
+    forkedFrom: string | undefined,
+  ): Promise<WatchState | undefined> {
+    if (path) {
+      const own = await readSessionState(path);
+      if (own) return own.state;
+      const parentId = forkedFrom ? await sessionIdOfFile(forkedFrom) : undefined;
+      const parent = parentId ? await readSessionState(sessionStatePath(orchestrationsRoot, parentId)) : undefined;
+      if (parent) return parent.state;
+    }
+    const entry = [...ctx.sessionManager.getBranch()]
+      .reverse()
+      .find((entry) => entry.type === "custom" && entry.customType === CUSTOM_STATE);
+    return entry?.type === "custom" && isWatchState(entry.data) ? entry.data : undefined;
   }
 
   // Queued so labels land in order; a failed write is retried on the next change.
@@ -3613,11 +3683,14 @@ export default function prWatch(pi: ExtensionAPI): void {
     // or removes an inherited PI_ORCHESTRATION_SESSION_ID.
     const requestedWorkerOrchestrationSessionId = process.env[WORKER_ORCHESTRATION_ENV]?.trim() || undefined;
     delete process.env[WORKER_ORCHESTRATION_ENV];
-    const savedEntry = [...ctx.sessionManager.getBranch()]
-      .reverse()
-      .find((entry) => entry.type === "custom" && entry.customType === CUSTOM_STATE);
-    if (savedEntry?.type === "custom" && isWatchState(savedEntry.data)) {
-      state = structuredClone(savedEntry.data);
+    // Set once the saved state is read, so a save meanwhile cannot replace it.
+    const path = ctx.sessionManager.getSessionFile()
+      ? sessionStatePath(orchestrationsRoot, ctx.sessionManager.getSessionId())
+      : undefined;
+    const saved = await savedState(ctx, path, event.reason === "fork" ? event.previousSessionFile : undefined);
+    stateFile = path;
+    if (saved) {
+      state = structuredClone(saved);
       if (
         event.reason === "startup" &&
         requestedWorkerOrchestrationSessionId &&

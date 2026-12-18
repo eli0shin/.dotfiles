@@ -77,6 +77,12 @@ class AgentStatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def session_row(self, **env):
+        """The table row of t3, the pane running the session file."""
+        result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env={**self.env, **env})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return next(line for line in result.stdout.splitlines() if line.startswith("| repo@fix | pi |"))
+
     def test_reports_agents_in_layout_order_with_their_ids(self):
         unseen, seen, unnamed = self.signals()
         self.assertEqual(
@@ -107,6 +113,27 @@ class AgentStatusTests(unittest.TestCase):
         socket.touch()
         agents = self.signals(HC_TERMINAL_ID="", XDG_STATE_HOME=str(Path(self.root.name) / "state"))
         self.assertEqual([a["terminal"] for a in agents], ["t3", "t6", "t7"])
+
+    def test_watch_state_comes_from_the_sessions_state_file(self):
+        pr = {"repo": "o/r", "number": 7, "url": "https://github.com/o/r/pull/7"}
+        stale = {"watchedPrs": [{"pr": {**pr, "number": 1, "url": "https://github.com/o/r/pull/1"}}]}
+        self.session.write_text("\n".join(json.dumps(entry) for entry in [
+            {"type": "session", "id": "s/1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/w"},
+            {"type": "custom", "customType": "pr-watch-state", "id": "c1", "parentId": None, "data": stale},
+        ]) + "\n")
+        states = Path(self.root.name) / "watch-state"
+        (states / ".sessions").mkdir(parents=True)
+        (states / ".sessions" / "s%2F1.json").write_text(json.dumps({"watchedPrs": [{"pr": pr}], "orchestrationSessionId": "o1"}))
+        self.assertEqual(self.session_row(PI_PR_WATCH_STATE_DIR=str(states)), "| repo@fix | pi | r#7 | **orchestrator** |")
+
+    def test_a_session_saved_before_state_files_reports_its_transcript_state(self):
+        pr = {"repo": "o/r", "number": 1, "url": "https://github.com/o/r/pull/1"}
+        self.session.write_text("\n".join(json.dumps(entry) for entry in [
+            {"type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/w"},
+            {"type": "custom", "customType": "pr-watch-state", "id": "c1", "parentId": None, "data": {"watchedPrs": [{"pr": pr}]}},
+        ]) + "\n")
+        state_dir = str(Path(self.root.name) / "watch-state")
+        self.assertEqual(self.session_row(PI_PR_WATCH_STATE_DIR=state_dir), "| repo@fix | pi | r#1 | standalone |")
 
     def test_this_session_knows_its_own_session_file(self):
         result = subprocess.run(

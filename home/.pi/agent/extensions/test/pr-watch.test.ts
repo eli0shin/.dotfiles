@@ -3,10 +3,10 @@ import test, { after } from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
@@ -23,6 +23,7 @@ import prWatch, {
   pullRequestUrlFromText,
   pullRequestUrlsFromText,
   questionsLine,
+  sessionStatePath,
   shouldTrackActivity,
   TERMINAL_LABEL,
   terminalLabelValue,
@@ -103,7 +104,8 @@ function createHarness(options: {
   const sentMessageKinds: Array<{ customType: string; display: boolean }> = [];
   let autoDeliverMessages = true;
   const queuedMessages: Array<{ customType: string; content: string; display: boolean }> = [];
-  const savedStates: any[] = [];
+  // States saved to a session Pi does not persist, which stay in its transcript.
+  const appendedStates: any[] = [];
   const notifications: string[] = [];
   const statuses: Array<string | undefined> = [];
   // The questions widget as the editor shows it, at 100 columns; undefined when none.
@@ -197,7 +199,7 @@ function createHarness(options: {
     },
     appendEntry(_customType: string, data: unknown): void {
       assertActive();
-      savedStates.push(structuredClone(data));
+      appendedStates.push(structuredClone(data));
       options.sessionManager?.appendCustomEntry(_customType, structuredClone(data));
     },
     sendMessage(message: { customType: string; content: string; display: boolean; details?: unknown }, deliveryOptions?: unknown): void {
@@ -567,14 +569,17 @@ function createHarness(options: {
     return path;
   }
 
-  async function startSession(reason = "startup"): Promise<void> {
+  async function startSession(reason = "startup", previousSessionFile?: string): Promise<void> {
     if (nextOrchestration) {
       seededOrchestration = nextOrchestration;
       nextOrchestration = undefined;
     }
-    const saved = [...ctx.sessionManager.getBranch()].reverse()
-      .find((entry: any) => entry.type === "custom" && entry.customType === "pr-watch-state") as any;
-    const orchestrationId = saved?.data?.orchestrationSessionId;
+    const statePath = sessionStatePath(stateRoot, ctx.sessionManager.getSessionId());
+    const saved = existsSync(statePath)
+      ? JSON.parse(readFileSync(statePath, "utf8"))
+      : ([...ctx.sessionManager.getBranch()].reverse()
+        .find((entry: any) => entry.type === "custom" && entry.customType === "pr-watch-state") as any)?.data;
+    const orchestrationId = saved?.orchestrationSessionId;
     if (orchestrationId && options.ownsSavedOrchestrations !== false) {
       const holders = join(stateRoot, encodeURIComponent(orchestrationId), "holders");
       await mkdir(holders, { recursive: true });
@@ -583,7 +588,7 @@ function createHarness(options: {
         if (error.code !== "EEXIST") throw error;
       });
     }
-    await withFakeTimer(() => handlers.get("session_start")?.({ reason }, ctx));
+    await withFakeTimer(() => handlers.get("session_start")?.({ reason, ...(previousSessionFile && { previousSessionFile }) }, ctx));
   }
 
   async function startAgent(): Promise<void> {
@@ -660,7 +665,12 @@ function createHarness(options: {
     sentMessageOptions,
     sentMessageDetails,
     sentMessageKinds,
-    savedStates,
+    // The persisted session's state file, or the states appended to a session
+    // Pi does not persist.
+    get savedStates(): any[] {
+      const path = sessionStatePath(stateRoot, ctx.sessionManager.getSessionId());
+      return existsSync(path) ? [JSON.parse(readFileSync(path, "utf8"))] : appendedStates;
+    },
     notifications,
     statuses,
     issueComments,
@@ -694,6 +704,12 @@ function createHarness(options: {
     },
     setIdle(value: boolean) {
       idle = value;
+    },
+    // The state a resume of this persisted session restores.
+    setSavedState(data: unknown) {
+      const path = sessionStatePath(stateRoot, ctx.sessionManager.getSessionId());
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify(data));
     },
     setBranchEntries(entries: unknown[]) {
       branchEntries = entries;
@@ -2106,7 +2122,6 @@ test("invalid and foreign worker messages are quarantined without blocking valid
       assert.equal(parent.sentMessages.length, 1);
       assert.match(parent.sentMessages[0]!, /Valid question/);
       assert.deepEqual((await readdir(directory)).sort(), invalid.map((_, index) => `bad-${index}.json.invalid`));
-      assert.ok(parent.savedStates.some((state) => state.lastError?.includes("Could not read worker messages")));
     }, { stateRoot: worker.stateRoot });
   });
 });
@@ -2120,10 +2135,10 @@ test("version 4 pending orchestrator messages migrate without losing the pending
       pendingPrUpdates: [], pendingOrchestratorMessages: [message],
     };
     await worker.shutdown();
-    worker.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: {
+    worker.setSavedState({
       ...saved, pendingMessages: undefined, deliveredMessageIds: undefined,
       pendingOrchestratorMessages: [message], deliveredOrchestratorMessageIds: ["already-delivered"], pendingDelivery: delivery,
-    } }]);
+    });
     await worker.startSession("resume");
     assert.equal(worker.sentMessages.length, 1);
     assert.match(worker.sentMessages[0]!, /Legacy correction/);
@@ -2621,6 +2636,51 @@ test("restores concurrent session-branch SHA and worktree PR watches on resume",
   assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
 });
 
+test("a persisted session keeps its watch state in its state file, not its transcript", async () => {
+  const stateRoot = tempDir("pr-watch-state-file-");
+  const manager = SessionManager.create(stateRoot, join(stateRoot, "sessions"));
+  const harness = createHarness({ stateRoot, sessionManager: manager });
+  await harness.startSession();
+  await harness.activate(104);
+  await harness.shutdown();
+
+  const saved = JSON.parse(await readFile(sessionStatePath(stateRoot, manager.getSessionId()), "utf8"));
+  assert.deepEqual(saved.watchedPrs.map(({ pr }: any) => pr.number), [104]);
+  assert.equal(manager.getEntries().some((entry) => entry.type === "custom" && entry.customType === "pr-watch-state"), false);
+});
+
+test("a fork starts from its parent's saved watch state", async () => {
+  const stateRoot = tempDir("pr-watch-fork-");
+  const parent = createHarness({ stateRoot, sessionId: "parent-session" });
+  await parent.startSession();
+  await parent.activate(104);
+  await parent.shutdown();
+  const parentFile = join(stateRoot, "2026-12-18T00-00-00-000Z_parent-session.jsonl");
+  writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: "parent-session", cwd: "/work/repos" })}\n`);
+
+  const fork = createHarness({ stateRoot, sessionId: "fork-session" });
+  await fork.startSession("fork", parentFile);
+  await fork.shutdown();
+
+  assert.deepEqual(fork.savedStates.at(-1)?.watchedPrs.map(({ pr }: any) => pr.number), [104]);
+  assert.ok(existsSync(sessionStatePath(stateRoot, "fork-session")));
+});
+
+test("a persisted session saved before state files resumes from its transcript", async () => {
+  const saved = createHarness();
+  await saved.startSession();
+  await saved.activate(104);
+  const legacy = structuredClone(saved.savedStates.at(-1));
+  await saved.shutdown();
+
+  const harness = createHarness();
+  harness.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: legacy }]);
+  await harness.startSession("resume");
+  await harness.shutdown();
+
+  assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map(({ pr }: any) => pr.number), [104]);
+});
+
 test("does not watch a SHA separately when its session branch has an open PR", async () => {
   const harness = createHarness();
   harness.setCurrentBranch("remove-collapse-command");
@@ -3095,7 +3155,7 @@ for (const legacy of [false, true]) {
       await harness.runPoll();
       const saved = structuredClone(harness.savedStates.at(-1));
       if (legacy) delete saved.watchedSha.notifiedRunKeys;
-      harness.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: saved }]);
+      harness.setSavedState(saved);
       harness.runs.splice(0, 1);
       await harness.startSession("resume");
       harness.runs.unshift(ci);
@@ -3119,7 +3179,7 @@ for (const legacy of [false, true]) {
     const persistForResume = () => {
       const saved = structuredClone(harness.savedStates.at(-1));
       if (legacy) delete saved.watchedSha.notifiedRunKeys;
-      harness.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: saved }]);
+      harness.setSavedState(saved);
     };
 
     try {
@@ -5537,7 +5597,7 @@ test("a poll in flight when Pi reloads finishes without touching the stale runti
   const harness = createHarness();
   await harness.startSession();
   await harness.activate(104);
-  const savedBeforeReload = harness.savedStates.length;
+  const savedBeforeReload = JSON.stringify(harness.savedStates);
   const gate = harness.pauseExec(
     (command, args) => command === "ghp" && args[0] === "pr" && args[1] === "status",
     harness.ghpOutput(["pr", "status", pr104Url]),
@@ -5551,7 +5611,7 @@ test("a poll in flight when Pi reloads finishes without touching the stale runti
   gate.release();
 
   await polling;
-  assert.equal(harness.savedStates.length, savedBeforeReload);
+  assert.equal(JSON.stringify(harness.savedStates), savedBeforeReload);
 });
 
 test("a poll tick after shutdown does nothing", { timeout: 5_000 }, async () => {

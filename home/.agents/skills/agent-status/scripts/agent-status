@@ -8,8 +8,10 @@ The layout (spaces, tabs, panes) comes from herdr-core through hc-layout, so
 Horde's window need not be open. Only this machine's layout is read, and only
 when herdr-core is already running: hc would start it otherwise.
 
-PR watch state is the newest `pr-watch-state` entry on the session's active
-branch, the entry the pr-watch extension restores on resume.
+PR watch state is the session's state file, `.sessions/<sessionId>.json` in
+the pr-watch state root, which the pr-watch extension restores on resume. A
+session saved before those files has the newest `pr-watch-state` entry on its
+active branch instead.
 """
 
 import json
@@ -18,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -160,6 +163,22 @@ def message_text(message):
     return "\n".join(part.get("text", "") for part in content or [] if part.get("type") == "text")
 
 
+def saved_watch_state(session_id):
+    """The session's pr-watch state file, or None when it has none. An
+    unreadable file restores nothing in pr-watch, so it reports nothing here."""
+    root = os.environ.get("PI_PR_WATCH_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "pi", "pr-watch", "orchestrations")
+    path = os.path.join(root, ".sessions", urllib.parse.quote(session_id, safe="-_.!~*'()") + ".json")
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
 def load_session(session_file):
     """Walk the active branch from the leaf: newest watch state and last messages."""
     entries = []
@@ -174,6 +193,10 @@ def load_session(session_file):
         return {}
     by_id = {e["id"]: e for e in entries if e.get("id")}
     session = {}
+    header = entries[0] if entries and entries[0].get("type") == "session" else {}
+    state = saved_watch_state(header["id"]) if isinstance(header.get("id"), str) else None
+    if state is not None:
+        session["state"] = state
     entry = next((e for e in reversed(entries) if e.get("id")), None)
     while entry and not {"state", "last_user", "last_assistant"} <= session.keys():
         if entry.get("type") == "custom" and entry.get("customType") == "pr-watch-state":
