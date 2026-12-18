@@ -29,6 +29,7 @@ import {
   type Question,
 } from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
+import { chiefRole, onRoleChange, setCoordinationRole } from "./chief-of-staff/registry.ts";
 
 type WatchedPr = {
   repo: string;
@@ -324,6 +325,9 @@ function parseUserAnswerMessageId(id: string): { store: string; questionId: stri
 const QUESTIONS_WIDGET = "pr-watch-questions";
 // The hidden message that lists open questions after Pi's own compaction.
 const OPEN_QUESTIONS_TYPE = "pr-watch-open-questions";
+// The Chief of Staff leaves PRs and CI to the orchestrators that own them, so
+// nothing enrolls it automatically.
+const CHIEF_HARNESS_GUIDANCE = `PR Watch watches no PR or commit for this session on its own: shell commands, pushes and merges enroll nothing. Use watch_pr or unwatch_pr only when the user asks to watch a PR or stop watching it. Treat <pr-watch-harness-notification> blocks as harness notifications about those PRs, not user messages. A <user-answer> block is delivered by the harness and carries the user's answer to a question you asked with ask_user.`;
 const HARNESS_GUIDANCE = `PR Watch monitors CI and PR feedback after supported PR commands and pushes. Use watch_pr or unwatch_pr to explicitly opt a PR in or out of this session's watch membership, overriding automatic discovery and orchestration membership rules. Return control after these operations; PR Watch will trigger a new turn when a watched PR or commit changes. A notification that only reports status asks for nothing: act on it only if that PR is part of your current task. Treat <pr-watch-harness-notification>, <orchestrator-message>, and <worker-message> blocks as harness notifications, not user messages; the latter two carry messages from this session's orchestrator or workers. A <user-answer> block is delivered by the harness too, and carries the user's answer to a question you asked with ask_user.`;
 // ghp serves every session's reads from one shared cache, so polling more
 // sessions or PRs does not send more GitHub requests.
@@ -375,7 +379,7 @@ function roleHolders(): Set<string> {
 }
 
 // Names the one live Pi process that holds an orchestration role.
-type RoleHolder = {
+export type RoleHolder = {
   version: 1;
   pid: number;
   token: string;
@@ -1251,6 +1255,16 @@ export default function prWatch(pi: ExtensionAPI): void {
   let heldSessionStore: { store: string; path: string } | undefined;
   // Set while another live Pi process holds this session's question store.
   let sessionStoreStandby: { holder?: RoleHolder } | undefined;
+  // The session this instance runs and its context, for Chief of Staff role changes.
+  let currentSessionId: string | undefined;
+  let currentCtx: ExtensionContext | undefined;
+  let unsubscribeRoles: (() => void) | undefined;
+
+  // The Chief of Staff extension sets this role, held or on standby. The
+  // Chief gets no orchestration tools and no automatic PR or SHA watch.
+  function isChief(): boolean {
+    return Boolean(chiefRole(currentSessionId));
+  }
 
   // Exported for spawn-worker, message-worker and orchestrator.ts, only while
   // this session holds its orchestrator role.
@@ -1261,14 +1275,22 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   // Declares to the model only the coordination tools that fit this session's
   // role, and none on standby; the tools still check the role when called.
-  function syncRoleTools(): void {
+  // It also publishes the orchestration role, which keeps it apart from the
+  // Chief of Staff role, except when answering a role change.
+  function syncRoleTools(publish = true): void {
+    if (publish && currentSessionId) {
+      setCoordinationRole(currentSessionId, state.orchestrationSessionId
+        ? "orchestrator"
+        : state.workerOrchestrationSessionId ? "worker" : undefined);
+    }
+    const questionTools = sessionStoreStandby ? [] : QUESTION_TOOLS;
     const visible = standby
       ? []
       : state.orchestrationSessionId
         ? ORCHESTRATOR_TOOLS
         : state.workerOrchestrationSessionId
           ? ["ask_orchestrator"]
-          : ["orchestrate", ...(sessionStoreStandby ? [] : QUESTION_TOOLS)];
+          : isChief() ? questionTools : ["orchestrate", ...questionTools];
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !ROLE_TOOLS.includes(name)), ...visible];
     if (ROLE_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
@@ -2244,6 +2266,26 @@ export default function prWatch(pi: ExtensionAPI): void {
     return Boolean(state.watchedSha?.mergedPr || state.watchedSha?.pushed);
   }
 
+  // The Chief of Staff watches no commit, not even a merge or a push.
+  function dropChiefShaWatch(): boolean {
+    if (!state.watchedSha && !state.pendingShaUpdate) return false;
+    state.watchedSha = undefined;
+    state.pendingShaUpdate = undefined;
+    return true;
+  }
+
+  // A session that becomes the Chief of Staff keeps only the PRs the user
+  // asked it to watch.
+  function applyChiefPolicy(ctx: ExtensionContext): void {
+    for (const watched of [...state.watchedPrs]) {
+      if (state.prOverrides?.[prIdentityKey(watched.pr)] !== "watch") removePr(watched.pr);
+    }
+    dropChiefShaWatch();
+    save();
+    if (!hasTargets()) stopPolling(ctx);
+    setStatus(ctx);
+  }
+
   function clearBranchTipWatch(): boolean {
     if (!state.watchedSha || fixedShaWatchActive()) return false;
     state.watchedSha = undefined;
@@ -2259,7 +2301,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     merged: { sha?: string; mergedAt?: string },
     mergedBySession = false,
   ): boolean {
-    if (state.workerOrchestrationSessionId) return false;
+    if (state.workerOrchestrationSessionId || isChief()) return false;
     if (!merged.sha || (!mergedBySession && (!state.selfLogin || pr.authorLogin !== state.selfLogin))) return false;
     if (!state.orchestrationSessionId && !isOwnedPr(pr)) return false;
 
@@ -2320,6 +2362,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     repoName: string,
     maxAgeS = 0,
   ): Promise<boolean> {
+    if (isChief()) {
+      dropChiefShaWatch();
+      return true;
+    }
     if (fixedShaWatchActive()) {
       startPolling(ctx);
       setStatus(ctx);
@@ -2380,7 +2426,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     command: string,
     output: string,
   ): Promise<boolean> {
-    if (state.orchestrationSessionId) return false;
+    if (state.orchestrationSessionId || isChief()) return false;
     const pushes = commandSegments(command).filter(isGitPushSegment);
     // A dry run prints the same ref updates as a real push.
     if (pushes.some((tokens) => tokens.some((token) => token === "--dry-run" || /^-[^-]*n/.test(token)))) return false;
@@ -2435,6 +2481,8 @@ export default function prWatch(pi: ExtensionAPI): void {
     options: DiscoverOptions = {},
   ): Promise<boolean> {
     if (state.mode === "off") return false;
+    // The Chief of Staff watches only PRs the user asked it to.
+    if (isChief() && !options.explicit && !options.alreadyEnrolled) return false;
 
     const repoForCurrentDirectory = await ensureCurrentRepo(ctx);
     const repoName = (prTarget ? repositoryFromPrUrl(prTarget) : undefined) ?? repoForCurrentDirectory;
@@ -2634,6 +2682,7 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   async function syncWatchedSha(ctx: ExtensionContext, maxAgeS = POLL_MAX_AGE_S): Promise<ShaSyncResult> {
+    if (isChief()) return { changed: dropChiefShaWatch() };
     if (fixedShaWatchActive()) return { changed: false };
     // An orchestrator watches only the merge commits of its worker PRs.
     if (state.orchestrationSessionId) return { changed: clearBranchTipWatch() };
@@ -3662,11 +3711,15 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", (event) => {
     if (state.mode === "off") return;
-    event.systemPromptOptions.sections.pr_watch = HARNESS_GUIDANCE;
+    event.systemPromptOptions.sections.pr_watch = isChief() ? CHIEF_HARNESS_GUIDANCE : HARNESS_GUIDANCE;
   });
 
   pi.on("session_start", async (event, ctx) => {
     disposed = false;
+    unsubscribeRoles?.();
+    unsubscribeRoles = undefined;
+    currentSessionId = ctx.sessionManager.getSessionId();
+    currentCtx = ctx;
     // Set once the saved state, role and open questions are back, so a
     // reload never labels the terminal with less in between.
     labelTerminal = undefined;
@@ -3722,6 +3775,13 @@ export default function prWatch(pi: ExtensionAPI): void {
       delete delivery.pendingOrchestratorMessages;
     }
     state.pendingWorkerSettlements ??= [];
+    // Subscribed once the saved state is back, so a role change cannot save over it.
+    unsubscribeRoles = onRoleChange((changed) => {
+      if (disposed || changed !== currentSessionId || !currentCtx) return;
+      if (isChief()) applyChiefPolicy(currentCtx);
+      syncRoleTools(false);
+    });
+    if (isChief()) applyChiefPolicy(ctx);
     const held = await claimRole(ctx);
     // The first label after a reload keeps the open questions it had.
     if (held) {
@@ -3776,7 +3836,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     let shaSyncError: string | undefined;
     if (state.orchestrationSessionId) {
       shaSyncError = (await syncWatchedSha(ctx)).error;
-    } else if (savedSha && !fixedShaWatchActive()) {
+    } else if (savedSha && !fixedShaWatchActive() && !isChief()) {
       state.watchedSha = structuredClone(savedSha);
       const shaSync = await syncWatchedSha(ctx);
       shaSyncError = shaSync.error;
@@ -3813,6 +3873,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     await releaseSessionStore({ keepClaim: event.reason === "reload" });
     // The next session in this process exports its own role, if it has one.
     delete process.env.PI_ORCHESTRATION_SESSION_ID;
+    unsubscribeRoles?.();
+    unsubscribeRoles = undefined;
+    if (currentSessionId) setCoordinationRole(currentSessionId, undefined);
+    currentCtx = undefined;
   });
 
   // Tree navigation restores the tool loadout recorded on the target branch.
@@ -3872,6 +3936,8 @@ export default function prWatch(pi: ExtensionAPI): void {
       recordRecentGhOutput(output);
       save();
     }
+    // No command enrolls a PR or commit for the Chief of Staff.
+    if (isChief()) return;
 
     // A merge may be followed by `gh pr view` in the same shell call. Observe
     // the merge first so the read-only lookup cannot hide who merged the PR.
@@ -3986,6 +4052,9 @@ export default function prWatch(pi: ExtensionAPI): void {
   async function orchestrate(ctx: ExtensionContext): Promise<string> {
     if (state.workerOrchestrationSessionId) {
       throw new Error("A worker session cannot become an orchestrator");
+    }
+    if (isChief()) {
+      throw new Error("The Chief of Staff does not orchestrate; start an orchestrator in another session");
     }
     if (!state.orchestrationSessionId) {
       state.orchestrationSessionId = randomUUID();

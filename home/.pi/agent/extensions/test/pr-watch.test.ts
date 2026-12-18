@@ -11,6 +11,7 @@ import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
+import { coordinationRole, setChiefRole } from "../chief-of-staff/registry.ts";
 
 import prWatch, {
   claimRoleFile,
@@ -2505,6 +2506,96 @@ test("orchestrate refuses to promote a worker session", async () => {
     await assert.rejects(harness.callTool("orchestrate"), /worker session cannot become an orchestrator/);
     assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
   });
+});
+
+test("the Chief of Staff gets no orchestrate tool and no automatic PR or SHA watch", async () => {
+  const harness = createHarness({ sessionId: "chief-pr-watch" });
+  setChiefRole("chief-pr-watch", "held");
+  try {
+    await harness.startSession();
+    assert.equal(harness.activeTools().includes("orchestrate"), false);
+    assert.equal(harness.activeTools().includes("ask_user"), true);
+    await assert.rejects(harness.callTool("orchestrate"), /Chief of Staff does not orchestrate/);
+
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    await harness.handlers.get("before_agent_start")?.(event, harness.ctx);
+    assert.match(event.systemPromptOptions.sections.pr_watch ?? "", /pushes and merges enroll nothing/);
+    assert.doesNotMatch(event.systemPromptOptions.sections.pr_watch ?? "", /after supported PR commands/);
+
+    await harness.push();
+    await harness.activate(104);
+    await harness.merge();
+    harness.setCurrentBranch("main");
+    await runBash(harness, "git push origin main", "old-sha..tip-sha  main -> main\n");
+    await harness.rerun();
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs ?? [], []);
+    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+    assert.equal(harness.execCalls.some(({ command, args }) => command === "ghp" && args[0] === "branch-tip"), false);
+
+    // The user can still ask it to watch a PR; its merge starts no SHA watch.
+    harness.setCurrentBranch("local-feature");
+    await harness.callTool("watch_pr", "105");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
+    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+    mergePr(harness, 105, "merge-105");
+    await harness.runPoll();
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs, []);
+    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+  } finally {
+    setChiefRole("chief-pr-watch", undefined);
+    await harness.shutdown();
+  }
+});
+
+test("becoming the Chief of Staff keeps only explicitly watched PRs, and leaving it restores ordinary watching", async () => {
+  const harness = createHarness({ sessionId: "chief-promoted" });
+  try {
+    await harness.startSession();
+    assert.equal(coordinationRole("chief-promoted"), undefined);
+    await harness.push();
+    assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+    await harness.activate(104);
+    await harness.callTool("watch_pr", "105");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [104, 105]);
+
+    setChiefRole("chief-promoted", "held");
+    assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map((watched: any) => watched.pr.number), [105]);
+    assert.equal(harness.savedStates.at(-1)?.watchedSha, undefined);
+    assert.equal(harness.activeTools().includes("orchestrate"), false);
+
+    setChiefRole("chief-promoted", undefined);
+    assert.equal(harness.activeTools().includes("orchestrate"), true);
+    await harness.callTool("unwatch_pr", "105");
+    await harness.push();
+    assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
+  } finally {
+    setChiefRole("chief-promoted", undefined);
+    await harness.shutdown();
+  }
+});
+
+test("PR Watch publishes the orchestration role that keeps a session from becoming the Chief of Staff", async () => {
+  const harness = createHarness({ sessionId: "chief-orchestration-role" });
+  const home = tempDir("pr-watch-home-");
+  await mkdir(join(home, ".agents/skills/orchestrator"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/orchestrator/SKILL.md"), "# Orchestrator\n");
+  const savedHome = process.env.HOME;
+  const savedId = process.env.PI_ORCHESTRATION_SESSION_ID;
+  process.env.HOME = home;
+  try {
+    await harness.startSession();
+    await harness.callTool("orchestrate");
+    assert.equal(coordinationRole("chief-orchestration-role"), "orchestrator");
+    await harness.callTool("stop_orchestrating");
+    assert.equal(coordinationRole("chief-orchestration-role"), undefined);
+    await harness.callTool("orchestrate");
+  } finally {
+    await harness.shutdown();
+    process.env.HOME = savedHome;
+    if (savedId === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
+    else process.env.PI_ORCHESTRATION_SESSION_ID = savedId;
+  }
+  assert.equal(coordinationRole("chief-orchestration-role"), undefined);
 });
 
 test("only the coordination tools that fit the session role are declared to the model", async () => {
