@@ -211,6 +211,12 @@ test("blocks file writes outside the write roots", () => {
   blocked("find . -delete");
   blocked("find . -fprint people.md");
   blocked("cd /etc && touch hosts");
+  blocked("echo x &> people.md");
+  blocked("echo x &>> people.md");
+  blocked("echo x &> .agents/skills/ffs-changes/scripts/gather");
+  blocked("echo x >&people.md");
+  allowed("echo x &> changes/log.md");
+  allowed("gh pr list &>/dev/null");
   blocked("touch x", undefined as unknown as string);
   blocked(".agents/skills/ffs-changes/scripts/gather --since x --out people.md");
 });

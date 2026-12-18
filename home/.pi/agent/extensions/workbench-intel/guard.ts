@@ -440,7 +440,9 @@ const REDIRECTS = new Set([">", ">>", "<"]);
 
 function bashViolationIn(command: string, ctx: Context): string | undefined {
   if (ctx.depth > 6) return "command nests shells too deeply to check";
-  const segments = parseSegments(stripHeredocs(command));
+  // parseSegments reads `&>` as a background `&`; check `&>file` and `&>>file` as the
+  // redirects they are. Only this checked copy changes, so quoted text loses nothing.
+  const segments = parseSegments(stripHeredocs(command).replace(/&>(>?)/g, " >$1"));
   if (!segments) return "command could not be parsed";
 
   // Join redirect targets back to their command: `cmd > out arg` is one command.

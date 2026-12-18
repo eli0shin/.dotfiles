@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import shutil
 import signal
 import subprocess
@@ -360,12 +361,26 @@ def run_dir_for(name: str, run_id: str) -> Path:
     return state_dir() / "collectors" / name / "runs" / run_id
 
 
+def boot_time() -> datetime | None:
+    fixed = os.environ.get("WORKBENCH_INTEL_BOOT_TIME")
+    if fixed:
+        return parse_time(fixed)
+    result = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True)
+    found = re.search(r"sec = (\d+)", result.stdout)
+    return datetime.fromtimestamp(int(found.group(1)), timezone.utc) if found else None
+
+
 def recover_interrupted(spec: dict, status: dict) -> None:
     """A run whose runner died (crash, logout, reboot) is finished as interrupted."""
     running = status.get("running")
     if not running or holder_alive(running):
         return
-    kill_group(running.get("child_pid"))
+    # After a reboot the run's processes are gone and its group ID may belong to
+    # something else; only a run started since boot can still have a live group.
+    booted = boot_time()
+    started = parse_time(running.get("started"))
+    if booted and started and started > booted:
+        kill_group(running.get("child_pid"))
     run_dir = run_dir_for(spec["name"], running["run_id"])
     note = "interrupted before it finished"
     if save_partial(spec["name"], spec["owned_paths"], run_dir):
@@ -439,8 +454,7 @@ def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
     while run_dir_for(name, run_id).exists():
         suffix += 1
         run_id = f"{base}-{suffix}"
-    expires = started + timedelta(minutes=float(spec["timeout_minutes"]) + 15)
-    running = {"run_id": run_id, "trigger": trigger, "started": iso(started), "expires": iso(expires)}
+    running = {"run_id": run_id, "trigger": trigger, "started": iso(started)}
 
     if not (workbench_dir() / ".git").exists():
         return record_attempt(name, status, running, "unavailable", error=f"missing {workbench_dir()} (a git checkout)")
@@ -449,11 +463,16 @@ def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
         return record_attempt(name, status, running, "unavailable", error="missing committed " + ", ".join(missing))
 
     deadline = time.time() + float(os.environ.get("WORKBENCH_INTEL_LOCK_WAIT_SECONDS", 1800))
-    while not acquire_lock(name, run_id, expires):
+    while True:
+        # The lock and run expire relative to when the lock is taken, not when we started waiting.
+        expires = now() + timedelta(minutes=float(spec["timeout_minutes"]) + 15)
+        if acquire_lock(name, run_id, expires):
+            break
         owner = lock_owner() or {}
         if owner.get("collector") == name or not wait_for_lock or time.time() > deadline:
             return {"run_id": run_id, "result": "busy", "holder": owner}
         time.sleep(5)
+    running.update({"started": iso(now()), "expires": iso(expires)})
 
     try:
         recover_interrupted(spec, load_status(name))

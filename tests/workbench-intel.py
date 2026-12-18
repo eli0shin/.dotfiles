@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+from datetime import datetime, timezone
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,6 +392,51 @@ class RunTests(Harness):
         self.assertFalse((self.workbench / "alpha/half-written.md").exists())
         self.assertEqual((self.workbench / "people.md").read_text(), "# People\n\nEli's uncommitted edit.\n")
         self.assertEqual(self.status("alpha")["consecutive_failures"], 0)
+
+    def interrupted_with_live_group(self, started, boot):
+        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        write(self.state / "collectors/alpha/status.json", json.dumps({
+            "collector": "alpha",
+            "running": {"run_id": "20261218T170000Z", "trigger": "schedule", "started": started,
+                        "pid": dead.pid, "child_pid": child.pid},
+        }))
+        self.cli("refresh", "alpha", WORKBENCH_INTEL_BOOT_TIME=boot)
+        try:
+            return child.wait(timeout=3)  # recovery signals before refresh returns
+        except subprocess.TimeoutExpired:
+            return None
+
+    def test_recovery_stops_a_live_run_started_since_boot(self):
+        self.collector("alpha")
+        self.assertIsNotNone(self.interrupted_with_live_group("2026-12-18T17:00:00Z", "2026-12-18T09:00:00Z"))
+        self.assertEqual(self.status("alpha")["last_attempt"]["result"], "quiet")
+
+    def test_recovery_never_signals_a_process_group_after_a_reboot(self):
+        # The recorded group ID now belongs to an unrelated process: it must survive.
+        self.collector("alpha")
+        self.assertIsNone(self.interrupted_with_live_group("2026-12-18T17:00:00Z", "2026-12-18T17:30:00Z"))
+
+    def test_a_refresh_that_waited_for_the_lock_expires_from_when_it_got_it(self):
+        self.collector("alpha")
+        holder = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        lock = self.state / "workbench.lock"
+        lock.mkdir(parents=True)
+        write(lock / "owner.json", json.dumps({"pid": holder.pid, "collector": "beta", "run_id": "r1"}))
+        env = {**self.env, "WORKBENCH_INTEL_LOCK_WAIT_SECONDS": "60"}
+        env.pop("WORKBENCH_INTEL_NOW")
+        waiting = subprocess.Popen([sys.executable, str(CLI), "refresh", "alpha"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(3)
+        released = datetime.now(timezone.utc).replace(microsecond=0)
+        shutil.rmtree(lock)
+        out, err = waiting.communicate(timeout=60)
+        self.assertIn("alpha: quiet", out, err)
+        started = datetime.fromisoformat(self.status("alpha")["last_attempt"]["started"].replace("Z", "+00:00"))
+        self.assertGreaterEqual(started, released)
 
     def test_commit_failure_lands_nothing_and_the_next_run_covers_the_window(self):
         self.collector("alpha")
