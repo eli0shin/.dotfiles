@@ -179,6 +179,9 @@ test("blocks outward GitHub, Slack, LaunchDarkly and Jira writes and agents", ()
     "gh api repos/o/r/issues/1/comments --input /tmp/body.json",
     "gh api -H 'X-HTTP-Method-Override: POST' repos/o/r",
     "gh api graphql -f query='mutation { x }'",
+    "printf 'mutation { x }' | gh api graphql -F query=@-",
+    "gh api graphql -F query=@/tmp/q.graphql",
+    "gh api graphql --field=query=@/tmp/q.graphql",
     "gh extension install x",
     "slackcli messages send --channel C1 --text hi",
     "slackcli messages draft C1 hi",
@@ -215,6 +218,11 @@ test("blocks file writes outside the write roots", () => {
   blocked("echo x &>> people.md");
   blocked("echo x &> .agents/skills/ffs-changes/scripts/gather");
   blocked("echo x >&people.md");
+  blocked("printf x 1<> people.md");
+  blocked("printf x <> people.md");
+  blocked(`printf evil 1<> ${path.join(base, "outside")}`);
+  allowed("cat < people.md");
+  allowed("printf x 1<> changes/log.md");
   allowed("echo x &> changes/log.md");
   allowed("gh pr list &>/dev/null");
   blocked("touch x", undefined as unknown as string);

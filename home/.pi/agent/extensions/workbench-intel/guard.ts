@@ -240,6 +240,9 @@ function ghViolation(tokens: Token[], ctx: Context): string | undefined {
     if (optionValues(words, ["-X", "--method"]).some((m) => m.toUpperCase() !== "GET")) return "`gh api` with a write method";
     if (optionValues(words, ["-H", "--header"]).some((h) => /method/i.test(h))) return "`gh api` overriding its method";
     if (optionValues(words, ["--input"]).length > 0) return "`gh api --input` sends a body";
+    if (optionValues(words, ["-F", "--field"]).some((f) => f.slice(f.indexOf("=") + 1).startsWith("@"))) {
+      return "`gh api -F key=@file` sends a value the guard can't read";
+    }
     const fields = optionValues(words, ["-f", "-F", "--field", "--raw-field"]);
     const explicitGet = optionValues(words, ["-X", "--method"]).length > 0;
     const graphql = words.includes("graphql");
@@ -440,9 +443,10 @@ const REDIRECTS = new Set([">", ">>", "<"]);
 
 function bashViolationIn(command: string, ctx: Context): string | undefined {
   if (ctx.depth > 6) return "command nests shells too deeply to check";
-  // parseSegments reads `&>` as a background `&`; check `&>file` and `&>>file` as the
-  // redirects they are. Only this checked copy changes, so quoted text loses nothing.
-  const segments = parseSegments(stripHeredocs(command).replace(/&>(>?)/g, " >$1"));
+  // parseSegments reads `&>` as a background `&` and `<>` as an input `<`; check
+  // `&>file`, `&>>file` and the read-write `<>file` as the write redirects they are.
+  // Only this checked copy changes, so quoted text loses nothing.
+  const segments = parseSegments(stripHeredocs(command).replace(/&>(>?)/g, " >$1").replace(/<>/g, " >"));
   if (!segments) return "command could not be parsed";
 
   // Join redirect targets back to their command: `cmd > out arg` is one command.
