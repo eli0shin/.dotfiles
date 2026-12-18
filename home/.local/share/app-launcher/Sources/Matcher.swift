@@ -55,6 +55,10 @@ enum ApplicationMatcher {
         }
         .sorted {
             if $0.score != $1.score { return $0.score > $1.score }
+            // On a tie, the query covers more of the shorter name: "phot" means Photos, not Photo Booth.
+            let lhsLength = $0.candidate.name.count
+            let rhsLength = $1.candidate.name.count
+            if lhsLength != rhsLength { return lhsLength < rhsLength }
             return stableOrder($0.candidate, $1.candidate)
         }
     }

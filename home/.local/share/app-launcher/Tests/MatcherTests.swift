@@ -16,6 +16,7 @@ struct MatcherTests {
         testWordBoundaries()
         testConsecutiveCharacters()
         testLeadingMatchBeatsShortTrailingMatch()
+        testShorterNameBreaksTie()
         testFuzzySubsequence()
         testExcludedApplication()
         testLeadingWildcardExclusion()
@@ -79,6 +80,15 @@ struct MatcherTests {
         ]
         let results = ApplicationMatcher.rank(query: "ac", candidates: candidates)
         expect(results.first?.candidate.name == "Activity Monitor", "a leading consecutive match must beat a trailing match in a shorter name")
+    }
+
+    private static func testShorterNameBreaksTie() {
+        let candidates = [
+            LaunchCandidate(name: "Photo Booth", path: "/System/Applications/Photo Booth.app"),
+            LaunchCandidate(name: "Photos", path: "/System/Applications/Photos.app"),
+        ]
+        let results = ApplicationMatcher.rank(query: "phot", candidates: candidates)
+        expect(results.first?.candidate.name == "Photos", "an equal score must prefer the shorter name")
     }
 
     private static func testFuzzySubsequence() {
