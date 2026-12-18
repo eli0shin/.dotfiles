@@ -10,7 +10,7 @@ import { Box, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } fro
 import { Type } from "typebox";
 import { openQuestionsSection, orchestratorInstructions } from "./orchestrator.ts";
 import {
-  answerIds,
+  acknowledgeAnswer,
   answerPath,
   askQuestion,
   coordinationRoot,
@@ -23,6 +23,7 @@ import {
   readQuestion,
   readQuestions,
   isQuestionId,
+  pendingAnswerIds,
   sessionStore,
   writeQuestion,
   type Question,
@@ -1597,7 +1598,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     const orchestrationId = state.orchestrationSessionId ?? state.workerOrchestrationSessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
     if (standby || !sessionFile || !(state.deliveredMessageIds?.length)) return;
-    // An ordinary session has only answer files to remove.
+    // An ordinary session has only answers to acknowledge.
     const directory = !orchestrationId
       ? undefined
       : state.orchestrationSessionId
@@ -1609,16 +1610,21 @@ export default function prWatch(pi: ExtensionAPI): void {
     for (const id of ids) {
       if (generation !== sessionGeneration) return;
       if (basename(id) === id) {
+        // An answer file stays as the question's history; its delivery is
+        // recorded beside it instead, so it is no longer pending.
         const answer = parseUserAnswerMessageId(id);
-        const path = answer
-          ? answerPath(orchestrationDirectory(answer.store), answer.questionId)
-          : directory && join(directory, `${id}.json`);
-        if (path) await rm(path, { force: true }).then(() => removed.add(id), () => undefined);
+        if (answer) {
+          await acknowledgeAnswer(orchestrationDirectory(answer.store), answer.questionId)
+            .then(() => removed.add(id), () => undefined);
+          continue;
+        }
+        if (directory) await rm(join(directory, `${id}.json`), { force: true }).then(() => removed.add(id), () => undefined);
       }
     }
     if (generation !== sessionGeneration) return;
     // Bound duplicate history only after deleting the corresponding inbox
-    // files. A large batch or failed unlink must not make old files new again.
+    // files and acknowledging answers. A large batch or failed unlink must
+    // not make old files new again.
     const delivered = state.deliveredMessageIds ?? [];
     const recent = new Set(delivered.slice(-MAX_DELIVERED_MESSAGE_IDS));
     const retained = delivered.filter((id) => !removed.has(id) || recent.has(id));
@@ -1721,14 +1727,15 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   // Picks up the user's answers to the questions in one of this session's
   // stores. Each answer marks its question answered and waits in
-  // pendingMessages for delivery like a worker message; its file stays until
-  // the delivery is on disk. An answer that raced a withdrawal is still
-  // delivered: it is the user's word.
+  // pendingMessages for delivery like a worker message; once the delivery is
+  // on disk it is acknowledged, and its file stays. An answer that raced a
+  // withdrawal is still delivered: it is the user's word. The question keeps
+  // its withdrawal reason and time.
   async function receiveAnswers(ctx: ExtensionContext, store: string, stale: () => boolean): Promise<number> {
     const directory = orchestrationDirectory(store);
     let ids: string[];
     try {
-      ids = await answerIds(directory);
+      ids = await pendingAnswerIds(directory);
     } catch (error) {
       if (stale()) return 0;
       state.lastError = `Could not read user answers: ${error instanceof Error ? error.message : String(error)}`;
@@ -1753,10 +1760,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         const question = await readQuestion(directory, id);
         if (!question) throw new Error(`no question ${id} was asked`);
         if (stale()) return 0;
-        if (question.state !== "answered") {
-          const { reason: _reason, ...asked } = question;
-          await writeQuestion(directory, { ...asked, state: "answered" });
-        }
+        if (question.state !== "answered") await writeQuestion(directory, { ...question, state: "answered" });
         if (stale()) return 0;
         state.pendingMessages.push({
           id: messageId,
@@ -4081,7 +4085,7 @@ export default function prWatch(pi: ExtensionAPI): void {
         throw new Error(`${id} is not an open question`);
       }
       const { store, ...question } = open;
-      await writeQuestion(orchestrationDirectory(store), { ...question, state: "withdrawn", reason });
+      await writeQuestion(orchestrationDirectory(store), { ...question, state: "withdrawn", reason, withdrawn_ms: Date.now() });
       return store;
     });
     openQuestions = openQuestions.filter((open) => open.store !== store || open.id !== id);
@@ -4092,7 +4096,9 @@ export default function prWatch(pi: ExtensionAPI): void {
     const directory = orchestrationDirectory(orchestrationId);
     await serialized(async () => {
       for (const question of await readQuestions(directory).catch(() => [])) {
-        if (question.state === "open") await writeQuestion(directory, { ...question, state: "withdrawn", reason }).catch(() => undefined);
+        if (question.state === "open") {
+          await writeQuestion(directory, { ...question, state: "withdrawn", reason, withdrawn_ms: Date.now() }).catch(() => undefined);
+        }
       }
     });
   }
