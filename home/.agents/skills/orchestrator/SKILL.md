@@ -51,13 +51,13 @@ Read the harness orchestration session ID before doing anything else: `PI_ORCHES
 
 Read repository instructions and the configured tracker instructions, then update each landing branch you spawn onto with a fast-forward-only pull. Before spawning, require it to track a same-named remote branch at exactly the same commit so every PR has a published base. Use the Tickets CLI with concise human-readable output to inspect tickets, assignment, blockers, and status. Never request JSON from Tickets. Use `tickets --help` when command syntax is uncertain.
 
-This step is complete when the requested effort, its map ticket, and its executable frontier are known.
+This step is complete when the requested effort and its executable frontier are known, and its map ticket is in `in-progress`.
 
 ## Keep the map
 
 Orchestration is also design: you and the user keep deciding as the work runs. Compaction keeps only a summary of the conversation, so the effort's **map ticket** is where every decision lives. Read the `tickets` skill before creating or editing tickets.
 
-- **Find or create the map:** a container ticket in the repository's Tickets project, tagged `wayfinder-map`, with `Destination`, `Rules every worker follows`, `Decisions so far`, `Not yet specified`, and `Out of scope` sections. Every executable ticket in the effort is its child (`Parent:`).
+- **Find or create the map:** a container ticket in the repository's Tickets project, tagged `wayfinder-map`, with `Destination`, `Rules every worker follows`, `Decisions so far`, `Not yet specified`, and `Out of scope` sections. Every executable ticket in the effort is its child (`Parent:`). Move the map to `in-progress` with `tickets move` as soon as you take it on.
 - **After each compaction,** write every decision the checkpoint marks `(not in map)` into the map before anything else, then reread the map. The checkpoint names the session transcript; search it for the user's exact words before acting on a decision the checkpoint doesn't quote.
 - **Write decisions down as they are made:** when the user decides something or states ground truth, record it in the map (or in the ticket it governs) in the user's terms before acting on it. A `<user-answer>` is the user deciding; it goes into the map before anything acts on it. Recorded ground truth is settled; never reopen it.
 - **Tickets carry only the user's decisions:** each ticket states what to build and points at the map section it implements.

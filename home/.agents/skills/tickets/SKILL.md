@@ -21,8 +21,6 @@ After directly editing standard metadata, run `tickets lint`; the edit is comple
 
 Read the ticket and confirm `Assigned-To` is empty before claiming it. Never overwrite another assignee. Use the human or agent name supplied by the user, project, or harness and preserve it exactly. If none is supplied, choose one recognizable name and reuse it throughout that session. Write it directly to `Assigned-To`, then run `tickets lint`.
 
-Move the ticket to another status only when the user or project conventions identify the work status.
-
 ## Complete explicitly
 
 When the ticket's requested work is complete, use `tickets done`. Completion is reached only when the command succeeds and its cleanup finishes.
