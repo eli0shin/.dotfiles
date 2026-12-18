@@ -1,0 +1,8 @@
+{
+  "description": "What changed in FFS: runs the Workbench ffs-changes skill from its Covers-Through cursor and keeps its reports in changes/",
+  "every_minutes": 60,
+  "stale_after_minutes": 180,
+  "timeout_minutes": 45,
+  "owned_paths": ["changes"],
+  "requires": [".agents/skills/ffs-changes/SKILL.md", "changes/efforts.md"]
+}
