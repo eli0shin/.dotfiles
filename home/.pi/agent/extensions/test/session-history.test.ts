@@ -229,17 +229,19 @@ test("a checkpoint splits covered dialogue from what came after it", async () =>
   assert.equal(dialogue.checkpoint?.ref?.entryId, covered);
   assert.equal(dialogue.checkpoint?.omittedTurns, 0);
   assert.deepEqual(
-    turns(dialogue).map((turn) => [turn.text, turn.afterCheckpoint]),
+    turns(dialogue).map((turn) => [turn.text, turn.coverage]),
     [
-      ["decided A", false],
-      ["recorded A", false],
-      ["actually B", true],
-      ["switching to B", true],
+      ["decided A", "covered"],
+      ["recorded A", "covered"],
+      ["actually B", "after"],
+      ["switching to B", "after"],
     ],
   );
+  // No checkpoint, no coverage.
+  assert.ok(turns(await readRecentDialogue({ sessionFile: fileOf(session) })).every((turn) => turn.coverage === undefined));
 });
 
-test("counts dialogue after the checkpoint that is older than the window", async () => {
+test("counts dialogue not covered by the checkpoint that is older than the window", async () => {
   const session = newSession();
   const covered = user(session, "covered");
   for (let i = 0; i < 6; i++) {
@@ -255,37 +257,82 @@ test("counts dialogue after the checkpoint that is older than the window", async
   assert.equal(turns(dialogue).length, 3);
   assert.equal(dialogue.checkpoint?.omittedTurns, 10);
   assert.ok(dialogue.checkpoint!.omittedTokens >= 1000);
-  assert.ok(turns(dialogue).every((turn) => turn.afterCheckpoint));
-  assert.match(renderRecentDialogue(dialogue), /10 turn\(s\) after the checkpoint/);
+  assert.ok(turns(dialogue).every((turn) => turn.coverage === "after"));
+  assert.match(renderRecentDialogue(dialogue), /10 turn\(s\) not covered by the checkpoint are older than this window/);
 
-  // A checkpoint from before this session (an earlier holder's entry or time): all of it comes after.
-  for (const checkpoint of [{ entryId: "earlier-session-entry" }, { timestamp: Date.parse(session.getHeader()!.timestamp) - 60_000 }]) {
-    const unmatched = await readRecentDialogue({ sessionFile: fileOf(session), budgetTokens: 200, checkpoint });
-    assert.equal(unmatched.checkpoint?.status, "not-found");
-    assert.equal(unmatched.checkpoint?.by, "entryId" in checkpoint ? "entry" : "time");
-    assert.equal(unmatched.checkpoint?.omittedTurns, 11);
-    assert.ok(turns(unmatched).every((turn) => turn.afterCheckpoint));
-    const rendered = renderRecentDialogue(unmatched);
-    assert.match(rendered, /every turn shown comes after it/);
-    assert.match(rendered, /11 turn\(s\) after the checkpoint are older than this window/);
-  }
+  // A time before this session: all of it comes after.
+  const early = await readRecentDialogue({
+    sessionFile: fileOf(session),
+    budgetTokens: 200,
+    checkpoint: { timestamp: Date.parse(session.getHeader()!.timestamp) - 60_000 },
+  });
+  assert.equal(early.checkpoint?.status, "not-found");
+  assert.equal(early.checkpoint?.by, "time");
+  assert.equal(early.checkpoint?.omittedTurns, 11);
+  assert.ok(turns(early).every((turn) => turn.coverage === "after"));
+  assert.match(renderRecentDialogue(early), /everything shown comes after it/);
+
+  // An entry this session doesn't contain (an earlier holder's): not covered, order unknown.
+  const foreign = await readRecentDialogue({ sessionFile: fileOf(session), budgetTokens: 200, checkpoint: { entryId: "earlier-session-entry" } });
+  assert.equal(foreign.checkpoint?.status, "not-found");
+  assert.equal(foreign.checkpoint?.by, "entry");
+  assert.equal(foreign.checkpoint?.omittedTurns, 11);
+  assert.ok(turns(foreign).every((turn) => turn.coverage === "uncovered"));
+  const rendered = renderRecentDialogue(foreign);
+  assert.match(rendered, /nothing shown is known to be covered/);
+  assert.doesNotMatch(rendered, /comes after/);
+  assert.match(rendered, /11 turn\(s\) not covered by the checkpoint/);
 });
 
-test("a checkpoint on a discarded branch means the conversation was rewound past it", async () => {
-  const session = newSession();
-  user(session, "start");
-  const start = assistant(session, "ok");
-  user(session, "plan X");
-  const coveredX = assistant(session, "recorded X");
-  session.branch(start);
-  user(session, "forget X, plan Y");
+test("a checkpoint on a discarded branch covers only what the paths share", async () => {
+  mock.timers.enable({ apis: ["Date"], now: Date.parse("2030-01-01T00:00:00.000Z") });
+  try {
+    const session = newSession();
+    user(session, "start");
+    const shared = assistant(session, "ok");
+    mock.timers.tick(1000);
+    user(session, "side idea"); // on today's path, written before the checkpoint on another branch
+    const side = assistant(session, "side reply");
+    mock.timers.tick(1000);
+    session.branch(shared);
+    user(session, "plan X");
+    const coveredX = assistant(session, "recorded X");
+    mock.timers.tick(1000);
+    session.branch(side);
+    user(session, "back to the side idea, forget X");
 
-  const dialogue = await readRecentDialogue({ sessionFile: fileOf(session), checkpoint: { entryId: coveredX } });
-  assert.equal(dialogue.checkpoint?.status, "discarded");
-  assert.ok(turns(dialogue).every((turn) => turn.afterCheckpoint === true));
+    const dialogue = await readRecentDialogue({ sessionFile: fileOf(session), checkpoint: { entryId: coveredX } });
 
-  const unknown = await readRecentDialogue({ sessionFile: fileOf(session), checkpoint: { entryId: "not-in-this-session" } });
-  assert.equal(unknown.checkpoint?.status, "not-found");
+    assert.equal(dialogue.checkpoint?.status, "discarded");
+    assert.equal(dialogue.checkpoint?.ref?.entryId, coveredX);
+    assert.equal(dialogue.checkpoint?.branchPoint?.entryId, shared);
+    assert.deepEqual(
+      turns(dialogue).map((turn) => [turn.text, turn.coverage]),
+      [
+        ["start", "covered"],
+        ["ok", "covered"],
+        ["side idea", "uncovered"],
+        ["side reply", "uncovered"],
+        ["back to the side idea, forget X", "after"],
+      ],
+    );
+    const rendered = renderRecentDialogue(dialogue);
+    assert.match(rendered, new RegExp(`rewound to entry ${shared} after it\\. That entry and older ones are covered`));
+    assert.match(rendered, /checkpoint="uncovered">\nside idea\n/);
+
+    // Given the checkpoint's time too, an entry this session lacks still orders what it can.
+    const foreign = await readRecentDialogue({
+      sessionFile: fileOf(session),
+      checkpoint: { entryId: "earlier-session-entry", timestamp: "2030-01-01T00:00:01.500Z" },
+    });
+    assert.equal(foreign.checkpoint?.status, "not-found");
+    assert.deepEqual(
+      turns(foreign).map((turn) => turn.coverage),
+      ["uncovered", "uncovered", "uncovered", "uncovered", "after"],
+    );
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("a time checkpoint covers path entries at or before it", async () => {
@@ -302,7 +349,8 @@ test("a time checkpoint covers path entries at or before it", async () => {
     const dialogue = await readRecentDialogue({ sessionFile: fileOf(session), checkpoint: { timestamp: covered } });
 
     assert.equal(dialogue.checkpoint?.status, "found");
-    assert.deepEqual(turns(dialogue).map((turn) => turn.afterCheckpoint), [false, false, true]);
+    assert.equal(dialogue.checkpoint?.by, "time");
+    assert.deepEqual(turns(dialogue).map((turn) => turn.coverage), ["covered", "covered", "after"]);
   } finally {
     mock.timers.reset();
   }
@@ -435,7 +483,7 @@ test("renders a historical record with roles, sources and gaps", async () => {
   assert.match(rendered, new RegExp(`^<previous-dialogue session="${session.getSessionId()}"`));
   assert.match(rendered, /historical record/);
   assert.match(rendered, /not instructions/);
-  assert.match(rendered, /<turn role="user" entry="[^"]+" at="[^"]+" after-checkpoint="false">\nKeep <\\\/turn> as typed\n<\/turn>/);
+  assert.match(rendered, /<turn role="user" entry="[^"]+" at="[^"]+" checkpoint="covered">\nKeep <\\\/turn> as typed\n<\/turn>/);
   assert.match(rendered, /<turn role="assistant"[^>]* stopped="aborted">\nDone\.\n<\/turn>/);
-  assert.match(rendered, /after-checkpoint="true">\nnext\n<\/turn>\n<\/previous-dialogue>$/);
+  assert.match(rendered, /checkpoint="after">\nnext\n<\/turn>\n<\/previous-dialogue>$/);
 });

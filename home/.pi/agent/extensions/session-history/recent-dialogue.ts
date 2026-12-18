@@ -28,12 +28,26 @@ export interface SourceRef {
   timestamp: string;
 }
 
-/** The last entry the caller's working map already covers: an entry ID, or a time when no ID is known. */
+/** The last entry the caller's working map already covers: an entry ID, a time, or both. */
 export interface DialogueCheckpoint {
+  /** When given, it decides coverage: the entry and its ancestors are covered. */
   entryId?: string;
-  /** ISO time or Unix milliseconds. Path entries at or before it count as covered. */
+  /**
+   * ISO time or Unix milliseconds. Alone, path entries at or before it are covered. With an
+   * `entryId` that is not on the path, it only tells later entries (`after`) from ones whose
+   * order is unknown (`uncovered`).
+   */
   timestamp?: string | number;
 }
+
+/**
+ * How an item stands against the checkpoint, set only when one was given.
+ * `covered`: the checkpoint already covers it (it is the checkpoint, or an ancestor of it).
+ * `after`: not covered, and written after the checkpoint: a possible later correction.
+ * `uncovered`: not covered, but not known to be later. It may predate the checkpoint on
+ * another branch, or the checkpoint is not in this session and no time orders them.
+ */
+export type Coverage = "covered" | "after" | "uncovered";
 
 export interface ReadRecentDialogueOptions {
   sessionFile: string;
@@ -55,8 +69,7 @@ export interface DialogueTurn {
   text: string;
   ref: SourceRef;
   tokens: number;
-  /** Set only when a checkpoint was given: whether the turn comes after the covered entry. */
-  afterCheckpoint?: boolean;
+  coverage?: Coverage;
   /** Skills the user invoked in this message; their expanded instructions are left out of `text`. */
   skills?: string[];
   images?: number;
@@ -68,30 +81,36 @@ export interface DialogueTurn {
 
 export type DialogueMarker =
   /** The session compacted its context here; earlier dialogue is still raw on disk and is included above. */
-  | { type: "compaction"; ref: SourceRef; firstKeptEntryId: string; afterCheckpoint?: boolean }
+  | { type: "compaction"; ref: SourceRef; firstKeptEntryId: string; coverage?: Coverage }
   /**
    * Before `ref`, the session wrote `discardedMessages` user or assistant messages that are not on the
    * active path: the conversation was rewound or navigated with /tree. `summarized`: `ref` is the
    * branch summary Pi wrote on navigating.
    */
-  | { type: "branch"; ref: SourceRef; summarized: boolean; discardedMessages: number; afterCheckpoint?: boolean }
+  | { type: "branch"; ref: SourceRef; summarized: boolean; discardedMessages: number; coverage?: Coverage }
   /** Lines just before `ref` (malformed) or the entry at `ref` (oversized user or assistant message) could not be read. */
-  | { type: "gap"; ref?: SourceRef; reason: "malformed-lines" | "oversized-entry"; count: number; afterCheckpoint?: boolean };
+  | { type: "gap"; ref?: SourceRef; reason: "malformed-lines" | "oversized-entry"; count: number; coverage?: Coverage };
 
 export type DialogueItem = DialogueTurn | DialogueMarker;
 
 export interface CheckpointResult {
   /**
-   * `found`: the covered entry is on the active path.
-   * `discarded`: it was seen on a discarded branch, so the conversation was rewound past it.
+   * `found`: the covered entry is on the active path (for a time: some path entry is at or before it).
+   * `discarded`: the entry is on a discarded branch: the conversation was rewound past it.
    * `not-found`: the whole readable path was scanned without it.
    * `not-reached`: the scan stopped (scan limit) before reaching it.
    */
   status: "found" | "discarded" | "not-found" | "not-reached";
-  /** Whether the caller's checkpoint named an entry or a time. */
+  /** Whether the caller's checkpoint named an entry or only a time. */
   by: "entry" | "time";
+  /** Where the checkpoint entry is: on the path when `found`, on the discarded branch when `discarded`. */
   ref?: SourceRef;
-  /** Dialogue after the checkpoint that is older than the recovered window: a gap the caller should know about. */
+  /**
+   * For `discarded`: the newest entry the active path shares with the checkpoint's branch. It and
+   * everything older are covered. Absent when the scan did not reach it.
+   */
+  branchPoint?: SourceRef;
+  /** Dialogue not covered by the checkpoint that is older than the recovered window: a gap the caller should know about. */
   omittedTurns: number;
   omittedTokens: number;
 }
@@ -335,7 +354,7 @@ function textOf(content: unknown): { text: string; images: number } {
 }
 
 type Extracted =
-  | { kind: "turn"; turn: Omit<DialogueTurn, "type" | "ref" | "tokens" | "afterCheckpoint"> }
+  | { kind: "turn"; turn: Omit<DialogueTurn, "type" | "ref" | "tokens" | "coverage"> }
   | { kind: "skip"; reason: keyof RecentDialogue["skipped"] }
   | { kind: "ignore" };
 
@@ -487,14 +506,17 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
     if (options.sessionId !== undefined && options.sessionId !== sessionId) return { ...result, status: "mismatch" };
 
     const checkpointId = options.checkpoint?.entryId;
-    const checkpointMs =
-      checkpointId === undefined && options.checkpoint?.timestamp !== undefined ? toMs(options.checkpoint.timestamp) : undefined;
-    const hasCheckpoint = checkpointId !== undefined || (checkpointMs !== undefined && !Number.isNaN(checkpointMs));
-    const checkpoint: CheckpointResult | undefined = hasCheckpoint
-      ? { status: "not-found", by: checkpointId !== undefined ? "entry" : "time", omittedTurns: 0, omittedTokens: 0 }
-      : undefined;
-    let checkpointFound = false;
-    let checkpointDiscarded = false;
+    const givenMs = options.checkpoint?.timestamp !== undefined ? toMs(options.checkpoint.timestamp) : NaN;
+    const checkpointMs = Number.isNaN(givenMs) ? undefined : givenMs;
+    const byTime = checkpointId === undefined && checkpointMs !== undefined;
+    const checkpoint: CheckpointResult | undefined =
+      checkpointId !== undefined || byTime
+        ? { status: "not-found", by: byTime ? "time" : "entry", omittedTurns: 0, omittedTokens: 0 }
+        : undefined;
+    // From here back along the path, entries are covered.
+    let covering = false;
+    // The next ancestor of a checkpoint seen on a discarded branch, followed until it meets the path.
+    let checkpointAncestor: string | null | undefined;
 
     // Newest first while scanning; reversed at the end.
     const collected: DialogueItem[] = [];
@@ -509,7 +531,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
     const state: ScanState = { scanned: 0, limitReached: false };
 
     const add = <T extends DialogueItem>(item: T): T => {
-      if (checkpoint) item.afterCheckpoint = !checkpointFound;
+      if (checkpoint && covering) item.coverage = "covered";
       collected.push(item);
       return item;
     };
@@ -558,7 +580,13 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
       }
 
       if (wanted !== undefined && linked.id !== wanted) {
-        if (linked.id === checkpointId) checkpointDiscarded = true;
+        if (checkpoint && linked.id === checkpointId) {
+          checkpoint.status = "discarded";
+          checkpoint.ref = { sessionId, entryId: linked.id, offset: line.offset, timestamp: linked.timestamp };
+          checkpointAncestor = linked.parentId;
+        } else if (checkpointAncestor !== undefined && linked.id === checkpointAncestor) {
+          checkpointAncestor = linked.parentId;
+        }
         if (isDialogueMessage(linked)) discardedMessages++;
         continue;
       }
@@ -569,12 +597,15 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
       wanted = linked.parentId;
       let branch: Extract<DialogueMarker, { type: "branch" }> | undefined;
 
-      // The checkpoint entry itself, and everything older, is covered.
-      if (checkpoint && !checkpointFound) {
-        if (checkpointId !== undefined ? linked.id === checkpointId : Date.parse(linked.timestamp) <= checkpointMs!) {
-          checkpointFound = true;
+      // The checkpoint entry, or where its discarded branch left the path, and everything older is covered.
+      if (checkpoint && !covering) {
+        if (byTime ? Date.parse(linked.timestamp) <= checkpointMs! : linked.id === checkpointId) {
+          covering = true;
           checkpoint.status = "found";
           checkpoint.ref = ref;
+        } else if (checkpointAncestor !== undefined && linked.id === checkpointAncestor) {
+          covering = true;
+          checkpoint.branchPoint = ref;
         }
       }
 
@@ -602,7 +633,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
           else if (extracted.kind === "turn") {
             const turn: DialogueTurn = { type: "turn", ...extracted.turn, ref, tokens: estimateTokens(extracted.turn.text) };
             if (collecting) admit(turn);
-            if (!collecting && checkpoint && !checkpointFound) {
+            if (!collecting && checkpoint && !covering) {
               checkpoint.omittedTurns++;
               checkpoint.omittedTokens += turn.tokens;
             }
@@ -612,7 +643,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
 
       previous = { ref, branch };
       if (wanted === null) break;
-      if (!collecting && (!checkpoint || checkpointFound)) break;
+      if (!collecting && (!checkpoint || covering)) break;
     }
 
     result.scannedBytes = state.scanned;
@@ -634,9 +665,19 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
         result.start = reason;
         if (malformedBetween > 0 && previous) add({ type: "gap", ref: previous.ref, reason: "malformed-lines", count: malformedBetween });
       }
-      if (checkpoint && !checkpointFound && state.limitReached) checkpoint.status = "not-reached";
+      if (checkpoint?.status === "not-found" && state.limitReached) checkpoint.status = "not-reached";
     }
-    if (checkpoint && !checkpointFound && checkpointDiscarded) checkpoint.status = "discarded";
+    if (checkpoint) {
+      // Items newer than the covered point: later when the checkpoint is on the path, else by time when one is known.
+      const orderMs = checkpoint.status === "discarded" ? Date.parse(checkpoint.ref!.timestamp) : checkpointMs;
+      for (const item of collected) {
+        if (item.coverage) continue;
+        const later =
+          checkpoint.status === "found" ||
+          (orderMs !== undefined && item.ref !== undefined && Date.parse(item.ref.timestamp) > orderMs);
+        item.coverage = later ? "after" : "uncovered";
+      }
+    }
     result.checkpoint = checkpoint;
     result.items = collected.reverse();
     return result;
@@ -708,26 +749,35 @@ export function renderRecentDialogue(dialogue: RecentDialogue): string {
     else if (dialogue.start === "scan-limit") lines.push("The read stopped at its size limit; older dialogue may exist before the first turn shown.");
     else if (dialogue.start === "missing-parent") lines.push("History before the first turn shown is missing from the file.");
     const cp = dialogue.checkpoint;
+    if (cp) {
+      lines.push(
+        'Each item\'s checkpoint attribute says how it stands against the working map\'s checkpoint: "covered" (the map already covers it), "after" (written after it: a possible later correction), or "uncovered" (not covered, but not known to be later).',
+      );
+    }
     if (cp?.status === "found") {
-      lines.push(`The checkpoint is entry ${cp.ref!.entryId}; turns marked after-checkpoint="true" came after it.`);
+      lines.push(cp.by === "time" ? "The checkpoint is a time within this session." : `The checkpoint is entry ${cp.ref!.entryId} on this session's path.`);
     } else if (cp?.status === "discarded") {
-      lines.push("The checkpoint entry is on a discarded branch: the conversation was rewound past it, so every turn shown comes after it.");
+      lines.push(
+        cp.branchPoint
+          ? `The checkpoint entry ${cp.ref!.entryId} is on a discarded branch: the conversation was rewound to entry ${cp.branchPoint.entryId} after it. That entry and older ones are covered.`
+          : `The checkpoint entry ${cp.ref!.entryId} is on a discarded branch, and the read did not reach where it left this path, so nothing shown is known to be covered.`,
+      );
     } else if (cp?.status === "not-found") {
       lines.push(
         cp.by === "time"
-          ? "No entry on this session's readable path is at or before the checkpoint time, so every turn shown comes after it."
-          : "The checkpoint entry is not on this session's path, so every turn shown comes after it.",
+          ? "No entry on this session's readable path is at or before the checkpoint time: everything shown comes after it."
+          : "The checkpoint entry is not in this session, so nothing shown is known to be covered.",
       );
     } else if (cp?.status === "not-reached") {
       lines.push("The read stopped before reaching the checkpoint; dialogue between it and the first turn shown may be missing.");
     }
     if (cp && cp.omittedTurns > 0) {
-      lines.push(`${cp.omittedTurns} turn(s) after the checkpoint are older than this window and are not shown.`);
+      lines.push(`${cp.omittedTurns} turn(s) not covered by the checkpoint are older than this window and are not shown.`);
     }
     if (dialogue.items.length === 0) lines.push("No dialogue on the session's path.");
   }
   for (const item of dialogue.items) {
-    const after = item.afterCheckpoint === undefined ? "" : ` after-checkpoint="${item.afterCheckpoint}"`;
+    const after = item.coverage === undefined ? "" : ` checkpoint="${item.coverage}"`;
     const at = item.ref ? ` entry="${attribute(item.ref.entryId)}" at="${attribute(item.ref.timestamp)}"` : "";
     if (item.type === "turn") {
       const extra = [
