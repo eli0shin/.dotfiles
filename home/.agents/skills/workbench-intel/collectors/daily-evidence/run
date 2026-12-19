@@ -34,9 +34,10 @@ EASTERN = ZoneInfo("America/New_York")
 OUT = "daily-evidence"
 FIRST_WINDOW = timedelta(days=7)  # the daily update reads a week of stated work
 OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmless
-ASK_DAYS = 7  # an unanswered ask is re-checked, then dropped, after a week
-FOLLOW_DAYS = 3  # a merged PR's deploys are followed this long
-KEEP_DAYS = 14  # resolved items stay in the ledger this long
+# Read windows. An item past its window isn't read again and keeps its last read, with when that was.
+RECHECK_DAYS = 7  # a Slack ask with no reply is re-read for replies this long after its latest mention
+FOLLOW_DAYS = 3  # a merged PR's deploys are read this long after the merge
+KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
 MAX_THREADS = 40  # Slack threads read per run
@@ -72,7 +73,7 @@ Eli's corrections to daily evidence. The daily-evidence collector reads this fil
 
 - `resolved`: treat the item as handled. New activity after that time reopens it.
 - `mute`: keep the item out of the evidence entirely until the line is removed.
-- `not-urgent`: drop its attention flag until a new reason appears.
+- `not-urgent`: record that Eli said so, next to the item.
 
 """
 
@@ -363,13 +364,11 @@ def follow_through(run: Run, repo: str, number: int, url: str, title: str, merge
     update = {
         "key": key, "kind": "deploy", "title": f"Follow-through: {title}", "url": url, "state": "open",
         "phase": ", ".join(f"{env} {state}" for env, state in sorted(envs.items())) or "no deployments recorded",
-        "attention": None, "activity": iso(merged_at),
-        "expires": iso((merged_at or run.now) + timedelta(days=FOLLOW_DAYS)),
-        "facts": {"repo": repo, "number": number, "merged_at": iso(merged_at), "environments": envs, "unchecked": unchecked},
+        "activity": iso(merged_at),
+        "facts": {"repo": repo, "number": number, "merged_at": iso(merged_at), "environments": envs, "unchecked": unchecked,
+                  "checked": iso(run.now)},
     }
     failed = [env for env, state in sorted(envs.items()) if state in ("failure", "error")]
-    if failed:
-        update["attention"] = {"reason": f"deploy to {', '.join(failed)} failed", "urgent": True}
     reached = [env for env, state in envs.items() if production(env) and state == "success"]
     if reached and not failed:
         update["state"] = "resolved"
@@ -391,17 +390,14 @@ def collect_github(run: Run) -> None:
         view = pr_view(run, url, "reviewDecision,statusCheckRollup,isDraft,mergeable")
         draft = bool(view.get("isDraft", pr.get("isDraft")))
         checks, failing = checks_state(view.get("statusCheckRollup") or [])
-        decision = view.get("reviewDecision")
-        attention = None
-        if checks == "failing":
-            attention = {"reason": f"checks failing: {', '.join(failing[:3])}", "urgent": True}
-        elif decision == "CHANGES_REQUESTED":
-            attention = {"reason": "changes requested", "urgent": True}
-        elif decision == "APPROVED" and checks in ("passing", "none") and not draft:
-            attention = {"reason": "approved and green: ready to merge", "urgent": False}
+        # The phase holds each fact whose change is recorded: review, checks and conflicts.
+        phase = [review_phase(view.get("reviewDecision"), draft),
+                 f"checks failing: {', '.join(failing[:3])}" if failing else f"checks {checks}"]
+        if view.get("mergeable") == "CONFLICTING":
+            phase.append("merge conflicts")
         run.updates.append({
             "key": key, "kind": "pr", "title": pr.get("title") or key, "url": url, "state": "open",
-            "phase": review_phase(decision, draft), "attention": attention,
+            "phase": "; ".join(phase),
             "facts": {"repo": repo, "number": pr["number"], "checks": checks, "failing_checks": failing,
                       "mergeable": view.get("mergeable")},
         })
@@ -426,7 +422,7 @@ def collect_github(run: Run) -> None:
     for key, (repo, number, url, title, moment, state) in finished.items():
         merged_pr = state == "MERGED"
         run.updates.append({
-            "key": key, "kind": "pr", "title": title or key, "url": url, "state": "resolved", "attention": None,
+            "key": key, "kind": "pr", "title": title or key, "url": url, "state": "resolved",
             "phase": "merged" if merged_pr else "closed", "activity": iso(moment),
             "resolution": f"merged {eastern(moment)}" if merged_pr and moment else ("merged" if merged_pr else "closed without merging"),
             "facts": {"repo": repo, "number": number},
@@ -439,24 +435,20 @@ def collect_github(run: Run) -> None:
             title = item.get("title", "").removeprefix("Follow-through: ")
             follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
 
-    # Action items waiting on a PR: a merged or closed PR clears that blocker. Without a
-    # whole read of the action items, their blocker evidence stays as it was.
+    # Action items waiting on a PR: each PR's state. Without a whole read of the action
+    # items, their blocker evidence stays as it was.
     if not run.actions_read:
         return
     for key, prs in run.waiting_prs.items():
-        cleared, blockers = [], []
+        blockers = []
         for pr in prs:
             repo, number = pr.removeprefix("pr:").rsplit("#", 1)
             view = pr_view(run, f"https://github.com/{repo}/pull/{number}", "state,mergedAt,closedAt,title")
-            state = (view.get("state") or "").lower()
-            blockers.append({"pr": pr, "state": state})
-            if state in ("merged", "closed"):
-                cleared.append(f"{view.get('title') or pr} {state}")
-        attention = {"reason": f"blocker cleared: {'; '.join(cleared)}", "urgent": False} if cleared else None
-        run.updates.append({"key": key, "attention": attention, "facts": {"blockers": blockers}})
+            blockers.append({"pr": pr, "state": (view.get("state") or "").lower()})
+        run.updates.append({"key": key, "facts": {"blockers": blockers}})
     for key in run.open_previous("action"):
-        if key not in run.waiting_prs and (run.previous[key].get("attention") or run.previous[key].get("facts", {}).get("blockers")):
-            run.updates.append({"key": key, "attention": None, "facts": {"blockers": []}})
+        if key not in run.waiting_prs and run.previous[key].get("facts", {}).get("blockers"):
+            run.updates.append({"key": key, "facts": {"blockers": []}})
 
 
 # --- Slack ------------------------------------------------------------------
@@ -514,7 +506,7 @@ def collect_slack(run: Run) -> None:
             cut = last
             notes.append(f"more than {MAX_SEARCH_PAGES} pages of mentions; those after {eastern(datetime.fromtimestamp(last, timezone.utc))} are read next run")
 
-    cutoff = run.now - timedelta(days=ASK_DAYS)
+    cutoff = run.now - timedelta(days=RECHECK_DAYS)
     known = {}
     for key, item in run.open_previous("slack").items():
         facts = item.get("facts", {})
@@ -548,15 +540,13 @@ def collect_slack(run: Run) -> None:
         update = {
             "key": key, "kind": "slack", "title": f"Slack ask from {ask['from']} in {ask['where']}",
             "url": ask["permalink"], "state": "open", "activity": iso(asked_at),
-            "expires": iso(asked_at + timedelta(days=ASK_DAYS)),
             "facts": {"channel": ask["channel"], "root": ask["root"], "ask_ts": f"{latest:.6f}", "asked_at": iso(asked_at),
                       "direct": ask["direct"], "where": ask["where"], "from": ask["from"], "text": ask["text"],
                       "checked": iso(run.now)},
         }
         if replies:
-            update["state"] = "resolved"
+            update["state"] = "replied"
             update["resolution"] = f"Eli replied {eastern(parse(replies[0]['ts']))}"
-            update["expires"] = None
         run.updates.append(update)
 
 
@@ -610,9 +600,9 @@ def collect_mail(run: Run) -> None:
         reply = answered.get(ask["facts"]["thread"])
         moment = parse(ask["activity"])
         if reply and moment and reply > moment:
-            ask.update({"state": "resolved", "resolution": f"Eli replied by mail {eastern(reply)}", "expires": None})
+            ask.update({"state": "replied", "resolution": f"Eli replied by mail {eastern(reply)}"})
         else:
-            ask.update({"state": "open", "expires": iso((moment or run.now) + timedelta(days=ASK_DAYS))})
+            ask["state"] = "open"
         run.updates.append(ask)
 
 
@@ -676,17 +666,15 @@ def collect_reminders(run: Run) -> None:
         update = {
             "key": key, "kind": "reminder", "title": reminder.get("title") or "(untitled reminder)", "url": None,
             "state": "resolved" if done else "open", "phase": f"due {eastern(due)}" if due else "no due time",
-            "attention": None, "facts": {"due": iso(due), "list": reminder.get("list")},
+            "facts": {"due": iso(due), "list": reminder.get("list")},
         }
         if done:
             update["resolution"] = "completed"
-        elif due and due < run.now:
-            update["attention"] = {"reason": f"overdue since {eastern(due)}", "urgent": True}
         if not done or key in run.previous:
             run.updates.append(update)
     for key in run.open_previous("reminder"):
         if key not in seen:
-            run.updates.append({"key": key, "state": "gone", "resolution": "no longer due today (rescheduled or deleted)", "attention": None})
+            run.updates.append({"key": key, "state": "gone", "resolution": "no longer due today (rescheduled or deleted)"})
 
 
 SOURCES = [
@@ -734,10 +722,7 @@ def apply_correction(item: dict, correction: dict | None) -> None:
             item["state"] = "resolved"
             item["resolution"] = f"Eli: {correction['note'] or 'resolved'}"
             item["correction"]["applied"] = True
-    elif correction["verb"] == "not-urgent" and item.get("attention"):
-        if (parse(item["attention"].get("since")) or correction["at"]) <= correction["at"]:
-            item["attention"] = None
-            item["correction"]["applied"] = True
+    # `not-urgent` changes nothing: it is Eli's word on the item, kept beside it for whoever reads it.
 
 
 # --- reconciling ------------------------------------------------------------
@@ -746,7 +731,7 @@ def apply_correction(item: dict, correction: dict | None) -> None:
 def reconcile(run: Run, corrections: dict) -> list[dict]:
     """Merges this run's updates into the ledger and returns each change, once.
 
-    Sources write an item's evidence (state, resolution, attention); Eli's
+    Sources write an item's evidence (state, resolution); Eli's
     corrections apply on top of it every run and are never saved into it, so
     dropping a correction brings the evidence back.
     """
@@ -762,11 +747,6 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
                 continue
             if field == "facts":
                 item.setdefault("facts", {}).update(value)
-            elif field == "attention":
-                prior = evidence.get("attention") or {}
-                if value:
-                    value = {**value, "since": prior.get("since") if prior.get("reason") == value["reason"] else now}
-                evidence["attention"] = value
             elif field in ("state", "resolution"):
                 evidence[field] = value
             else:
@@ -782,7 +762,6 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         evidence = item.get("evidence", {})
         item["state"] = evidence.get("state")
         item["resolution"] = evidence.get("resolution")
-        item["attention"] = copy.deepcopy(evidence.get("attention"))
         apply_correction(item, corrections.get(key))
         if not item["resolution"]:
             item.pop("resolution")
@@ -805,21 +784,17 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
                 changes.append(("changed", f"{before['phase']} → {item['phase']}"))
             if item.get("tracked_by") and not before.get("tracked_by"):
                 changes.append(("tracked", f"action item {item['tracked_by']}"))
-        was = ((before or {}).get("attention") or {}).get("reason")
-        reason = (item.get("attention") or {}).get("reason")
-        if reason and reason != was:
-            changes.append(("attention", reason))
-        elif was and not reason and item["state"] == "open":
-            changes.append(("attention cleared", was))
-        if (item.get("correction") or {}).get("applied"):
-            # Eli made this change himself; it isn't news to him.
-            changes = [c for c in changes if c[0] not in ("resolved", "attention cleared")]
+            # A PR an action item waits on: each change in its state.
+            was = {b["pr"]: b["state"] for b in before.get("facts", {}).get("blockers") or []}
+            for blocker in item.get("facts", {}).get("blockers") or []:
+                if was.get(blocker["pr"]) != blocker["state"]:
+                    changes.append(("blocker", f"{blocker['pr'].removeprefix('pr:')} {blocker['state'] or 'state unknown'}"))
         if before and changes:
             item["updated"] = now
         for change, detail in changes:
-            events.append({"at": now, "key": key, "kind": item.get("kind"), "title": item.get("title"), "change": change,
-                           "detail": detail, "urgent": change == "attention" and bool((item.get("attention") or {}).get("urgent"))})
+            events.append({"at": now, "key": key, "kind": item.get("kind"), "title": item.get("title"), "change": change, "detail": detail})
 
+    # Calendar items expire once their day is over; everything else leaves only after it closed.
     keep = run.now - timedelta(days=KEEP_DAYS)
     for key in list(items):
         item = items[key]
@@ -838,7 +813,15 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
 def line_for(item: dict) -> str:
     link = f" ({item['url']})" if item.get("url") else ""
     tracked = f"; tracked by action item {item['tracked_by']}" if item.get("tracked_by") else ""
-    return f"**{item.get('title')}**{link} `{item['key']}`{tracked}"
+    correction = item.get("correction") or {}
+    said = f"; Eli: not urgent{' (' + correction['note'] + ')' if correction.get('note') else ''}" if correction.get("verb") == "not-urgent" else ""
+    return f"**{item.get('title')}**{link} `{item['key']}`{tracked}{said}"
+
+
+def last_read(item: dict, now: datetime, what: str) -> str:
+    """When an item past its read window was last read; nothing after that is known."""
+    checked = parse(item.get("facts", {}).get("checked"))
+    return f"; {what} last read {eastern(checked)}" if checked and checked < now else ""
 
 
 def render(run: Run, unread: list[str], covers_from: str) -> str:
@@ -873,16 +856,12 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         if lines:
             out.extend(["", f"## {title}", "", *lines])
 
-    attention = sorted((i for i in open_items if i.get("attention")), key=lambda i: (not i["attention"].get("urgent"), i["attention"].get("since") or ""))
-    section("Needs attention", [
-        f"- {'Urgent: ' if i['attention'].get('urgent') else ''}{i['attention']['reason']}, since {eastern(parse(i['attention']['since']))}. {line_for(i)}"
-        for i in attention
-    ])
     # An ask an action item already tracks is covered by that item, not listed twice.
     asks = sorted((i for i in by_kind("slack", "mail") if not i.get("tracked_by")), key=lambda i: i.get("activity") or "")
-    section("Open asks", [
+    section("Asks with no reply from Eli seen", [
         f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" + (f': "{i["facts"]["text"]}"' if i.get("facts", {}).get("text") else "")
         + (f" ({i['correction']['superseded']})" if (i.get("correction") or {}).get("superseded") else "")
+        + last_read(i, run.now, "replies")
         for i in asks
     ])
     schedule = sorted(by_kind("event"), key=lambda i: i["facts"].get("start") or "")
@@ -890,10 +869,11 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
             + [f"- Out: **{i['title']}**, {i['phase']}" for i in sorted(by_kind("ooo"), key=lambda i: i["facts"].get("start") or "")]
             + [f"- Reminder: **{i['title']}**, {i['phase']}" for i in sorted(by_kind("reminder"), key=lambda i: i["facts"].get("due") or "")])
     section("Open PRs", [
-        f"- {line_for(i)}: {i.get('phase')}, checks {i['facts'].get('checks')}" for i in sorted(by_kind("pr"), key=lambda i: i["key"])
+        f"- {line_for(i)}: {i.get('phase')}" for i in sorted(by_kind("pr"), key=lambda i: i["key"])
     ])
     section("Merged PR follow-through", [
         f"- {line_for(i)}: {i.get('phase')}" + (f"; unchecked in its body: {'; '.join(i['facts']['unchecked'])}" if i["facts"].get("unchecked") else "")
+        + last_read(i, run.now, "deployments")
         for i in sorted(by_kind("deploy"), key=lambda i: i["key"])
     ])
     section("Waiting on others", [
@@ -902,8 +882,8 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         for i in sorted(by_kind("action"), key=lambda i: i["key"]) if i["facts"].get("status") == "waiting"
     ])
     todays = [e for e in run.ledger["events"] if (parse(e["at"]) or run.now).astimezone(EASTERN).date() == today]
-    resolved_keys = {e["key"] for e in todays if e["change"] in ("resolved", "gone")}
-    section("Resolved today", [
+    resolved_keys = {e["key"] for e in todays if e["change"] in ("resolved", "replied", "gone")}
+    section("Closed today", [
         f"- {line_for(run.ledger['items'][key])}: {run.ledger['items'][key].get('resolution')}"
         for key in sorted(resolved_keys) if key in run.ledger["items"] and run.ledger["items"][key].get("state") != "open" and not run.ledger["items"][key].get("muted")
     ])
@@ -939,7 +919,7 @@ def main() -> int:
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3
     if now - run.since < timedelta(minutes=1):
-        write_result({"outcome": "quiet", "coverage": {"from": iso(run.since), "through": iso(run.since)},
+        write_result({"outcome": "unchanged", "coverage": {"from": iso(run.since), "through": iso(run.since)},
                       "summary": f"Already covered through {eastern(run.since)}", "artifacts": [], "sources": [f"{OUT}/ledger.json"]})
         return 0
 
@@ -985,17 +965,13 @@ def main() -> int:
 
     gaps = [{"source": name, "state": s["state"], "error": s["error"], "since": s.get("since"), "through": s.get("through")}
             for name, s in run.sources.items() if s.get("state") != "ok"]
-    attention = [e for e in events if e["change"] == "attention"]
-    urgent = [e for e in attention if e["urgent"]]
     if events:
         summary = f"{len(events)} change{'s' if len(events) != 1 else ''}"
-        if attention:
-            summary += f", {len(attention)} needing attention" + (f" ({len(urgent)} urgent)" if urgent else "")
     else:
         summary = f"No changes, {eastern(run.since)} – {eastern(now)}"
     rel = lambda p: str(p.relative_to(workbench))
     result = {
-        "outcome": "material" if events else "quiet",
+        "outcome": "changed" if events else "unchanged",
         "coverage": {"from": iso(run.since), "through": iso(now)},
         "summary": summary,
         "artifacts": [rel(digest)] if events else [],

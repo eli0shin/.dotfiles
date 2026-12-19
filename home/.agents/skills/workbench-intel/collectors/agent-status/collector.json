@@ -1,5 +1,5 @@
 {
-  "description": "Agent triage all day: classifies every live Pi session in pi-roster with the agent-status criteria and keeps the result in agents/",
+  "description": "Agent evidence all day: what every live Pi session in pi-roster and its PRs show, kept in agents/",
   "every_minutes": 10,
   "stale_after_minutes": 30,
   "timeout_minutes": 5,

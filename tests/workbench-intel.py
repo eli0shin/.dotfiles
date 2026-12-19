@@ -25,11 +25,11 @@ printf '%s\\n' "$*" >> "$LAUNCHCTL_CALLS"
 case "$1" in print) [ -e "$LAUNCHCTL_LOADED" ] ;; bootstrap) touch "$LAUNCHCTL_LOADED" ;; bootout) rm -f "$LAUNCHCTL_LOADED" ;; esac
 """
 
-# A synthetic collector: writes notes/ per STUB_<NAME> (quiet, material, fail, hang, dirty-fail).
+# A synthetic collector: writes notes/ per STUB_<NAME> (unchanged, changed, fail, hang, dirty-fail).
 SYNTHETIC_RUN = """#!/bin/sh
 name=$WORKBENCH_INTEL_COLLECTOR
 mode=$(printenv "STUB_$(echo "$name" | tr a-z- A-Z_)")
-mode=${mode:-quiet}
+mode=${mode:-unchanged}
 echo "$name $mode" >> "$RUN_LOG"
 out=$WORKBENCH_DIR/$name
 mkdir -p "$out"
@@ -47,8 +47,8 @@ case "$mode" in
 esac
 echo "$WORKBENCH_INTEL_NOW" > "$out/cursor"
 artifacts='[]'
-case "$mode" in edit-same|commit-other|commit-same) mode=quiet ;; esac
-if [ "$mode" = material ]; then
+case "$mode" in edit-same|commit-other|commit-same) mode=unchanged ;; esac
+if [ "$mode" = changed ]; then
   echo "# Report" > "$out/report.md"
   artifacts="[\\"$name/report.md\\"]"
 fi
@@ -66,7 +66,7 @@ keys = ("WORKBENCH_INTEL_READ_ROOTS", "WORKBENCH_INTEL_WRITE_ROOTS", "WORKBENCH_
 pathlib.Path(os.environ["PI_ARGS"]).write_text(json.dumps(
     {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in keys},
      "gathered": pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "dossier.md").is_file()}))
-mode = os.environ.get("STUB_PI", "quiet")
+mode = os.environ.get("STUB_PI", "unchanged")
 if mode != "notools":  # the real collector extension records this when Pi loads it
     pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "tools-loaded.json").write_text("{}")
 efforts = pathlib.Path("changes/efforts.md")
@@ -79,7 +79,7 @@ if mode == "wrong-cursor":
 through = os.environ["STUB_THROUGH"]
 text = efforts.read_text()
 efforts.write_text(text.replace(text.splitlines()[1], "Covers-Through: " + through))
-if mode == "material":
+if mode == "changed":
     pathlib.Path("changes/2026-12-18-1300.md").write_text(
         "---\\nCovers-From: x\\nCovers-Through: y\\n---\\n\\n# FFS changes, Dec 18 12:00 PM – 1:00 PM\\n\\n"
         "- **Synthetic effort starts.** Alex, Dec 18. First PR (#1).\\n- **New page.** Sam, Dec 18. Added (#2).\\n")
@@ -201,13 +201,13 @@ class ScheduleTests(Harness):
         self.cli("enable", "alpha", "--every", "60")
         self.cli("enable", "beta", "--every", "15")
         self.assertEqual(self.cli("tick").stdout, "")
-        self.assertEqual(self.runs(), ["alpha quiet", "beta quiet"])
+        self.assertEqual(self.runs(), ["alpha unchanged", "beta unchanged"])
         self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
         self.assertEqual(len(self.runs()), 2)
         self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
-        self.assertEqual(self.runs()[2:], ["beta quiet"])
+        self.assertEqual(self.runs()[2:], ["beta unchanged"])
         self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
-        self.assertEqual(self.runs()[3:], ["alpha quiet", "beta quiet"])
+        self.assertEqual(self.runs()[3:], ["alpha unchanged", "beta unchanged"])
 
     def test_unknown_collector_and_too_short_cadence_are_refused(self):
         self.collector("alpha")
@@ -219,38 +219,38 @@ class ScheduleTests(Harness):
 
 
 class RunTests(Harness):
-    def test_quiet_run_commits_only_its_own_paths(self):
+    def test_unchanged_run_commits_only_its_own_paths(self):
         self.collector("alpha")
         write(self.workbench / "people.md", "# People\n\nEdited by hand, uncommitted.\n")
         result = self.cli("refresh", "alpha")
-        self.assertEqual(result.stdout, "alpha: quiet, covers start – 2026-12-18T18:00:00Z\n")
+        self.assertEqual(result.stdout, "alpha: unchanged, covers start – 2026-12-18T18:00:00Z\n")
         self.assertEqual(self.subjects()[0], "alpha: through 2026-12-18T18:00:00Z")
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["alpha/cursor"])
         self.assertEqual(self.git("status", "--porcelain").strip(), "M people.md")
         entry = self.status("alpha")
         self.assertEqual(entry["state"], "fresh")
         self.assertEqual(entry["covers_through"], "2026-12-18T18:00:00Z")
-        self.assertIsNone(entry["latest_material"])
+        self.assertIsNone(entry["latest_change"])
 
-    def test_material_run_exposes_its_artifact(self):
+    def test_changed_run_exposes_its_artifact(self):
         self.collector("alpha")
-        self.cli("refresh", "alpha", STUB_ALPHA="material")
+        self.cli("refresh", "alpha", STUB_ALPHA="changed")
         self.cli("refresh", "alpha", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
         entry = self.status("alpha")
-        self.assertEqual(entry["latest_material"]["artifacts"], ["alpha/report.md"])
-        self.assertEqual(entry["latest_material"]["coverage"]["through"], "2026-12-18T18:00:00Z")
-        self.assertEqual(entry["last_success"]["outcome"], "quiet")
+        self.assertEqual(entry["latest_change"]["artifacts"], ["alpha/report.md"])
+        self.assertEqual(entry["latest_change"]["coverage"]["through"], "2026-12-18T18:00:00Z")
+        self.assertEqual(entry["last_success"]["outcome"], "unchanged")
         self.assertEqual(entry["last_success"]["coverage"]["from"], "2026-12-18T18:00:00Z")
         line = self.cli("status", "alpha", WORKBENCH_INTEL_NOW="2026-12-18T19:30:00Z").stdout
         self.assertIn("alpha: fresh; covers through 2026-12-18T19:00:00Z (30m ago)", line)
-        self.assertIn("latest material: alpha material [alpha/report.md]", line)
+        self.assertIn("latest change: alpha changed [alpha/report.md]", line)
 
     def test_a_run_never_touches_the_checkout_until_it_lands(self):
         self.collector("alpha")
         write(self.workbench / "people.md", "# People\n\nStaged by hand.\n")
         self.git("add", "people.md")
         write(self.workbench / "notes.md", "untracked by hand\n")
-        self.cli("refresh", "alpha", STUB_ALPHA="material")
+        self.cli("refresh", "alpha", STUB_ALPHA="changed")
         self.assertEqual(sorted(self.git("status", "--porcelain").splitlines()), ["?? notes.md", "M  people.md"])
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["alpha/cursor", "alpha/report.md"])
         self.assertFalse((self.state / "collectors/alpha/worktree").exists())
@@ -347,7 +347,7 @@ class RunTests(Harness):
         self.assertEqual(self.runs(), [])
         (self.workbench / "alpha/cursor").unlink()
         self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")
-        self.assertEqual(self.runs(), ["alpha quiet"])
+        self.assertEqual(self.runs(), ["alpha unchanged"])
 
     def test_missing_requirement_is_unavailable(self):
         self.collector("alpha", requires=["skills/alpha/SKILL.md"])
@@ -377,7 +377,7 @@ class RunTests(Harness):
         self.assertEqual(self.cli("refresh", "alpha").stdout, "alpha: already running (beta run r1)\n")
         # An expired record no longer holds the lock, even if its PID is alive again.
         self.cli("tick", WORKBENCH_INTEL_NOW="2026-12-18T19:05:00Z")
-        self.assertEqual(self.runs(), ["alpha quiet"])
+        self.assertEqual(self.runs(), ["alpha unchanged"])
         self.assertFalse(lock.exists())
 
     def test_restart_recovers_an_interrupted_run(self):
@@ -399,7 +399,7 @@ class RunTests(Harness):
             "last_counted_attempt": {"started": "2026-12-18T16:00:00Z"},
         }))
         self.assertEqual(self.cli("tick").returncode, 0)
-        self.assertEqual(self.runs(), ["alpha quiet"])
+        self.assertEqual(self.runs(), ["alpha unchanged"])
         saved = self.state / "collectors/alpha/runs/20261218T170000Z/partial-untracked/alpha/half-written.md"
         self.assertEqual(saved.read_text(), "half\n")
         self.assertFalse((self.workbench / "alpha/half-written.md").exists())
@@ -425,7 +425,7 @@ class RunTests(Harness):
     def test_recovery_stops_a_live_run_started_since_boot(self):
         self.collector("alpha")
         self.assertIsNotNone(self.interrupted_with_live_group("2026-12-18T17:00:00Z", "2026-12-18T09:00:00Z"))
-        self.assertEqual(self.status("alpha")["last_attempt"]["result"], "quiet")
+        self.assertEqual(self.status("alpha")["last_attempt"]["result"], "unchanged")
 
     def test_recovery_never_signals_a_process_group_after_a_reboot(self):
         # The recorded group ID now belongs to an unrelated process: it must survive.
@@ -447,7 +447,7 @@ class RunTests(Harness):
         released = datetime.now(timezone.utc).replace(microsecond=0)
         shutil.rmtree(lock)
         out, err = waiting.communicate(timeout=60)
-        self.assertIn("alpha: quiet", out, err)
+        self.assertIn("alpha: unchanged", out, err)
         started = datetime.fromisoformat(self.status("alpha")["last_attempt"]["started"].replace("Z", "+00:00"))
         self.assertGreaterEqual(started, released)
 
@@ -505,14 +505,14 @@ class FfsChangesTests(Harness):
     def pi_args(self):
         return self.pi_call()["argv"]
 
-    def test_quiet_window_advances_the_cursor_and_commits_with_the_skill_message(self):
+    def test_window_without_a_report_advances_the_cursor_and_commits_with_the_skill_message(self):
         result = self.cli("refresh", "ffs-changes")
-        self.assertEqual(result.stdout, "ffs-changes: quiet, covers 2026-12-18T17:00:00Z – 2026-12-18T18:00:00Z\n")
+        self.assertEqual(result.stdout, "ffs-changes: unchanged, covers 2026-12-18T17:00:00Z – 2026-12-18T18:00:00Z\n")
         self.assertEqual(self.subjects()[0], "changes: Dec 18 12:00 PM – Dec 18 1:00 PM")
         self.assertEqual(self.git("status", "--porcelain"), "")
         entry = self.status("ffs-changes")
-        self.assertEqual(entry["last_success"]["summary"], "Nothing material, Dec 18 12:00 PM – Dec 18 1:00 PM")
-        self.assertIsNone(entry["latest_material"])
+        self.assertEqual(entry["last_success"]["summary"], "No new report, Dec 18 12:00 PM – Dec 18 1:00 PM")
+        self.assertIsNone(entry["latest_change"])
 
     def test_pi_runs_with_only_the_collector_tools_after_gather(self):
         self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_MODEL="ignored-because-only-the-schedule-sets-it")
@@ -553,20 +553,20 @@ class FfsChangesTests(Harness):
         self.cli("refresh", "ffs-changes")
         self.assertEqual(self.pi_call()["env"]["WORKBENCH_INTEL_GITHUB_REPO"], "owner/name")
 
-    def test_a_second_refresh_in_the_same_minute_is_a_quiet_no_op(self):
-        self.cli("refresh", "ffs-changes", STUB_PI="material")
+    def test_a_second_refresh_in_the_same_minute_is_an_unchanged_no_op(self):
+        self.cli("refresh", "ffs-changes", STUB_PI="changed")
         commits = self.subjects()
         Path(self.env["GATHER_ARGS"]).unlink()
         Path(self.env["PI_ARGS"]).unlink()
         result = self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_NOW="2026-12-18T18:00:40Z")
         self.assertEqual((result.returncode, result.stdout),
-                         (0, "ffs-changes: quiet, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z\n"))
+                         (0, "ffs-changes: unchanged, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z\n"))
         self.assertFalse(Path(self.env["GATHER_ARGS"]).exists())
         self.assertFalse(Path(self.env["PI_ARGS"]).exists())
         self.assertEqual(self.subjects(), commits)
         entry = self.status("ffs-changes")
         self.assertEqual((entry["state"], entry["covers_through"], entry["consecutive_failures"]), ("fresh", "2026-12-18T18:00:00Z", 0))
-        self.assertEqual(entry["latest_material"]["artifacts"], ["changes/2026-12-18-1300.md"])
+        self.assertEqual(entry["latest_change"]["artifacts"], ["changes/2026-12-18-1300.md"])
         self.assertEqual(entry["last_success"]["summary"], "Already covered through Dec 18 1:00 PM")
 
     def test_a_cursor_ahead_of_now_is_a_failure_not_a_no_op(self):
@@ -600,17 +600,17 @@ class FfsChangesTests(Harness):
         args = self.pi_args()
         self.assertEqual(args[args.index("--model") + 1], "fake-bridge/some-model")
 
-    def test_material_window_exposes_the_new_report(self):
-        self.cli("refresh", "ffs-changes", STUB_PI="material")
+    def test_window_with_a_report_exposes_the_new_report(self):
+        self.cli("refresh", "ffs-changes", STUB_PI="changed")
         entry = self.status("ffs-changes")
-        material = entry["latest_material"]
-        self.assertEqual(material["artifacts"], ["changes/2026-12-18-1300.md"])
-        self.assertEqual(material["summary"], "FFS changes, Dec 18 12:00 PM – 1:00 PM: 2 items")
-        self.assertEqual(material["coverage"], {"from": "2026-12-18T17:00:00Z", "through": "2026-12-18T18:00:00Z"})
+        changed = entry["latest_change"]
+        self.assertEqual(changed["artifacts"], ["changes/2026-12-18-1300.md"])
+        self.assertEqual(changed["summary"], "FFS changes, Dec 18 12:00 PM – 1:00 PM: 2 items")
+        self.assertEqual(changed["coverage"], {"from": "2026-12-18T17:00:00Z", "through": "2026-12-18T18:00:00Z"})
         self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()),
                          ["changes/2026-12-18-1300.md", "changes/efforts.md"])
 
-    def test_unreadable_source_is_a_failure_not_a_quiet_window(self):
+    def test_unreadable_source_is_a_failure_not_an_unchanged_window(self):
         result = self.cli("refresh", "ffs-changes", STUB_PI="unreachable")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Covers-Through is 2026-12-18T17:00:00Z, not the window's end 2026-12-18T18:00:00Z: GitHub: gh auth expired", result.stdout)
@@ -819,7 +819,7 @@ class MeetingsTests(Harness):
         self.recording(mid, status="recording", turns=None, results=None)
         self.evidence_for(mid, [DECISION])
         first = self.refresh("2026-12-18T15:30:00Z")
-        self.assertEqual(first.stdout, f"meetings: quiet, covers 2026-12-17T15:30:00Z – {EARLY}\n")
+        self.assertEqual(first.stdout, f"meetings: unchanged, covers 2026-12-17T15:30:00Z – {EARLY}\n")
         self.assertEqual(self.ledger()[mid]["waiting_for"], "recording")
         self.assertEqual(self.status("meetings")["last_success"]["summary"], "No new meeting evidence; 1 still recording")
 
@@ -834,11 +834,11 @@ class MeetingsTests(Harness):
 
         self.recording(mid, updated="2026-12-18T16:20:00Z")
         result = self.refresh("2026-12-18T16:30:00Z")
-        self.assertEqual(result.stdout, f"meetings: material, covers {EARLY} – 2026-12-18T16:30:00Z; meetings/2026-12-18-1000-bbbb2222.md\n")
+        self.assertEqual(result.stdout, f"meetings: changed, covers {EARLY} – 2026-12-18T16:30:00Z; meetings/2026-12-18-1000-bbbb2222.md\n")
         self.assertEqual(len(self.calls()), 1)
         entry = self.status("meetings")
-        self.assertEqual(entry["latest_material"]["artifacts"], ["meetings/2026-12-18-1000-bbbb2222.md"])
-        self.assertEqual(entry["latest_material"]["summary"], "Widget report sync, Dec 18 10:00 AM: 1 decision")
+        self.assertEqual(entry["latest_change"]["artifacts"], ["meetings/2026-12-18-1000-bbbb2222.md"])
+        self.assertEqual(entry["latest_change"]["summary"], "Widget report sync, Dec 18 10:00 AM: 1 decision")
         self.assertEqual(self.ledger()[mid]["state"], "processed")
 
         # Generated results regenerated later: one revision of the same artifact, with the earlier one as its guide.
@@ -854,7 +854,7 @@ class MeetingsTests(Harness):
         report = self.artifact(mid)
         self.assertIn("Revision: 2", report)
         self.assertIn("- **T1. A dark mode for the report.**", report)
-        self.assertEqual(self.status("meetings")["latest_material"]["summary"],
+        self.assertEqual(self.status("meetings")["latest_change"]["summary"],
                          "Widget report sync, Dec 18 10:00 AM (revised): 1 decision, 1 tentative idea")
 
     def test_a_transcript_whose_results_never_come_is_processed_alone(self):
@@ -921,7 +921,7 @@ class MeetingsTests(Harness):
         self.assertIn("- **C2. Eli updates the alerting dashboard.** Owner: Eli (ambiguous). No cited turn is the owner's own (Me).", report)
         self.assertIn("## Not supported by the transcript\n\n- Eli: update the alerting dashboard. (Action Items & Decisions): "
                       "Others 1 says the dashboard owners handle it; no turn gives it to Eli", report)
-        self.assertEqual(self.status("meetings")["latest_material"]["summary"],
+        self.assertEqual(self.status("meetings")["latest_change"]["summary"],
                          "Widget report sync, Dec 18 10:00 AM: 3 commitments, 2 ambiguous owners")
 
     def test_a_name_the_transcript_doesnt_establish_is_never_verified(self):
@@ -1000,20 +1000,20 @@ class MeetingsTests(Harness):
         self.assertTrue(commits[0].startswith("meetings: Dec 18 1:00 PM: Widget report sync, Dec 18 10:00 AM: 1 decision, 1 commitment"))
         for now in ("2026-12-18T18:30:00Z", "2026-12-18T19:00:00Z"):
             result = self.refresh(now)
-            self.assertEqual(result.stdout, f"meetings: quiet, covers 2026-12-18T18:00:00Z – {now}\n" if now.endswith("18:30:00Z")
-                             else f"meetings: quiet, covers 2026-12-18T18:30:00Z – {now}\n")
+            self.assertEqual(result.stdout, f"meetings: unchanged, covers 2026-12-18T18:00:00Z – {now}\n" if now.endswith("18:30:00Z")
+                             else f"meetings: unchanged, covers 2026-12-18T18:30:00Z – {now}\n")
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.subjects(), commits)
         self.assertEqual(self.git("status", "--porcelain"), "")
         entry = self.status("meetings")
         self.assertEqual((entry["state"], entry["covers_through"]), ("fresh", "2026-12-18T19:00:00Z"))
-        self.assertEqual(entry["latest_material"]["artifacts"], ["meetings/2026-12-18-1000-ffff6666.md"])
+        self.assertEqual(entry["latest_change"]["artifacts"], ["meetings/2026-12-18-1000-ffff6666.md"])
 
         # Changed results that yield the same evidence: the fingerprint moves, the artifact doesn't.
         self.recording(mid, results=(("02-Summary.md", SUMMARY + "\nReworded.\n"),), updated="2026-12-18T19:10:00Z")
         report = self.artifact(mid)
         result = self.refresh("2026-12-18T19:30:00Z")
-        self.assertIn("meetings: quiet", result.stdout)
+        self.assertIn("meetings: unchanged", result.stdout)
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(self.artifact(mid), report)
         self.assertEqual(self.ledger()[mid]["revision"], 1)
@@ -1040,7 +1040,7 @@ class MeetingsTests(Harness):
             self.assertEqual((self.ledger()[mid]["state"], self.ledger()[mid]["attempts"]), ("retrying", attempt))
             self.assertNotIn("gaps", self.last_result())
         result = self.refresh("2026-12-18T19:00:00Z", STUB_MEETINGS_PI="garbage")
-        self.assertIn("meetings: material, covers 2026-12-18T15:00:00Z – 2026-12-18T19:00:00Z", result.stdout)
+        self.assertIn("meetings: changed, covers 2026-12-18T15:00:00Z – 2026-12-18T19:00:00Z", result.stdout)
         entry = self.ledger()[mid]
         self.assertEqual((entry["state"], entry["retry_after"]), ("failed", "2026-12-18T20:00:00Z"))
         self.assertIn("Not processed: the model couldn't produce evidence the collector could check. The collector keeps retrying.",
@@ -1062,7 +1062,7 @@ class MeetingsTests(Harness):
         self.assertEqual(len(self.calls()), 4)
         self.assertEqual(self.ledger()[mid]["retry_after"], "2026-12-18T22:00:00Z")
         # The same failure in other words is no new revision and nothing new to read; the gap carries the wording.
-        self.assertIn("meetings: quiet", result.stdout)
+        self.assertIn("meetings: unchanged", result.stdout)
         self.assertEqual(self.artifact(mid), report)
         self.assertIn("couldn't read transcript.md", self.last_result()["gaps"][0]["error"])
         self.refresh("2026-12-18T21:00:00Z")
@@ -1161,7 +1161,7 @@ class MeetingsTests(Harness):
         self.assertEqual([u["claim"] for u in evidence["unsupported"]], ["Shape is wrong"])
         self.assertIn("item 2: dropped, no statement or an unknown kind 'verdict'", evidence["checks"])
         self.assertIn("Nothing decided, committed to, floated or left open.", self.artifact(mid))
-        self.assertEqual(self.status("meetings")["last_attempt"]["result"], "quiet")  # nothing left worth reading
+        self.assertEqual(self.status("meetings")["last_attempt"]["result"], "changed")  # its artifact was written, though empty
 
     def test_a_deleted_pending_recording_is_gone_and_holds_nothing(self):
         mid = "ACAC3333-0000"
@@ -1177,7 +1177,7 @@ class MeetingsTests(Harness):
         self.recording(mid, created="2026-12-17T15:00:00Z", turns=None, results=None)
         self.refresh("2026-12-17T16:00:00Z")
         result = self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("meetings: material", result.stdout)
+        self.assertIn("meetings: changed", result.stdout)
         self.assertIn("No transcript: MacParakeet still had no transcript 24 hours after it began.", self.artifact(mid))
         self.assertEqual(self.ledger()[mid]["state"], "stalled")
         commits = self.subjects()
@@ -1197,7 +1197,7 @@ class MeetingsTests(Harness):
         self.assertIn("did not load, so the model had no tools; discarding this run", result.stdout)
         self.assertEqual(self.subjects()[0], "seed")
 
-    def test_an_unreadable_recording_is_a_failure_not_a_quiet_window(self):
+    def test_an_unreadable_recording_is_a_failure_not_an_unchanged_window(self):
         folder = self.recording("BABA0000-0000")
         (folder / "manifest.json").write_text("{")
         os.utime(folder / "manifest.json", (time.time() - 3600, time.time() - 3600))
@@ -1379,7 +1379,7 @@ class AgentStatusTests(Harness):
         write(self.fixtures / "runs.json", json.dumps(self.runs_fixture))
 
     def standard_roster(self, worker_idle=45):
-        """One session for each bucket, and the Chief."""
+        """Sessions in each role and state, and the Chief."""
         self.prs = {"https://github.com/o/r/pull/7": pr(7), "https://github.com/o/r/pull/8": pr(8, state="MERGED")}
         self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", state="done", unseen=True, tab="ship")
         self.session("bbbbbbbb", "Waiting on the popup.", tab="ask", questions=["Which cache size?"])
@@ -1401,11 +1401,14 @@ class AgentStatusTests(Harness):
     def artifact(self):
         return json.loads((self.workbench / "agents/status.json").read_text())
 
-    def buckets(self):
-        return {i.get("place") or i["pr"]: i["bucket"] for i in self.artifact()["items"]}
+    def places(self):
+        return {i["place"] for i in self.artifact()["items"]}
 
     def item(self, place):
         return next(i for i in self.artifact()["items"] if i.get("place") == place)
+
+    def pr_item(self, label):
+        return next(p for p in self.artifact()["prs"] if p["pr"] == label)
 
     def result(self):
         """The result.json the last landed run wrote."""
@@ -1418,46 +1421,50 @@ class AgentStatusTests(Harness):
 
     # --- tests ---
 
-    def test_every_session_lands_in_one_bucket_and_the_chief_is_left_out(self):
+    def test_every_live_session_is_recorded_with_its_facts_and_the_chief_is_left_out(self):
         self.standard_roster()
         result = self.cli("refresh", "agent-status")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "agent-status: material, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z; "
+        self.assertEqual(result.stdout, "agent-status: changed, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z; "
                                         "agents/status.md, agents/status.json\n")
-        self.assertEqual(self.buckets(), {
-            "synthetic / ship": "needs_you",
-            "synthetic / ask": "needs_you",
-            "synthetic / worker": "check_on_worker",
-            "synthetic / orphan": "stalled",
-            "o/r#7": "drive",
-            "synthetic / tidy": "close_after_reply",
-            "synthetic / merged": "close",
-            "synthetic / orchestrate": "parked",
-            "synthetic / busy": "working",
-        })
+        self.assertEqual(self.places(), {f"synthetic / {t}" for t in ("ship", "ask", "orchestrate", "worker", "tidy", "merged", "busy", "orphan")})
+        # Facts only: no bucket, reason, attention or guess at what a message asks.
+        for entry in self.artifact()["items"] + self.artifact()["prs"]:
+            self.assertFalse({"bucket", "reasons", "attention", "asks", "offers_tidy_up"} & set(entry), entry)
         ship = self.item("synthetic / ship")
-        self.assertEqual(ship["reasons"], ["finished a turn nobody has seen", "its last message asks for a decision"])
+        self.assertEqual((ship["key"], ship["role"], ship["running"]), (f"session:{CORE}/t1", "independent", True))
+        self.assertEqual(ship["status"], {"state": "done", "since": "2026-12-18T17:55:00Z", "unseen": True})
         self.assertEqual(ship["said"], {"at": "2026-12-18T17:10:00Z", "excerpt": "Migration is ready. Should I ship it now?"})
         self.assertEqual(ship["route"]["terminal"], "t1")
-        self.assertEqual(self.item("synthetic / ask")["reasons"], ["open question since Dec 18 12:45 PM: Which cache size?"])
+        self.assertEqual(self.item("synthetic / ask")["questions"], [{"asked": "2026-12-18T17:45:00Z", "question": "Which cache size?"}])
         worker = self.item("synthetic / worker")
-        self.assertEqual(worker["reasons"], ["stopped at Dec 18 12:15 PM and its last turn never reached its orchestrator, synthetic / orchestrate"])
-        self.assertEqual(worker["sources"][1], "https://github.com/o/r/pull/7")
-        self.assertEqual(self.item("synthetic / orphan")["reasons"], ["its orchestrator isn't running on any machine"])
-        self.assertIsNone(self.item("synthetic / busy")["said"])  # a working session's words are no news
+        self.assertEqual(worker["orchestrator"], {"session": f"{CORE}/t3", "place": "synthetic / orchestrate", "state": "idle"})
+        self.assertEqual(worker["delivery"], {"last_turn_reached_orchestrator": False})
+        self.assertEqual((worker["prs"], worker["sources"][1]), (["o/r#7"], "https://github.com/o/r/pull/7"))
+        orphan = self.item("synthetic / orphan")
+        self.assertEqual((orphan["orchestration"], orphan.get("orchestrator")), ("orch-gone", None))
+        self.assertEqual(self.item("synthetic / orchestrate")["workers"], 1)
+        self.assertEqual(self.item("synthetic / busy")["said"]["excerpt"], "Halfway.")  # a working session's words too
+        self.assertEqual(self.item("synthetic / merged")["prs"], ["o/r#8"])
+        open_pr = self.pr_item("o/r#7")
+        self.assertEqual({k: open_pr[k] for k in ("key", "state", "author", "mergeable", "human_reviews", "checks", "sessions")},
+                         {"key": "pr:o/r#7", "state": "OPEN", "author": "someone", "mergeable": "MERGEABLE", "human_reviews": {},
+                          "checks": {"passed": 0, "failed": [], "pending": []}, "sessions": [f"{CORE}/t4"]})
+        self.assertEqual(self.pr_item("o/r#8")["state"], "MERGED")
+        self.assertEqual(self.artifact()["github_login"], "me")
 
         markdown = (self.workbench / "agents/status.md").read_text()
-        self.assertIn("as it stood at Dec 18 1:00 PM", markdown)
-        self.assertIn("Machines: this machine read.", markdown)
-        self.assertIn("## Needs you\n\n- **synthetic / ask** (independent): open question since Dec 18 12:45 PM", markdown)
-        self.assertIn("- **o/r#7** (synthetic / worker): no human review yet.", markdown)
+        self.assertIn("as of Dec 18 1:00 PM", markdown)
+        self.assertIn("Machines: this machine read. GitHub login: me.", markdown)
+        self.assertIn("- **synthetic / ask** (independent, idle since Dec 18 12:55 PM): open question since Dec 18 12:45 PM: Which cache size?", markdown)
+        self.assertIn("orchestrator synthetic / orchestrate (idle); its last turn isn't recorded as reaching its orchestrator; PRs o/r#7", markdown)
+        self.assertIn("- **o/r#7** (open; by someone; no human reviews), in synthetic / worker.", markdown)
+        self.assertNotIn("Needs you", markdown)
         self.assertNotIn("chief", markdown)
 
         self.assertEqual(self.subjects()[0], "agents: status at Dec 18 1:00 PM")
         self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()), ["agents/status.json", "agents/status.md"])
-        entry = self.status("agent-status")
-        self.assertEqual(entry["latest_material"]["summary"],
-                         "2 need you, 1 worker to check, 1 stalled owner, 1 PR to drive (5 new)")
+        self.assertEqual(self.status("agent-status")["latest_change"]["summary"], "8 sessions (1 done, 6 idle, 1 working); 2 PRs")
         self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/7 https://github.com/o/r/pull/8"])
         self.assertFalse((self.tmp / "pi-was-called").exists())
 
@@ -1469,28 +1476,24 @@ class AgentStatusTests(Harness):
         # Same status and turn: a different transcript must not be read.
         _, path, _ = self.transcript("aaaaaaaa", "Shipped it.")
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
-        self.assertEqual(result.stdout, "agent-status: quiet, covers 2026-12-18T18:00:00Z – 2026-12-18T18:10:00Z\n")
+        self.assertEqual(result.stdout, "agent-status: unchanged, covers 2026-12-18T18:00:00Z – 2026-12-18T18:10:00Z\n")
         self.assertEqual(self.subjects(), commits)
         self.assertEqual(self.artifact(), first)
         self.assertEqual(len(self.calls("GHP")), 1)
         log = (Path(self.status("agent-status")["last_success"]["sources"][-1]).parent / "output.log").read_text()
         self.assertIn("reread 0 of 8 sessions, 0 PRs", log)
 
-        # Its turn moves: only it is read again, and what changed is material.
+        # Its turn moves: only it is read again, and what it now says is a change.
         self.roster_sessions[0]["status"]["turn"] = 2
         self.save_fixtures()
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
-        self.assertIn("agent-status: material", result.stdout)
+        self.assertIn("agent-status: changed", result.stdout)
         ship = self.item("synthetic / ship")
-        self.assertEqual(ship["reasons"], ["finished a turn nobody has seen"])
         self.assertEqual(ship["said"]["excerpt"], "Shipped it.")
-        self.assertEqual(ship["first_seen"], "2026-12-18T18:00:00Z")  # in this bucket since then
-        self.assertEqual(ship["changed"], "2026-12-18T18:20:00Z")  # but its news is new
+        self.assertEqual((ship["first_seen"], ship["changed"]), ("2026-12-18T18:00:00Z", "2026-12-18T18:20:00Z"))
         ask = self.item("synthetic / ask")
         self.assertEqual((ask["first_seen"], ask["changed"]), ("2026-12-18T18:00:00Z", "2026-12-18T18:00:00Z"))
-        self.assertIn("(here since Dec 18 1:00 PM, changed Dec 18 1:20 PM)", (self.workbench / "agents/status.md").read_text())
-        self.assertEqual(self.status("agent-status")["latest_material"]["summary"],
-                         "2 need you, 1 worker to check, 1 stalled owner, 1 PR to drive (1 new)")
+        self.assertIn("(seen since Dec 18 1:00 PM, changed Dec 18 1:20 PM)", (self.workbench / "agents/status.md").read_text())
 
     def test_open_prs_are_read_again_after_thirty_minutes_and_finished_ones_are_not(self):
         self.standard_roster()
@@ -1501,38 +1504,33 @@ class AgentStatusTests(Harness):
         self.save_fixtures()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:30:00Z")
         self.assertEqual(self.calls("GHP")[1:], ["https://github.com/o/r/pull/7"])
-        self.assertNotIn("o/r#7", self.buckets())  # reviewed: nothing left to drive
+        reviewed = self.pr_item("o/r#7")
+        self.assertEqual((reviewed["human_reviews"], reviewed["changed"]), ({"reviewer": "APPROVED"}, "2026-12-18T18:30:00Z"))
 
-    def test_a_worker_is_flagged_only_once_it_has_waited_thirty_minutes(self):
-        self.standard_roster(worker_idle=20)
-        self.cli("refresh", "agent-status")
-        self.assertEqual(self.buckets()["synthetic / worker"], "parked")
-        self.assertEqual(self.item("synthetic / worker")["reasons"], ["idle on o/r#7; left to its orchestrator, synthetic / orchestrate"])
-        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:11:00Z")
-        self.assertIn("agent-status: material", result.stdout)
-        self.assertEqual(self.buckets()["synthetic / worker"], "check_on_worker")
-
-    def test_a_worker_whose_turn_reached_its_orchestrator_or_has_pending_checks_is_not_flagged(self):
-        self.standard_roster()
-        self.prs["https://github.com/o/r/pull/7"] = pr(7, pending=["build"])
+    def test_delivery_is_recorded_as_pr_watch_shows_it_and_time_alone_changes_nothing(self):
+        orchestrator = self.session("cccccccc", "Waiting.", role="orchestrator", orchestration="orch-1", idle_minutes=1,
+                                    tab="orchestrate", pending_reports=2)
+        common = {"role": "worker", "orchestration": "orch-1", "orchestrator": orchestrator["id"], "idle_minutes": 1}
+        self.session("dddddddd", "Which cache size should I use?", tab="asks", settled=False, **common)
+        self.session("eeeeeeee", "Done.", tab="done", settled=True, **common)
         self.save_fixtures()
         self.cli("refresh", "agent-status")
-        self.assertEqual(self.buckets()["synthetic / worker"], "parked")
+        self.assertEqual(self.item("synthetic / orchestrate")["delivery"], {"queued_worker_reports": 2})
+        self.assertEqual(self.item("synthetic / asks")["delivery"], {"last_turn_reached_orchestrator": False})
+        self.assertEqual(self.item("synthetic / done")["delivery"], {"last_turn_reached_orchestrator": True})
+        # An hour later with nothing new: no threshold turns waiting into news.
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
+        self.assertIn("agent-status: unchanged", result.stdout)
 
-    def test_an_idle_orchestrator_with_undelivered_worker_reports_is_stalled(self):
-        self.session("cccccccc", "Waiting.", role="orchestrator", orchestration="orch-1", idle_minutes=12, tab="orchestrate",
-                     pending_reports=2)
-        self.save_fixtures()
-        self.cli("refresh", "agent-status")
-        self.assertEqual(self.item("synthetic / orchestrate")["reasons"], ["2 worker reports queued and not delivered since Dec 18 12:48 PM"])
-
-    def test_a_linked_run_waiting_for_approval_needs_you(self):
+    def test_a_linked_run_is_recorded_with_its_waiting_jobs(self):
         self.session("aaaaaaaa", "Deploy started: https://github.com/o/r/actions/runs/55", tab="deploy")
         self.runs_fixture = {"o/r/55": {"url": "https://github.com/o/r/actions/runs/55", "status": "waiting", "conclusion": "",
                                        "workflowName": "Deploy", "jobs": [{"name": "prod", "status": "waiting"}]}}
         self.save_fixtures()
         self.cli("refresh", "agent-status")
-        self.assertEqual(self.item("synthetic / deploy")["reasons"], ["Deploy waits for approval (prod)"])
+        self.assertEqual(self.item("synthetic / deploy")["runs"], [{"ref": "o/r/55", "url": "https://github.com/o/r/actions/runs/55",
+                                                                    "workflow": "Deploy", "status": "waiting", "waiting_jobs": ["prod"]}])
+        self.assertIn("run Deploy waiting, waiting for approval (prod)", (self.workbench / "agents/status.md").read_text())
         self.assertEqual(self.calls("GH"), ["run view 55 -R"])
 
     def test_an_unreachable_machine_keeps_its_sessions_last_known_state(self):
@@ -1544,7 +1542,7 @@ class AgentStatusTests(Harness):
         self.save_fixtures()
         self.cli("refresh", "agent-status")
         remote = self.item("synthetic / remote (on vps)")
-        self.assertEqual((remote["bucket"], remote["reasons"]), ("needs_you", ["waiting on a dialog: Allow write?"]))
+        self.assertEqual(remote["status"]["state"], "blocked")
         self.assertEqual(remote["unread"], "its transcript is on vps")
 
         self.machines = [{**vps, "state": "unreachable", "why": "ssh: timed out", "since_ms": NOW_MS + 5 * MINUTE_MS,
@@ -1552,20 +1550,21 @@ class AgentStatusTests(Harness):
         self.save_fixtures()
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("agent-status: quiet", result.stdout)
+        self.assertIn("agent-status: changed", result.stdout)  # the machine's state changed
         remote = self.item("synthetic / remote (on vps)")
-        self.assertEqual((remote["bucket"], remote["last_known"]), ("needs_you", "vps has been unreachable since Dec 18 1:05 PM"))
+        self.assertEqual((remote["status"]["state"], remote["last_known"]), ("blocked", "vps has been unreachable since Dec 18 1:05 PM"))
         self.assertFalse(self.artifact()["coverage"]["complete"])
         markdown = (self.workbench / "agents/status.md").read_text()
         self.assertIn("vps unreachable since Dec 18 1:05 PM: ssh: timed out, so its sessions are unknown", markdown)
         self.assertIn("Last known state: vps has been unreachable since Dec 18 1:05 PM.", markdown)
-        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 needs you; sessions on vps unknown")
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "2 sessions (1 blocked, 1 idle); 0 PRs; sessions on vps unknown")
         entry = self.status("agent-status")
         self.assertEqual(entry["state"], "partial")
         self.assertEqual(entry["gaps"], [{"source": "sessions on vps", "state": "failed", "error": "ssh: timed out",
                                           "since": "2026-12-18T18:05:00Z", "through": "2026-12-18T18:00:00Z"}])
         # Still down on the next run: still known only through the last run that read it.
-        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertIn("agent-status: unchanged", result.stdout)
         self.assertEqual(self.status("agent-status")["gaps"][0]["through"], "2026-12-18T18:00:00Z")
 
     def test_an_unread_roster_fails_and_the_last_artifact_ages_to_stale(self):
@@ -1604,8 +1603,7 @@ class AgentStatusTests(Harness):
         self.save_fixtures()
         self.cli("refresh", "agent-status")
         big = self.item("synthetic / big")
-        self.assertEqual((big["bucket"], big["said"]), ("parked", None))
-        self.assertEqual(big["reasons"], ["idle; no assistant text in the last 4 MB of its transcript"])
+        self.assertEqual((big["said"], big["unread"]), (None, "no assistant text in the last 4 MB of its transcript"))
 
     def test_the_cache_is_disposable_and_never_keeps_a_failed_read(self):
         self.standard_roster()
@@ -1615,7 +1613,7 @@ class AgentStatusTests(Harness):
         self.assertTrue(cache.is_file())
         cache.unlink()
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
-        self.assertIn("agent-status: quiet", result.stdout)
+        self.assertIn("agent-status: unchanged", result.stdout)
         self.assertEqual(self.artifact(), first)
         self.assertEqual(len(self.calls("GHP")), 2)  # everything read again
 
@@ -1625,11 +1623,13 @@ class AgentStatusTests(Harness):
         path.chmod(0)
         self.save_fixtures()  # #9 isn't in GitHub's fixture yet: its read fails
         self.cli("refresh", "agent-status")
-        self.assertEqual(self.item("synthetic / ship")["reasons"], ["idle; its transcript can't be read (Permission denied)"])
+        ship = self.item("synthetic / ship")
+        self.assertEqual((ship["said"], ship["unread"]), (None, "its transcript can't be read (Permission denied)"))
+        self.assertEqual(ship["unknown"], ["its transcript can't be read since Dec 18 1:00 PM; it has never been read"])
 
         path.chmod(0o644)  # same status and turn, so only a failed read explains a reread
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")
-        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
+        self.assertEqual(self.item("synthetic / ship")["said"]["excerpt"], "Should I merge https://github.com/o/r/pull/9?")
         self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
         self.save_fixtures()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
@@ -1637,54 +1637,30 @@ class AgentStatusTests(Harness):
         self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/9"] * 2)
         self.assertEqual(self.item("synthetic / ship")["prs"], ["o/r#9"])
 
-    def test_a_worker_with_a_live_orchestrator_is_left_to_it(self):
-        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", tab="orchestrate")
-        common = {"role": "worker", "orchestration": "orch-1", "orchestrator": orchestrator["id"], "settled": True, "idle_minutes": 90}
-        self.session("dddddddd", "Which cache size should I use?", tab="asks", **common)
-        self.session("eeeeeeee", "Done. Want me to remove the worktree?", tab="tidy", **common)
-        self.session("ffffffff", "Done.", tab="done", **common)
-        self.save_fixtures()
-        self.cli("refresh", "agent-status")
-        self.assertEqual({k: v for k, v in self.buckets().items() if k != "synthetic / orchestrate"},
-                         {"synthetic / asks": "parked", "synthetic / tidy": "parked", "synthetic / done": "parked"})
-        self.assertEqual(self.item("synthetic / asks")["reasons"],
-                         ["its last message asks its orchestrator, synthetic / orchestrate, which owns the answer"])
-        self.assertEqual(self.item("synthetic / tidy")["reasons"], ["its tidy-up offer is for its orchestrator, synthetic / orchestrate, to decide"])
-        self.assertEqual(self.item("synthetic / done")["reasons"], ["idle; left to its orchestrator, synthetic / orchestrate"])
-        # The same worker whose question never reached its orchestrator is still a missed escalation.
-        write(self.watch_dir / ".sessions" / f"{self.roster_sessions[1]['session']['id']}.json",
-              json.dumps({"latestWorkerSettlement": {"assistantEntryId": "an-older-entry"}}))
-        self.roster_sessions[1]["status"]["turn"] = 2
-        self.save_fixtures()
-        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
-        self.assertEqual(self.buckets()["synthetic / asks"], "check_on_worker")
-
-    def test_a_pr_that_was_never_read_is_unknown_not_quiet(self):
+    def test_a_pr_that_was_never_read_is_unknown_not_unchanged(self):
         self.session("aaaaaaaa", "Opened https://github.com/o/r/pull/9.", tab="opened")
         self.save_fixtures()  # #9 is missing from GitHub's fixture: its read fails
         result = self.cli("refresh", "agent-status")
         self.assertEqual(result.returncode, 0)  # a useful partial result lands
-        self.assertIn("agent-status: material", result.stdout)
+        self.assertIn("agent-status: changed", result.stdout)
         self.assertIn("; gaps: GitHub PR o/r#9 not found", result.stdout)
         entry = self.status("agent-status")
         self.assertEqual((entry["state"], entry["covers_through"]), ("partial", "2026-12-18T18:00:00Z"))
         self.assertEqual([g["source"] for g in entry["gaps"]], ["GitHub PR o/r#9"])
-        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#9")
-        self.assertEqual(drive["reasons"], ["its state is unknown; it has never been read"])
-        self.assertEqual(drive["unknown"], ["o/r#9 state unknown: never read (not found; since Dec 18 1:00 PM)"])
-        opened = self.item("synthetic / opened")
-        self.assertEqual((opened["bucket"], opened["reasons"]), ("parked", ["idle on o/r#9"]))
-        self.assertEqual(opened["unknown"], drive["unknown"])
-        self.assertIn("Unknown: o/r#9 state unknown: never read", (self.workbench / "agents/status.md").read_text())
+        unread = self.pr_item("o/r#9")
+        self.assertEqual((unread["state"], unread["unknown"]), (None, ["o/r#9 state unknown: never read (not found; since Dec 18 1:00 PM)"]))
+        self.assertEqual(self.item("synthetic / opened")["prs"], ["o/r#9"])
+        markdown = (self.workbench / "agents/status.md").read_text()
+        self.assertIn("- **o/r#9** (state unknown), in synthetic / opened. Unknown: o/r#9 state unknown: never read", markdown)
         self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#9", "state": "failed", "error": "not found",
                                                   "since": "2026-12-18T18:00:00Z", "through": None}])
-        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 PR to drive (1 new); unread: GitHub PR o/r#9")
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 session (1 idle); 1 PR; unread: GitHub PR o/r#9")
 
         self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
         self.save_fixtures()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")  # retried at once
-        self.assertNotIn("o/r#9", self.buckets())
-        self.assertNotIn("unknown", self.item("synthetic / opened"))
+        self.assertEqual(self.pr_item("o/r#9")["state"], "OPEN")
+        self.assertNotIn("unknown", self.pr_item("o/r#9"))
         self.assertNotIn("gaps", self.result())
         entry = self.status("agent-status")
         self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
@@ -1697,11 +1673,9 @@ class AgentStatusTests(Harness):
         for minute in ("40", "50"):  # past the 30-minute refresh, then the next run
             self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
         self.assertEqual(self.calls("GHP")[1:], ["https://github.com/o/r/pull/7"] * 2)  # retried every run
-        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7")
-        self.assertEqual(drive["reasons"], ["no human review yet"])  # the last good read's claim, kept
-        note = "o/r#7 state as of its read at Dec 18 1:00 PM; reads failing since Dec 18 1:40 PM (not found)"
-        self.assertEqual(drive["unknown"], [note])
-        self.assertEqual(self.item("synthetic / worker")["unknown"], [note])
+        kept = self.pr_item("o/r#7")
+        self.assertEqual(kept["state"], "OPEN")  # the last good read, kept
+        self.assertEqual(kept["unknown"], ["o/r#7 state as of its read at Dec 18 1:00 PM; reads failing since Dec 18 1:40 PM (not found)"])
         self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#7", "state": "failed", "error": "not found",
                                                   "since": "2026-12-18T18:40:00Z", "through": "2026-12-18T18:00:00Z"}])
         self.assertIn("unread: GitHub PR o/r#7", self.status("agent-status")["last_success"]["summary"])
@@ -1712,70 +1686,64 @@ class AgentStatusTests(Harness):
         self.prs["https://github.com/o/r/pull/7"] = pr(7)
         self.save_fixtures()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:55:00Z")
-        self.assertNotIn("unknown", next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7"))
+        self.assertNotIn("unknown", self.pr_item("o/r#7"))
         self.assertEqual(self.status("agent-status")["state"], "fresh")
 
-    def test_conflicts_are_driven_only_on_someone_elses_pr(self):
+    def test_conflicts_and_authors_are_recorded_with_the_shared_login(self):
         self.prs = {"https://github.com/o/r/pull/7": pr(7, reviews=["reviewer"], mergeable="CONFLICTING", author="me"),
                     "https://github.com/o/r/pull/8": pr(8, reviews=["reviewer"], mergeable="CONFLICTING", author="teammate")}
         self.session("aaaaaaaa", "Rebasing.", state="working", tab="own", title="Resolve conflicts", prs=["o/r#7"])
         self.session("bbbbbbbb", "Reviewing.", tab="theirs", prs=["o/r#8"])
         self.save_fixtures()
         self.cli("refresh", "agent-status")
-        drives = {i["pr"]: i["reasons"] for i in self.artifact()["items"] if i["bucket"] == "drive"}
-        self.assertEqual(drives, {"o/r#8": ["has merge conflicts on teammate's PR"]})
+        self.assertEqual({p["pr"]: (p["author"], p["mergeable"]) for p in self.artifact()["prs"]},
+                         {"o/r#7": ("me", "CONFLICTING"), "o/r#8": ("teammate", "CONFLICTING")})
+        self.assertEqual(self.artifact()["github_login"], "me")
+        self.assertIn("mergeable conflicting", (self.workbench / "agents/status.md").read_text())
         self.assertNotIn("gaps", self.result())
-        # Without the shared login, whose PR it is is unknown, so neither is claimed. ghp reports
-        # that as a null value, or as a stale value whose refresh failed.
+        # Without the shared login, it's unknown which authors it is. ghp reports that as a null
+        # value, or as a stale value whose refresh failed.
         for n, login in enumerate(("", "stale")):
             self.cli("refresh", "agent-status", GHP_LOGIN=login, WORKBENCH_INTEL_NOW=f"2026-12-18T18:4{n}:00Z")
-            self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
+            self.assertIsNone(self.artifact()["github_login"])
             self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
             self.assertEqual(self.status("agent-status")["state"], "partial")
-        # The login is back: the teammate's conflict is driven again and the gap closes.
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:50:00Z")
-        self.assertEqual({i["pr"] for i in self.artifact()["items"] if i["bucket"] == "drive"}, {"o/r#8"})
+        self.assertEqual(self.artifact()["github_login"], "me")
         self.assertEqual(self.status("agent-status")["state"], "fresh")
 
-    def test_a_forgotten_handoff_needs_you_with_where_it_goes_back(self):
+    def test_a_handoff_is_recorded_with_when_and_where_it_goes_back(self):
         self.prs = {"https://github.com/o/r/pull/7": pr(7)}
         orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", idle_minutes=40,
                                     tab="orchestrate")
         took = NOW_MS - 50 * MINUTE_MS
-        # A worker Eli took hands-on 50 minutes ago, idle 45 minutes, whose last turn never reached its orchestrator.
         self.session("dddddddd", "Prototype is up. Which layout do you prefer?", role="worker", orchestration="orch-1",
                      orchestrator=orchestrator["id"], idle_minutes=45, tab="prototype", prs=["o/r#7"], settled=False,
                      hands_on={"since_ms": took, "from": "orchestrator"})
-        # A Chief assignment, finished and unseen.
         self.session("aaaaaaaa", "Draft is ready.", state="done", unseen=True, tab="form",
                      hands_on={"since_ms": took, "from": "chief-of-staff", "assignments": ["a-1"]})
-        # A hands-on worker whose orchestrator is gone, still working: no stalled-owner inference.
         self.session("bbbbbbbb", "Trying it.", role="worker", orchestration="orch-gone", state="working", tab="detour",
                      title="Try the idea", hands_on={"since_ms": took, "from": "orchestrator"})
         self.session("eeeeeeee", "Done.", tab="plain", hands_on=None)  # null: no handoff
         self.save_fixtures()
         result = self.cli("refresh", "agent-status")
-        self.assertIn("agent-status: material", result.stdout)
-        prototype = self.item("synthetic / prototype")
-        self.assertEqual((prototype["bucket"], prototype["reasons"]), ("needs_you", [
-            "hands-on since Dec 18 12:10 PM; hand it back to its orchestrator, synthetic / orchestrate, when you're done",
-            "its last message asks for a decision"]))
-        form = self.item("synthetic / form")
-        self.assertEqual(form["reasons"], ["hands-on since Dec 18 12:10 PM; hand it back to the Chief of Staff when you're done (assignment a-1)",
-                                           "finished a turn nobody has seen"])
-        self.assertEqual(self.buckets()["synthetic / detour"], "working")
-        self.assertEqual(self.buckets()["synthetic / plain"], "close")
-        self.assertIn("o/r#7", self.buckets())  # its PR's own news is not hidden
-        # Unchanged: no second alert.
-        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
-        self.assertIn("agent-status: quiet", result.stdout)
-        entry = self.status("agent-status")
-        self.assertEqual((entry["state"], entry["latest_material"]["summary"]), ("fresh", "2 need you, 1 PR to drive (3 new)"))
-        # Handed back: the worker is its orchestrator's again, and its missed escalation shows.
+        self.assertIn("agent-status: changed", result.stdout)
+        self.assertEqual(self.item("synthetic / prototype")["hands_on"],
+                         {"since": "2026-12-18T17:10:00Z", "from": "orchestrator", "returns_to": "its orchestrator, synthetic / orchestrate"})
+        self.assertEqual(self.item("synthetic / form")["hands_on"],
+                         {"since": "2026-12-18T17:10:00Z", "from": "chief-of-staff", "returns_to": "the Chief of Staff", "assignments": ["a-1"]})
+        self.assertEqual(self.item("synthetic / detour")["hands_on"]["returns_to"], "its orchestrator")
+        self.assertNotIn("hands_on", self.item("synthetic / plain"))
+        self.assertIn("hands-on since Dec 18 12:10 PM, goes back to the Chief of Staff (assignments a-1)",
+                      (self.workbench / "agents/status.md").read_text())
+        # Unchanged: nothing new to record.
+        self.assertIn("agent-status: unchanged", self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z").stdout)
+        # Handed back: the label is gone, and so is the fact.
         del self.roster_sessions[1]["hands_on"]
         self.save_fixtures()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
-        self.assertEqual(self.buckets()["synthetic / prototype"], "check_on_worker")
+        self.assertNotIn("hands_on", self.item("synthetic / prototype"))
+        self.assertEqual(self.item("synthetic / prototype")["changed"], "2026-12-18T18:20:00Z")
 
     def test_an_exited_handoff_is_last_known_only(self):
         live = self.session("aaaaaaaa", "Still here.", tab="live", hands_on={"since_ms": NOW_MS, "from": "chief-of-staff"})
@@ -1790,20 +1758,20 @@ class AgentStatusTests(Harness):
         self.save_fixtures()
         self.cli("refresh", "agent-status")
         exited = self.item("terminal t8")
-        self.assertEqual((exited["bucket"], exited["reasons"], exited["route"]), ("needs_you", [
-            "hands-on since Dec 18 12:30 PM; hand it back to its orchestrator when you're done"], {"terminal": "t8"}))
+        self.assertEqual((exited["running"], exited["route"]), (False, {"terminal": "t8"}))
+        self.assertEqual(exited["hands_on"], {"since": "2026-12-18T17:30:00Z", "from": "orchestrator", "returns_to": "its orchestrator"})
         self.assertEqual(exited["last_known"], "Pi has exited in that terminal; its labels still say hands-on")
-        self.assertEqual(sorted(self.buckets()), ["synthetic / live", "terminal t8"])
-        self.assertIn("Last known state: Pi has exited in that terminal", (self.workbench / "agents/status.md").read_text())
-        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "2 need you (2 new)")
+        self.assertEqual(self.places(), {"synthetic / live", "terminal t8"})
+        markdown = (self.workbench / "agents/status.md").read_text()
+        self.assertIn("- **terminal t8** (not running): hands-on since Dec 18 12:30 PM, goes back to its orchestrator.", markdown)
+        self.assertIn("Last known state: Pi has exited in that terminal", markdown)
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 session (1 idle), 1 exited with a hands-on label; 0 PRs")
 
-    def test_a_failed_reread_keeps_an_open_question_as_last_known(self):
-        row = self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", tab="ship")
+    def test_a_failed_reread_keeps_what_a_session_last_said_as_last_known(self):
+        self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", tab="ship")
         self.session("bbbbbbbb", "Done. Want me to delete the backup branches?", tab="tidy")
         self.save_fixtures()
         self.cli("refresh", "agent-status")
-        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
-        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
 
         # Both turns move, so both are read again, and neither transcript can be read.
         paths = [Path(r["session"]["file"]) for r in self.roster_sessions]
@@ -1811,17 +1779,15 @@ class AgentStatusTests(Harness):
             r["status"]["turn"] = 2
             path.chmod(0)
         self.save_fixtures()
-        for minute in ("10", "20"):  # a second failing run keeps the same last-known state
+        for minute, outcome in (("10", "changed"), ("20", "unchanged")):  # a second failing run records nothing new
             result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
             self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn("agent-status: quiet", result.stdout)  # the same question, not news
-            self.assertEqual(self.item("synthetic / ship")["changed"], "2026-12-18T18:00:00Z")
+            self.assertIn(f"agent-status: {outcome}", result.stdout)
             ship = self.item("synthetic / ship")
-            self.assertEqual((ship["bucket"], ship["reasons"]), ("needs_you", ["its last message asks for a decision (last known)"]))
+            self.assertEqual(ship["changed"], "2026-12-18T18:10:00Z")
             self.assertEqual(ship["said"]["excerpt"], "Migration is ready. Should I ship it now?")
             self.assertEqual(ship["unknown"], ["its transcript can't be read since Dec 18 1:10 PM; what it last said is as of Dec 18 1:00 PM"])
-            tidy = self.item("synthetic / tidy")
-            self.assertEqual((tidy["bucket"], tidy["reasons"]), ("parked", ["idle; its transcript can't be read (Permission denied)"]))
+            self.assertEqual(ship["last_read"]["through"], "2026-12-18T18:00:00Z")
             entry = self.status("agent-status")
             self.assertEqual(entry["state"], "partial")
             gaps = {g["source"]: g for g in entry["gaps"]}
@@ -1832,7 +1798,7 @@ class AgentStatusTests(Harness):
         # The cache is gone too: the last-known state comes from the artifact.
         (self.state / "collectors/agent-status/state/cache.json").unlink()
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:25:00Z")
-        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision (last known)"])
+        self.assertEqual(self.item("synthetic / ship")["said"]["excerpt"], "Migration is ready. Should I ship it now?")
         self.assertEqual({g["source"]: g["through"] for g in self.status("agent-status")["gaps"]},
                          {"transcript of synthetic / ship": "2026-12-18T18:00:00Z", "transcript of synthetic / tidy": "2026-12-18T18:00:00Z"})
 
@@ -1842,15 +1808,14 @@ class AgentStatusTests(Harness):
         _, _, _ = self.transcript("aaaaaaaa", "Shipped it.")
         self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:30:00Z")
         ship = self.item("synthetic / ship")
-        self.assertEqual((ship["bucket"], ship["said"]["excerpt"]), ("close", "Shipped it."))
+        self.assertEqual(ship["said"]["excerpt"], "Shipped it.")
         self.assertNotIn("unknown", ship)
         self.assertNotIn("last_read", ship)
-        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
         entry = self.status("agent-status")
         self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
 
     def test_collectors_lists_agent_status(self):
-        self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)
+        self.assertIn("agent-status: Agent evidence all day", self.cli("collectors").stdout)
 
 
 if __name__ == "__main__":

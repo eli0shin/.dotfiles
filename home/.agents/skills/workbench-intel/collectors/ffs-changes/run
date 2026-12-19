@@ -6,8 +6,8 @@ The skill's own gather script runs here, outside the model, for the window from
 `Covers-Through` in changes/efforts.md to now. Pi then reads the dossier and
 places its entries with only the workbench-intel collector tools: scoped file
 reads and writes, and fixed read requests for follow-ups. It has no shell.
-The cursor must land exactly on the window's end; a new dated report means a
-material change.
+The cursor must land exactly on the window's end; a new dated report is a
+changed artifact.
 """
 
 from __future__ import annotations
@@ -175,7 +175,7 @@ def main() -> int:
         if since - until >= timedelta(minutes=1):
             return fail(f"Covers-Through {utc(since)} is ahead of now ({utc(until)})")
         write_result({
-            "outcome": "quiet",
+            "outcome": "unchanged",
             "coverage": {"from": utc(since), "through": utc(since)},
             "summary": f"Already covered through {eastern(since)}",
             "artifacts": [],
@@ -218,9 +218,9 @@ def main() -> int:
     new_reports = sorted(reports(changes) - before_reports)
     artifacts = [f"changes/{name}" for name in new_reports]
     result = {
-        "outcome": "material" if new_reports else "quiet",
+        "outcome": "changed" if new_reports else "unchanged",
         "coverage": {"from": utc(since), "through": utc(until)},
-        "summary": "; ".join(report_summary(changes / name) for name in new_reports) or f"Nothing material, {eastern(since)} – {eastern(until)}",
+        "summary": "; ".join(report_summary(changes / name) for name in new_reports) or f"No new report, {eastern(since)} – {eastern(until)}",
         "artifacts": artifacts,
         "sources": ["changes/efforts.md", *artifacts, str(dossier), str(reply)],
         "commit_message": f"changes: {eastern(since)} – {eastern(until)}",

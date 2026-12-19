@@ -181,7 +181,7 @@ class DailyEvidenceTests(Harness):
     def test_first_run_records_each_source_and_commits_only_its_own_files(self):
         result = self.refresh("2026-12-18T15:30:00Z")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("daily-evidence: material, covers 2026-12-11T15:30:00Z – 2026-12-18T15:30:00Z; daily-evidence/2026-12-18.md", result.stdout)
+        self.assertIn("daily-evidence: changed, covers 2026-12-11T15:30:00Z – 2026-12-18T15:30:00Z; daily-evidence/2026-12-18.md", result.stdout)
         self.assertEqual(self.subjects()[0], "daily-evidence: Dec 11 10:30 AM – Dec 18 10:30 AM")
         self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()),
                          ["daily-evidence/2026-12-18.md", "daily-evidence/corrections.md", "daily-evidence/ledger.json"])
@@ -199,8 +199,8 @@ class DailyEvidenceTests(Harness):
         self.assertIn("Covers-From: 2026-12-11T15:30:00Z\nCovers-Through: 2026-12-18T15:30:00Z\n", digest)
         self.assertIn("Sources: action items ok, github ok, slack ok, mail ok, calendar ok, reminders ok", digest)
         self.assertIn("nothing here has been sent anywhere", digest)
-        self.assertIn('**Slack ask from alex in #widgets**', self.section("Open asks"))
-        self.assertIn('"<@U0ELI0001> can you review the widget schema?"', self.section("Open asks"))
+        self.assertIn('**Slack ask from alex in #widgets**', self.section("Asks with no reply from Eli seen"))
+        self.assertIn('"<@U0ELI0001> can you review the widget schema?"', self.section("Asks with no reply from Eli seen"))
         calendar = self.section("Today's calendar")
         self.assertIn("10:00 AM – 10:15 AM **Standup**", calendar)
         self.assertIn("2:00 PM – 3:00 PM **Design review**", calendar)
@@ -214,42 +214,42 @@ class DailyEvidenceTests(Harness):
 
     # --- no nagging -----------------------------------------------------
 
-    def test_the_same_evidence_again_is_quiet_and_changes_nothing_but_coverage(self):
+    def test_the_same_evidence_again_is_unchanged_and_changes_nothing_but_coverage(self):
         self.refresh("2026-12-18T15:30:00Z")
         events = self.ledger()["events"]
         result = self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("daily-evidence: quiet, covers 2026-12-18T15:30:00Z – 2026-12-18T16:00:00Z", result.stdout)
+        self.assertIn("daily-evidence: unchanged, covers 2026-12-18T15:30:00Z – 2026-12-18T16:00:00Z", result.stdout)
         self.assertEqual(self.ledger()["events"], events)
-        self.assertEqual(self.status(NAME)["latest_material"]["finished"], "2026-12-18T15:30:00Z")
+        self.assertEqual(self.status(NAME)["latest_change"]["finished"], "2026-12-18T15:30:00Z")
         self.assertEqual(self.status(NAME)["last_success"]["summary"], "No changes, Dec 18 10:30 AM – Dec 18 11:00 AM")
 
     def test_a_second_refresh_in_the_same_minute_reads_nothing(self):
         self.refresh("2026-12-18T15:30:00Z")
         calls = len(self.calls())
         result = self.refresh("2026-12-18T15:30:00Z")
-        self.assertIn("quiet", result.stdout)
+        self.assertIn("unchanged", result.stdout)
         self.assertEqual(len(self.calls()), calls)
 
-    # --- a resolved request --------------------------------------------
+    # --- a reply ---------------------------------------------------------
 
-    def test_a_slack_ask_answered_later_resolves_once(self):
+    def test_a_slack_ask_answered_later_is_recorded_as_replied_once(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["mentions"] = []  # out of the next search window; the open ask is re-checked anyway
         self.fixtures["threads"][THREAD].append({"ts": "1797608400.000300", "user": "U0ELI0001", "text": "done, looks good"})
         result = self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("material", result.stdout)
-        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [(f"slack:{THREAD}", "resolved")])
+        self.assertIn("changed", result.stdout)
+        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [(f"slack:{THREAD}", "replied")])
         self.assertEqual(self.item(f"slack:{THREAD}")["resolution"], "Eli replied Dec 18 10:40 AM")
-        self.assertNotIn("widget schema", self.section("Open asks"))
-        self.assertIn("Eli replied Dec 18 10:40 AM", self.section("Resolved today"))
-        self.assertIn("quiet", self.refresh("2026-12-18T16:30:00Z").stdout)
+        self.assertNotIn("widget schema", self.section("Asks with no reply from Eli seen"))
+        self.assertIn("Eli replied Dec 18 10:40 AM", self.section("Closed today"))
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
 
-    def test_a_mail_answered_from_sent_resolves(self):
+    def test_a_mail_answered_from_sent_is_replied(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["sent"] = [{"id": "950", "date_iso": "2026-12-18T15:45:00Z", "from": "Eli", "subject": "RE: Budget numbers for Friday"}]
         self.refresh("2026-12-18T16:00:00Z")
-        resolved = [i for i in self.ledger()["items"].values() if i["kind"] == "mail" and i["state"] == "resolved"]
-        self.assertEqual([i["resolution"] for i in resolved], ["Eli replied by mail Dec 18 10:45 AM"])
+        replied = [i for i in self.ledger()["items"].values() if i["kind"] == "mail" and i["state"] == "replied"]
+        self.assertEqual([i["resolution"] for i in replied], ["Eli replied by mail Dec 18 10:45 AM"])
 
     # --- duplicates ------------------------------------------------------
 
@@ -266,34 +266,40 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(sorted(slack), sorted([f"slack:{TRACKED_THREAD}", f"slack:{THREAD}"]))
         self.assertEqual(slack[f"slack:{THREAD}"]["facts"]["text"], "<@U0ELI0001> bump")
         self.assertEqual(slack[f"slack:{TRACKED_THREAD}"]["tracked_by"], "001")
-        self.assertNotIn("guide?", self.section("Open asks"))
+        self.assertNotIn("guide?", self.section("Asks with no reply from Eli seen"))
         self.assertIn(("new", "already tracked by action item 001"),
                       [(e["change"], e["detail"]) for e in self.ledger()["events"] if e["key"] == f"slack:{TRACKED_THREAD}"])
         self.assertEqual(sum(e["key"] == f"slack:{THREAD}" for e in self.ledger()["events"]), 1)
-        self.assertIn("quiet", self.refresh("2026-12-18T16:00:00Z").stdout)
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
 
-    # --- a newly urgent item ---------------------------------------------
+    # --- a changed fact, recorded once, with no verdict ----------------------
 
-    def test_newly_failing_checks_are_urgent_once(self):
+    def test_newly_failing_checks_and_conflicts_are_recorded_once_without_a_flag(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["views"][PR]["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
         result = self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("material", result.stdout)
-        self.assertEqual(self.status(NAME)["last_success"]["summary"], "1 change, 1 needing attention (1 urgent)")
-        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [("pr:example-org/widgets#12", "attention")])
-        self.assertIn("Urgent: checks failing: test, since Dec 18 11:00 AM. **Add the widget endpoint**", self.section("Needs attention"))
-        self.assertIn("quiet", self.refresh("2026-12-18T16:30:00Z").stdout)
-        self.assertEqual(self.item("pr:example-org/widgets#12")["attention"]["since"], "2026-12-18T16:00:00Z")
+        self.assertIn("changed", result.stdout)
+        self.assertEqual(self.status(NAME)["last_success"]["summary"], "1 change")
+        self.assertEqual([(e["key"], e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:00:00Z"],
+                         [("pr:example-org/widgets#12", "changed", "review required; checks passing → review required; checks failing: test")])
+        self.assertIn("**Add the widget endpoint**", self.section("Open PRs"))
+        self.assertIn("review required; checks failing: test", self.section("Open PRs"))
+        self.assertNotIn("attention", json.dumps(self.ledger()))
+        self.assertNotIn("urgent", json.dumps(self.ledger()["events"]))
+        self.assertNotIn("Needs attention", self.digest())
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
+        self.fixtures["views"][PR]["mergeable"] = "CONFLICTING"
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(self.item("pr:example-org/widgets#12")["phase"], "review required; checks failing: test; merge conflicts")
 
-    def test_a_reminder_that_goes_overdue_is_flagged_once_and_completing_it_resolves(self):
+    def test_a_reminder_passing_its_due_time_is_no_event_and_completing_it_resolves(self):
         self.refresh("2026-12-18T19:30:00Z")
         self.refresh("2026-12-18T20:30:00Z")
-        self.assertEqual(self.events_at("2026-12-18T20:30:00Z"), [("reminder:rem-1", "attention")])
-        self.assertIn("quiet", self.refresh("2026-12-18T21:00:00Z").stdout)
+        self.assertEqual(self.events_at("2026-12-18T20:30:00Z"), [])  # time passing changes no source
+        self.assertIn("Reminder: **Send the vendor form**, due Dec 18 3:00 PM", self.section("Today's calendar"))
         self.fixtures["completed"], self.fixtures["reminders"] = self.fixtures["reminders"], []
         self.refresh("2026-12-18T21:30:00Z")
         self.assertEqual(self.events_at("2026-12-18T21:30:00Z"), [("reminder:rem-1", "resolved")])
-        self.assertNotIn("Send the vendor form", self.section("Needs attention"))
 
     # --- follow-through --------------------------------------------------
 
@@ -314,18 +320,16 @@ class DailyEvidenceTests(Harness):
         }
         self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(sorted(self.events_at("2026-12-18T16:00:00Z")), [
-            ("deploy:example-org/widgets#12", "attention"), ("deploy:example-org/widgets#12", "new"),
-            ("pr:example-org/widgets#12", "resolved")])
-        self.assertIn("Urgent: deploy to production failed", self.section("Needs attention"))
+            ("deploy:example-org/widgets#12", "new"), ("pr:example-org/widgets#12", "resolved")])
         follow = self.section("Merged PR follow-through")
         self.assertIn("production failure, staging success; unchecked in its body: set WIDGET_TOKEN in prod", follow)
-        self.assertIn("merged Dec 18 10:50 AM", self.section("Resolved today"))
+        self.assertIn("merged Dec 18 10:50 AM", self.section("Closed today"))
 
         self.fixtures["merged"] = []
         self.fixtures["api"]["repos/example-org/widgets/deployments/2/statuses?per_page=1"] = [{"state": "success"}]
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production")
-        self.assertNotIn("deploy to production", self.section("Needs attention"))
+        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [("deploy:example-org/widgets#12", "resolved")])
 
     def test_a_scheduled_release_of_a_later_commit_counts_as_deploying_the_merge(self):
         later, unrelated, older = "b" * 40, "c" * 40, "d" * 40
@@ -344,7 +348,7 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:30:00Z")
         item = self.item("deploy:example-org/widgets#12")
         self.assertEqual(item["facts"]["environments"], {"production-scheduled": "failure"})
-        self.assertIn("Urgent: deploy to production-scheduled failed", self.section("Needs attention"))
+        self.assertIn("production-scheduled failure", self.section("Merged PR follow-through"))
         compared = [c[2] for c in self.calls() if c[:2] == ["gh", "api"] and "/compare/" in c[2]]
         self.assertNotIn(f"{api}compare/{MERGE_SHA}...{older}", compared)  # deployed before the merge
 
@@ -374,7 +378,6 @@ class DailyEvidenceTests(Harness):
         item = self.item("deploy:example-org/widgets#12")
         self.assertEqual(item["facts"]["environments"], {"production": "success"})
         self.assertEqual(item["resolution"], "reached production")
-        self.assertEqual(self.section("Needs attention"), "")
         self.assertFalse(any("deployments/20/" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
         self.assertFalse(any(f"compare/{MERGE_SHA}...{branch_ci}" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
 
@@ -404,7 +407,6 @@ class DailyEvidenceTests(Harness):
         item = self.item("deploy:example-org/widgets#12")
         self.assertEqual(item["facts"]["environments"], {"development": "success", "production-scheduled": "success"})
         self.assertEqual(item["resolution"], "reached production-scheduled")
-        self.assertEqual(self.section("Needs attention"), "")
 
     def test_the_merges_own_test_deploy_stays_in_view_however_many_deploys_follow(self):
         self.fixtures["open"] = []
@@ -418,7 +420,7 @@ class DailyEvidenceTests(Harness):
             f"{api}deployments/40/statuses?per_page=1": [{"state": "failure"}],
         }
         self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("Urgent: deploy to development failed", self.section("Needs attention"))
+        self.assertIn("development failure", self.section("Merged PR follow-through"))
         self.fixtures["merged"] = []
         # Hundreds of later deploys from other pushes and branches change nothing for this merge.
         self.fixtures["api"][f"{api}deployments?environment=production&per_page=30"] = [
@@ -429,17 +431,21 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.events_at("2026-12-18T16:30:00Z") + self.events_at("2026-12-18T17:00:00Z"), [])
         self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "development failure")
 
-    def test_a_merged_blocker_flags_the_waiting_action_item(self):
+    def test_a_merged_blocker_is_recorded_on_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["views"][BLOCKER_PR] = {"state": "MERGED", "title": "Gear config"}
         self.refresh("2026-12-18T16:00:00Z")
-        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [("action:002", "attention")])
-        self.assertIn("blocker cleared: Gear config merged, since Dec 18 11:00 AM. **ship gears**", self.section("Needs attention"))
+        self.assertEqual([(e["key"], e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:00:00Z"],
+                         [("action:002", "blocker", "example-org/gears#7 merged")])
+        self.assertIn("**ship gears**", self.section("Waiting on others"))
+        self.assertIn("example-org/gears#7 merged", self.section("Waiting on others"))
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [])
 
-    def test_unreadable_action_items_leave_their_blocker_flags_alone(self):
+    def test_unreadable_action_items_leave_their_blocker_evidence_alone(self):
         self.fixtures["views"][BLOCKER_PR] = {"state": "MERGED", "title": "Gear config"}
         self.refresh("2026-12-18T15:30:00Z")
-        self.assertIn("blocker cleared", self.item("action:002")["attention"]["reason"])
+        self.assertEqual(self.item("action:002")["facts"]["blockers"], [{"pr": "pr:example-org/gears#7", "state": "merged"}])
         ticket = self.workbench / ".tickets/todo/001-write-the-widget-guide.md"
         original = ticket.read_bytes()
         ticket.write_bytes(original + b"\xff\n")
@@ -447,11 +453,11 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:00:00Z")
         self.assertIn("action items unexpected output (UnicodeDecodeError", self.cli("status", NAME).stdout)
         self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [])
-        self.assertIn("blocker cleared", self.item("action:002")["attention"]["reason"])
+        self.assertEqual(self.item("action:002")["facts"]["blockers"], [{"pr": "pr:example-org/gears#7", "state": "merged"}])
         ticket.write_bytes(original)
         self.git("commit", "-qam", "fixed ticket")
         self.refresh("2026-12-18T16:30:00Z")
-        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [])  # the same news isn't flagged again
+        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [])  # the same state isn't recorded again
 
     def test_an_action_item_done_by_hand_is_resolved(self):
         self.refresh("2026-12-18T15:30:00Z")
@@ -543,8 +549,8 @@ class DailyEvidenceTests(Harness):
             self.fixtures["threads"][f"{channel}:{ts}"] = [{"ts": "1797612000.000100", "user": "U0ELI0001", "text": "done"}]
         self.refresh("2026-12-18T17:00:00Z")
         self.refresh("2026-12-18T17:30:00Z")
-        resolved = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack" and v["state"] == "resolved"]
-        self.assertEqual(len(resolved), 5)
+        replied = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack" and v["state"] == "replied"]
+        self.assertEqual(len(replied), 5)
         self.refresh("2026-12-18T18:00:00Z")
         self.assertEqual(self.ledger()["sources"]["slack"]["state"], "ok")
 
@@ -569,6 +575,28 @@ class DailyEvidenceTests(Harness):
         self.assertEqual([k for k, v in items.items() if v["facts"]["checked"] < "2026-12-18T17:00:00Z"], [])
         self.assertIn("weren't re-checked", self.ledger()["sources"]["slack"]["error"])  # 75 open asks stay incomplete
 
+    def test_items_past_their_read_window_stay_open_with_their_last_read(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["open"] = []
+        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
+                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
+        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "no deployments recorded")
+        # Days later, past both read windows: nothing is dropped or closed for its age.
+        self.fixtures["merged"] = []
+        calls = len(self.calls())
+        self.refresh("2026-12-26T16:00:00Z")
+        self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["state"], "open")
+        self.assertEqual(self.events_at("2026-12-26T16:00:00Z"), [])
+        new_calls = self.calls()[calls:]
+        self.assertFalse(any(c[:3] == ["slackcli", "conversations", "read"] for c in new_calls))  # not re-read
+        self.assertFalse(any(c[:2] == ["gh", "api"] for c in new_calls))
+        self.assertIn("replies last read Dec 18 11:00 AM", self.section("Asks with no reply from Eli seen", day="2026-12-26"))
+        self.assertIn("no deployments recorded; deployments last read Dec 18 11:00 AM",
+                      self.section("Merged PR follow-through", day="2026-12-26"))
+
     def test_no_readable_source_lands_nothing(self):
         self.fixtures["fail"] = {"gh": "gh: HTTP 401", "slackcli": "invalid_auth", "apple": "no Full Disk Access"}
         result = self.refresh("2026-12-18T15:30:00Z")
@@ -584,21 +612,25 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T15:30:00Z")
         self.correct(f"- 2026-12-18T15:40:00Z `slack:{THREAD}` resolved — answered on a call")
         text = self.correct("- 2026-12-18T15:41:00Z `pr:example-org/widgets#12` not-urgent — known flake")
-        result = self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("quiet", result.stdout)  # Eli's own corrections aren't news to him
+        self.refresh("2026-12-18T16:00:00Z")
+        # Recorded once, as Eli's: not filtered out as something he already knows.
+        self.assertEqual([(e["key"], e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:00:00Z"],
+                         [(f"slack:{THREAD}", "resolved", "Eli: answered on a call")])
         self.assertEqual((self.workbench / NAME / "corrections.md").read_text(), text)
         self.assertEqual(self.item(f"slack:{THREAD}")["state"], "resolved")
         self.assertEqual(self.item(f"slack:{THREAD}")["evidence"]["state"], "open")
-        self.assertNotIn("widget schema", self.section("Open asks"))
-        self.assertEqual(self.section("Needs attention"), "")
+        self.assertNotIn("widget schema", self.section("Asks with no reply from Eli seen"))
+        # not-urgent changes no fact; it is Eli's word, kept beside the item.
+        self.assertEqual(self.item("pr:example-org/widgets#12")["correction"]["verb"], "not-urgent")
+        self.assertIn("Eli: not urgent (known flake)", self.section("Open PRs"))
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:10:00Z").stdout)
 
         # A new mention after the correction reopens the ask; the waived check stays waived.
         self.fixtures["mentions"] = [{**FIXTURES["mentions"][0], "ts": "1797610200.000600", "text": "<@U0ELI0001> one more thing",
                                       "permalink": "https://example.slack.com/archives/C0SYNTH01/p1797610200000600?thread_ts=1797606000.000100"}]
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [(f"slack:{THREAD}", "reopened")])
-        self.assertIn("new activity Dec 18 11:10 AM, after the correction", self.section("Open asks"))
-        self.assertEqual(self.section("Needs attention"), "")
+        self.assertIn("new activity Dec 18 11:10 AM, after the correction", self.section("Asks with no reply from Eli seen"))
         self.assertEqual((self.workbench / NAME / "corrections.md").read_text(), text)
 
     def test_a_muted_item_stays_out_entirely(self):
@@ -606,7 +638,7 @@ class DailyEvidenceTests(Harness):
         self.correct(f"- 2026-12-18T15:40:00Z `slack:{THREAD}` mute")
         self.correct("- not a correction")
         self.fixtures["threads"][THREAD].append({"ts": "1797608400.000300", "user": "U0ELI0001", "text": "ok"})
-        self.assertIn("quiet", self.refresh("2026-12-18T16:00:00Z").stdout)
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
         self.assertNotIn(f"slack:{THREAD}", self.digest().split("## Changes today")[0])
         self.assertIn("- - not a correction", self.section("Corrections I couldn't read"))
 
@@ -620,7 +652,7 @@ class DailyEvidenceTests(Harness):
 
     # --- the next day ----------------------------------------------------
 
-    def test_a_new_day_starts_a_new_file_and_drops_yesterdays_meetings_quietly(self):
+    def test_a_new_day_starts_a_new_file_and_drops_yesterdays_meetings_without_events(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["events"] = [e for e in FIXTURES["events"] if e["allDay"]]
         self.fixtures["reminders"] = []

@@ -679,7 +679,6 @@ def main() -> int:
     stalled = [meeting for meeting, kind in queue if kind == "stalled"]
 
     artifacts, summaries = [], []
-    material = bool(stalled)
 
     def save(meeting: dict, evidence: dict) -> str:
         entry = entries.get(meeting["id"]) or {}
@@ -738,7 +737,6 @@ def main() -> int:
             if previous is None or comparable(previous) != comparable(evidence):
                 entries[mid]["artifact"] = save(meeting, evidence)
                 entries[mid]["revision"] = evidence["revision"]
-                material = True
                 summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: not processed after {attempts} attempts")
             entries[mid]["failed_since"] = entry.get("failed_since") or utc(now)
             continue
@@ -757,7 +755,6 @@ def main() -> int:
         evidence.update({"revision": revision + 1, "processed": utc(now)})
         artifact = save(meeting, evidence)
         entries[mid] = {**base, "state": "processed", "artifact": artifact, "revision": evidence["revision"], "processed": utc(now)}
-        material = material or bool(evidence["items"])
         label = " (revised)" if evidence["revision"] > 1 else ""
         summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}{label}: {counts(evidence)}")
 
@@ -816,7 +813,7 @@ def main() -> int:
     if pending_note:
         summary += "; " + ", ".join(pending_note)
     result = {
-        "outcome": "material" if material else "quiet",
+        "outcome": "changed" if artifacts else "unchanged",
         "coverage": {"from": utc(previous_through or since), "through": utc(through)},
         "summary": summary,
         "artifacts": artifacts,
