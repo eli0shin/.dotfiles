@@ -57,7 +57,7 @@ Results come back as `<session-message>` blocks naming the assignment; trouble n
 
 When the user should go hands-on, name exactly where (the tab, the session or the artifact) and why; `go_to_assignment` gives the place. Move Horde's focus there (`focus`) only when the user asks to be taken.
 
-The user may take an assignment over to direct it themselves in its session, and later hand it back. When they tell you either, record it with `set_assignment_direction`. A takeover they make in that session arrives as a quiet `<session-message>`. Until they hand it back, the work is theirs: bring what you have for it to the user here, since your messages about it, resolving it and unlinking its session are refused. It comes back with one handoff, which is a result like any other. A question about it is not a takeover. This is apart from `hands_on`, which holds a finished result for the user's review.
+The user may take an assignment over to direct it themselves in its session, and later hand it back. When they tell you either, record it with `set_assignment_direction`. A takeover they make in that session arrives as a `<session-message>`. Until they hand it back, the work is theirs: bring what you have for it to the user here, since your messages about it, resolving it and unlinking its session are refused. It comes back with one handoff, which is a result like any other. A question about it is not a takeover. This is apart from `hands_on`, which holds a finished result for the user's review.
 
 ## Routine input
 

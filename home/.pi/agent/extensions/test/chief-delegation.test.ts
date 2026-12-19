@@ -728,6 +728,17 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
     assert.equal(reports(), 0);
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
 
+    // In a run the user typed, the model can still report on purpose.
+    await peer.emit("agent_start");
+    typed("tell the chief the config is fine");
+    await peer.call(PEER_TOOL, { message: "The synthetic config is fine.", assignment: "a1" });
+    peer.branch.push({ type: "message", id: "a-told", message: { role: "assistant", content: [{ type: "text", text: "Told the Chief." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(reports(), 0, "a deliberate message, not an automatic report");
+    assert.match(lastText(chief), /Assignment: a1 · routed to a session · "Side check" · now reported[\s\S]*The synthetic config is fine\./);
+    assert.doesNotMatch(lastText(chief), /Told the Chief\./);
+
     // A harness-started run reports; repeated failures report once until a run works.
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
@@ -924,7 +935,7 @@ test("the user takes one assignment over in its session: the Chief's mail about 
     await chief.tick();
     const notice = chief.sent.at(-1)!;
     assert.match(notice.message.content, /Assignment: a1[\s\S]*Direction: the user took it over in that session at /);
-    assert.deepEqual(notice.options, { triggerTurn: false }, "news for the Chief's next turn, not a turn of its own");
+    assert.deepEqual(notice.options, { triggerTurn: true }, "delivered as it comes, like any other message; the Chief decides what it means");
     assert.equal((await readAssignment(root, "a1"))?.direction?.director, "user");
     assert.equal((await readAssignment(root, "a1"))?.handsOn, false, "apart from a hands-on review");
     assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Equipment form"[\s\S]*the user directs it, since .*its session/);
@@ -951,7 +962,9 @@ test("the user takes one assignment over in its session: the Chief's mail about 
 
     // "now go, report to the chief of staff again"
     await assert.rejects(peer.call(DIRECTION_TOOL, { user_directs: false, assignment: "a1" }), /needs the handoff/);
+    // The user says it by typing here: a run the user started still hands back.
     await peer.emit("agent_start");
+    peer.branch.push({ type: "message", id: "u-handback", message: { role: "user", content: [{ type: "text", text: "okay, I'm done with the synthetic form; pass it back" }] } });
     assert.match(await peer.call(DIRECTION_TOOL, {
       user_directs: false, assignment: "a1",
       handoff: "Filled every field with the user; they decided \"leave the cost centre blank\". Saved as a draft, not submitted.",

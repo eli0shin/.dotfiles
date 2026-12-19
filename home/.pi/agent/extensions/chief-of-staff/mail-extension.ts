@@ -751,8 +751,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
 
   // Sends the blocks not already on their way: steering a running turn,
   // starting one when idle, and waiting while Pi compacts.
-  // A quiet send starts no turn: an idle session takes it in with its next one.
-  function send(ctx: ExtensionContext, items: Array<{ id: string; block: string }>, label: string, options: { quiet?: boolean } = {}): void {
+  function send(ctx: ExtensionContext, items: Array<{ id: string; block: string }>, label: string): void {
     const fresh = items.filter((item) => !sent.has(item.id));
     if (fresh.length === 0) return;
     const running = agentRunning && !ctx.isIdle();
@@ -763,7 +762,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     try {
       pi.sendMessage(
         { customType: MAIL_MESSAGE_TYPE, content, display: true, details: { label, ids: fresh.map((item) => item.id) } },
-        running ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: !options.quiet },
+        running ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: true },
       );
     } catch (error) {
       lastError = message(error);
@@ -789,13 +788,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // Messages from sessions not yet in the Chief's conversation, each applied
   // to its assignment first (once, by message ID), so the block says where
   // the assignment stands now.
-  async function chiefMailItems(ctx: ExtensionContext, confirmed: Set<string>): Promise<{ items: Array<{ id: string; block: string; quiet?: true }>; senders: string[] }> {
+  async function chiefMailItems(ctx: ExtensionContext, confirmed: Set<string>): Promise<{ items: Array<{ id: string; block: string }>; senders: string[] }> {
     const root = rootOf();
     const state = await readChiefMailState(root);
     if (state.inbound.length === 0) return { items: [], senders: [] };
     let changed = false;
     let directed = false;
-    const items: Array<{ id: string; block: string; quiet?: true }> = [];
+    const items: Array<{ id: string; block: string }> = [];
     const senders = new Set<string>();
     for (const id of [...state.inbound]) {
       if (confirmed.has(id)) {
@@ -826,9 +825,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         context = { assignment, ...(late ? { late } : {}) };
       }
       senders.add(link?.label.title ?? link?.label.ticket ?? link?.label.role ?? "session");
-      // The user taking work over there is news for the Chief's next turn,
-      // not a reason to start one.
-      items.push({ id, block: chiefMessageBlock(record, link, original, context), ...(record.director === "user" ? { quiet: true as const } : {}) });
+      items.push({ id, block: chiefMessageBlock(record, link, original, context) });
     }
     if (directed) {
       await refreshBriefs(root, state);
@@ -871,10 +868,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       ...(mail.items.length > 0 ? [`session-message · ${mail.senders.join(", ")}`] : []),
       ...(notices.length > 0 ? ["assignment-notice"] : []),
     ];
-    const quiet = mail.items.filter((item) => item.quiet);
-    const loud = mail.items.filter((item) => !item.quiet);
-    if (loud.length > 0 || notices.length > 0) send(ctx, [...loud, ...notices], labels.join(" · "));
-    if (quiet.length > 0) send(ctx, quiet, `session-message · ${mail.senders.join(", ")}`, { quiet: true });
+    if (mail.items.length > 0 || notices.length > 0) send(ctx, [...mail.items, ...notices], labels.join(" · "));
   }
 
   // The Chief's messages carrying an assignment that reached its owner, or
