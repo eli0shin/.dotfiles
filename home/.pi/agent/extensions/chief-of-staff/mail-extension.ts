@@ -34,6 +34,7 @@ import {
   brief,
   createAssignment,
   describeAssignment,
+  discardAssignment,
   HANDS_ON,
   isOpen,
   kindWords,
@@ -59,6 +60,7 @@ import {
   clearFailures,
   closeFromChief,
   endedFromChief,
+  envelopeFor,
   linkPeer,
   mailHistory,
   markDeliveredFromChief,
@@ -1216,27 +1218,39 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return serialized(async () => {
       // An unreadable mail state stops it before anything is written.
       const state = await readChiefMailState(root);
-      const assignment = await createAssignment(root, draft);
-      const { link } = linkPeer(state, {
-        machineId: draft.owner.machineId,
-        sessionId: draft.owner.sessionId,
-        local: draft.owner.local,
-        label,
-      });
-      const { record } = await queueToSession(root, state, link.key, {
+      const messageOf = (assignment: Assignment) => ({
         text: assignmentText(assignment, PEER_TOOL),
         quotes: draft.quotes,
         assignment: assignment.id,
       });
-      assignment.messages.push(record.id);
-      assignment.pending.push(record.id);
-      addEvent(assignment, "sent", `Message ${record.id} carries it to ${link.key}.`);
-      if (!draft.launched) assignment.status = "dispatched";
-      await writeAssignment(root, assignment);
-      await refreshBriefs(root, state);
-      await writeChiefMailState(root, state);
-      lastContact.delete(link.machineId);
-      return assignment;
+      // The message that will carry it is checked as it will be sent, so an
+      // assignment too long or with a bad quote is refused with nothing written.
+      const assignment = await createAssignment(root, draft, Date.now(), (candidate) => {
+        envelopeFor(messageOf(candidate), "chief-of-staff", "check");
+      });
+      try {
+        const { link } = linkPeer(state, {
+          machineId: draft.owner.machineId,
+          sessionId: draft.owner.sessionId,
+          local: draft.owner.local,
+          label,
+        });
+        const { record } = await queueToSession(root, state, link.key, messageOf(assignment));
+        assignment.messages.push(record.id);
+        assignment.pending.push(record.id);
+        addEvent(assignment, "sent", `Message ${record.id} carries it to ${link.key}.`);
+        if (!draft.launched) assignment.status = "dispatched";
+        await writeAssignment(root, assignment);
+        await refreshBriefs(root, state);
+        await writeChiefMailState(root, state);
+        lastContact.delete(link.machineId);
+        return assignment;
+      } catch (error) {
+        // Nothing was sent: the mail state is unwritten, so the half-made
+        // assignment goes too.
+        await discardAssignment(root, assignment.id);
+        throw error;
+      }
     });
   }
 
@@ -1457,6 +1471,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       ...(updated.place.cwd ? { cwd: updated.place.cwd } : {}),
       name: updated.title,
       space: updated.place.space ?? ERRAND_SPACE,
+      // An orchestrator comes back as one: /orchestrate restores the
+      // session's saved orchestration, or makes the one its launch never did.
+      ...(updated.kind === "orchestrator" ? { command: "/orchestrate" } : {}),
       labels: { "dotfiles.chief_assignment": updated.id },
     }, true);
     return `Started ${started.id}'s session again, in the same conversation. ${placeOf(started, undefined)}.`;

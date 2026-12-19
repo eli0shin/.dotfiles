@@ -253,8 +253,16 @@ export function checkDraft(draft: AssignmentDraft): AssignmentDraft {
   return { ...draft, title, task, expected, limits, authorized, destination, map };
 }
 
-// Writes a new assignment, prepared, with the next free id.
-export async function createAssignment(root: string, input: AssignmentDraft, now = Date.now()): Promise<Assignment> {
+// Writes a new assignment, prepared, with the next free id. check sees the
+// assignment as it will be written, id included, and throws to stop it
+// before anything is on disk, such as when the message carrying it would
+// not fit.
+export async function createAssignment(
+  root: string,
+  input: AssignmentDraft,
+  now = Date.now(),
+  check: (assignment: Assignment) => void = () => undefined,
+): Promise<Assignment> {
   const draft = checkDraft(input);
   const counterPath = join(assignmentsDirectory(root), "counter.json");
   const counter = await readJson(counterPath);
@@ -288,6 +296,7 @@ export async function createAssignment(root: string, input: AssignmentDraft, now
       events: [],
     };
     addEvent(assignment, "prepared", `Recorded for ${draft.owner.key} before anything was sent.`, { at: now });
+    check(assignment);
     if (!(await createOnce(pathOf(root, id, true), assignment))) continue;
     await writeAtomic(counterPath, { next });
     return assignment;
@@ -310,6 +319,13 @@ export async function writeAssignment(root: string, assignment: Assignment): Pro
   const open = isOpen(assignment.status);
   await writeAtomic(pathOf(root, assignment.id, open), assignment);
   await rm(pathOf(root, assignment.id, !open), { force: true });
+}
+
+// Removes an assignment whose recording failed partway, before anything
+// was sent for it, so it neither blocks a retry nor waits on nothing.
+export async function discardAssignment(root: string, id: string): Promise<void> {
+  if (!isAssignmentId(id)) return;
+  await rm(pathOf(root, id, true), { force: true });
 }
 
 async function readFolder(root: string, open: boolean): Promise<Assignment[]> {

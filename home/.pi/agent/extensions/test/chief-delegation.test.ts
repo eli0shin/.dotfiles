@@ -799,3 +799,99 @@ test("an errand that asks for help mid-run and ends its turn is shown waiting on
     setPrWatchHolds("asking-peer", undefined);
   }
 });
+
+test("an assignment whose message would not fit, or has a bad quote, is refused with nothing written, and the corrected retry goes through", async () => {
+  const root = machineRoot("invalid");
+  const { roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const repo = mkdtempSync(join(tempRoot, "invalid-checkout-"));
+  const ids = ["orch-retry", "errand-retry"];
+  const chief = chiefSession("chief-invalid", root, { roster, launcher, newSessionId: () => ids.shift() ?? "spare" });
+  const nothingWritten = async () => {
+    assert.deepEqual(await allAssignments(root), []);
+    const state = await readChiefMailState(root);
+    assert.deepEqual(state.links, {});
+    assert.deepEqual(state.outgoing, []);
+    assert.equal(existsSync(join(root, "mail", "chief", "messages")) ? readdirSync(join(root, "mail", "chief", "messages")).length : 0, 0);
+    assert.equal(launches.length, 0);
+  };
+  try {
+    await chief.start();
+    // Each field is within its own limit; rendered together they are not.
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, {
+      map: "077-synthetic-map", cwd: repo, task: "x".repeat(12_000), expected: "y".repeat(4_000),
+    }), /The message is \d+ characters; the limit is 16000/);
+    await nothingWritten();
+    await assert.rejects(chief.call(ERRAND_TOOL, {
+      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      quotes: [{ text: "go ahead", source: "   " }],
+    }), /Each quoted decision needs its words and its source/);
+    await nothingWritten();
+    await assert.rejects(chief.call(ASSIGN_TOOL, { session: "nobody", title: "t", task: "t", expected: "e" }), /No live Pi session/);
+    await nothingWritten();
+
+    // The corrected retries: the map is not held by a phantom, and ids start at a1.
+    assert.match(await chief.call(ORCHESTRATOR_TOOL, { map: "077-synthetic-map", cwd: repo, task: "Run it.", expected: "Landed." }),
+      /Recorded and started orchestrator a1 for map 077-synthetic-map/);
+    assert.match(await chief.call(ERRAND_TOOL, {
+      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      quotes: [{ text: "go ahead", source: "Workbench conversation, Dec 18" }],
+    }), /Recorded and started errand a2/);
+    assert.deepEqual((await openAssignments(root)).map((item) => [item.id, item.task.length > 0]), [["a1", true], ["a2", true]]);
+    assert.equal(launches.length, 2);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-invalid", undefined);
+  }
+});
+
+test("an orchestrator whose launch failed is resumed as an orchestrator and receives its map once", async () => {
+  const root = machineRoot("orch-resume");
+  const { listing, roster } = liveRoster();
+  let fail = true;
+  const launches: LaunchSpec[] = [];
+  const launcher = async (spec: LaunchSpec) => {
+    launches.push(spec);
+    if (fail) throw new Error("hc run failed");
+    return { terminal: "t51", spaceId: "sp-orch", tabId: "tb-orch", placed: true };
+  };
+  const repo = mkdtempSync(join(tempRoot, "orch-resume-checkout-"));
+  const chief = chiefSession("chief-orch-resume", root, { roster, launcher, newSessionId: () => "orch-resumed" });
+  try {
+    await chief.start();
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "088-synthetic-map", cwd: repo, expected: "Landed." }), /did not start: hc run failed/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "failed");
+
+    fail = false;
+    assert.match(await chief.call(RESUME_TOOL, { assignment: "a1" }), /Started a1's session again/);
+    assert.equal(launches.length, 2);
+    assert.equal(launches[1]!.command, "/orchestrate", "it comes back as an orchestrator");
+    assert.equal(launches[1]!.sessionId, "orch-resumed");
+    assert.equal(launches[1]!.cwd, repo);
+
+    listing.sessions.push(rosterSession({ terminal: "t51", sessionId: "orch-resumed", cwd: repo }));
+    const orchestrator = peerSession("orch-resumed", root);
+    await chief.tick();
+    await orchestrator.start();
+    assert.equal(orchestrator.sent.length, 0, "held until it is an orchestrator");
+    setCoordinationRole("orch-resumed", "orchestrator");
+    await orchestrator.tick();
+    assert.equal(orchestrator.sent.length, 1);
+    const delivered = lastText(orchestrator);
+    assert.equal((delivered.match(/Assignment a1: Orchestrate 088-synthetic-map/g) ?? []).length, 1, "the map once");
+    assert.match(delivered, /Your session was started again/);
+    await orchestrator.tick();
+    await orchestrator.tick();
+    assert.equal(orchestrator.sent.length, 1, "nothing sent twice");
+    await chief.tick();
+    const resumed = await readAssignment(root, "a1");
+    assert.equal(resumed?.status, "working");
+    assert.deepEqual(resumed?.pending, []);
+    await orchestrator.shutdown();
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-orch-resume", undefined);
+    setPrWatchHolds("orch-resumed", undefined);
+    setCoordinationRole("orch-resumed", undefined);
+  }
+});
