@@ -11,7 +11,7 @@ import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
-import { chiefRole, coordinationRole, setChiefRole } from "../chief-of-staff/registry.ts";
+import { chiefRole, coordinationRole, onRoleChange, prWatchHolds, setChiefRole } from "../chief-of-staff/registry.ts";
 import { chiefOfStaffRole as chiefOfStaff } from "../chief-of-staff/index.ts";
 import { CHIEF_OF_STAFF_ADDRESS } from "../chief-of-staff/role.ts";
 
@@ -2774,9 +2774,20 @@ test("PR Watch publishes the orchestration role that keeps a session from becomi
     await harness.startSession();
     await harness.callTool("orchestrate");
     assert.equal(coordinationRole("chief-orchestration-role"), "orchestrator");
+    // Ceasing to orchestrate clears the role while PR Watch still holds the session.
+    const seen: Array<[boolean | undefined, string | undefined]> = [];
+    const unsubscribe = onRoleChange((id) => {
+      if (id === "chief-orchestration-role") seen.push([prWatchHolds(id), coordinationRole(id)]);
+    });
     await harness.callTool("stop_orchestrating");
     assert.equal(coordinationRole("chief-orchestration-role"), undefined);
+    assert.deepEqual(seen.at(-1), [true, undefined]);
     await harness.callTool("orchestrate");
+    // Shutting down lets go of the session first, so its role is cleared with no hold left.
+    seen.length = 0;
+    await harness.shutdown();
+    unsubscribe();
+    assert.deepEqual(seen, [[undefined, "orchestrator"], [undefined, undefined]]);
   } finally {
     await harness.shutdown();
     process.env.HOME = savedHome;

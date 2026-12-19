@@ -16,6 +16,7 @@ import chiefMail, {
   UNLINK_TOOL,
   ERRAND_TOOL,
   GO_TOOL,
+  LINK_TOOL,
   MESSAGE_TOOL,
   ORCHESTRATOR_TOOL,
   PEER_TOOL,
@@ -597,7 +598,7 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     await orchestrator.tick();
     assert.equal(orchestrator.sent.length, 1);
     assert.match(lastText(orchestrator), /Assignment a1: Orchestrate 042-synthetic-map[\s\S]*Project map: 042-synthetic-map/);
-    assert.match(lastText(orchestrator), /Your routine turns are not sent to it\./);
+    assert.match(lastText(orchestrator), /Your turns, their errors and your exit are not sent to it\./);
 
     await orchestrator.tick();
     await chief.tick();
@@ -613,6 +614,265 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     setChiefRole("chief-orch", undefined);
     setPrWatchHolds("orch-new", undefined);
     setCoordinationRole("orch-new", undefined);
+  }
+});
+
+test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator, whose failures and exit stay in its assignment's state", async () => {
+  const root = machineRoot("explicit");
+  const { listing, roster } = liveRoster([
+    rosterSession({ terminal: "t51", sessionId: "linked-only" }),
+    rosterSession({ terminal: "t52", sessionId: "orch-managed", role: "orchestrator", orchestration: "orch-syn", title: "Synthetic map" }),
+  ]);
+  const chief = chiefSession("chief-explicit", root, { roster });
+  const linked = peerSession("linked-only", root);
+  const orchestrator = peerSession("orch-managed", root);
+  setCoordinationRole("orch-managed", "orchestrator");
+  // Each <session-message> block, however the deliveries were batched.
+  const fromSessions = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<session-message>[\s\S]*?<\/session-message>/g) ?? []);
+  try {
+    await chief.start();
+    await chief.call(LINK_TOOL, { session: "linked-only" });
+    await chief.call(ASSIGN_TOOL, { session: "orch-managed", title: "Run the synthetic map", task: "Run map 042-synthetic-map.", expected: "Its tickets landed.", map: "042-synthetic-map" });
+    await chief.tick();
+    await linked.start();
+    await orchestrator.start();
+    await linked.tick();
+    await orchestrator.tick();
+    await chief.tick();
+
+    // Linking is not subscribing: a linked session's runs, settled or failed,
+    // and those harness input started, send nothing.
+    await linked.run("Synthetic answer to the user here.");
+    await linked.emit("agent_start");
+    linked.branch.push({ type: "message", id: "u-harness", message: { role: "user", content: [{ type: "text", text: "<pr-watch-harness-notification>\nNot a user message.\n\nSynthetic CI passed.\n</pr-watch-harness-notification>" }] } });
+    linked.branch.push({ type: "message", id: "a-harness", message: { role: "assistant", content: [{ type: "text", text: "Noted the synthetic CI." }], stopReason: "stop" } });
+    await linked.emit("agent_settled", { aborted: false });
+    await linked.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await linked.tick();
+    await chief.tick();
+    assert.deepEqual(fromSessions(), []);
+
+    // A managed orchestrator handling a worker's report and settling sends nothing upstairs.
+    await orchestrator.emit("agent_start");
+    orchestrator.branch.push({ type: "message", id: "u-worker", message: { role: "user", content: [{ type: "text", text: "<worker-message>\nNot a user message.\n\nSynthetic ticket 01: PR opened.\n</worker-message>" }] } });
+    orchestrator.branch.push({ type: "message", id: "a-worker", message: { role: "assistant", content: [{ type: "text", text: "Reviewed the synthetic PR." }], stopReason: "stop" } });
+    await orchestrator.emit("agent_settled", { aborted: false });
+    await orchestrator.run("Merged the synthetic PR.");
+    await chief.tick();
+    assert.deepEqual(fromSessions(), []);
+
+    // What each one sends on purpose arrives.
+    await linked.call(PEER_TOOL, { message: "A synthetic note, sent on purpose." });
+    await orchestrator.call(PEER_TOOL, { message: "Need a decision on the synthetic map.", expects_reply: true });
+    await chief.tick();
+    assert.equal(fromSessions().length, 2);
+    assert.match(fromSessions().join("\n"), /A synthetic note, sent on purpose\.[\s\S]*Need a decision on the synthetic map\./);
+    assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic/);
+
+    // An orchestrator's failed run and its exit send nothing either.
+    await orchestrator.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    await orchestrator.shutdown();
+    await linked.shutdown();
+    await chief.tick();
+    assert.equal(fromSessions().length, 2, "only the two messages sent on purpose");
+    assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic|provider returned 529|Reviewed the synthetic PR|Merged the synthetic PR|Synthetic answer to the user|Noted the synthetic CI/);
+
+    // Its stopping shows in the assignment's state, from the roster, without a notice.
+    listing.sessions = listing.sessions.filter((session) => session.session.id !== "orch-managed");
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Run the synthetic map" · stopped/);
+    assert.equal(chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content as string)).length, 0);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-explicit", undefined);
+    setPrWatchHolds("linked-only", undefined);
+    setPrWatchHolds("orch-managed", undefined);
+    setCoordinationRole("orch-managed", undefined);
+  }
+});
+
+test("an assigned session made an orchestrator afterwards writes to the Chief only on purpose, whatever the assignment recorded at dispatch", async () => {
+  const root = machineRoot("promoted");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t61", sessionId: "promo-peer", title: "Synthetic effort" })]);
+  const chief = chiefSession("chief-promoted", root, { roster });
+  const peer = peerSession("promo-peer", root);
+  const blocks = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<(session-message|assignment-notice)>[\s\S]*?<\/\1>/g) ?? []);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "promo-peer", title: "Synthetic effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    // As an ordinary session it reports the runs the Chief's mail started.
+    await peer.run("It needs a map.");
+    await chief.tick();
+    assert.equal(blocks().filter((block) => /Report: automatic/.test(block)).length, 1);
+    await chief.call(MESSAGE_TOOL, { session: "promo-peer", message: "Go ahead and orchestrate it.", assignment: "a1" });
+    await chief.tick();
+    await peer.tick();
+    await peer.run("Starting to orchestrate.");
+    await chief.tick();
+    const before = blocks().length;
+
+    // The session becomes an orchestrator through the usual role change.
+    setCoordinationRole("promo-peer", "orchestrator");
+    listing.sessions[0]!.role = "orchestrator";
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /your turns, their errors and your exit are not sent/);
+    await chief.call(MESSAGE_TOOL, { session: "promo-peer", message: "Thanks; carry on.", assignment: "a1" });
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+    assert.equal((await readAssignment(root, "a1"))?.reports, false, "the roster showed it an orchestrator");
+
+    // Its workers' traffic, a failed run and its exit send nothing.
+    await peer.emit("agent_start");
+    peer.branch.push({ type: "message", id: "u-promo-worker", message: { role: "user", content: [{ type: "text", text: "<worker-message>\nNot a user message.\n\nSynthetic ticket 01: PR opened.\n</worker-message>" }] } });
+    peer.branch.push({ type: "message", id: "a-promo-worker", message: { role: "assistant", content: [{ type: "text", text: "Reviewing the synthetic PR." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    assert.equal(blocks().length, before);
+
+    // What it sends on purpose arrives.
+    await peer.call(PEER_TOOL, { message: "Need a decision on the synthetic map.", expects_reply: true, assignment: "a1" });
+    await chief.tick();
+    assert.equal(blocks().length, before + 1);
+    assert.doesNotMatch(blocks().at(-1)!, /Report: automatic/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "help");
+
+    // PR Watch may shut down first; its exit still sends nothing.
+    prWatchShutsDown("promo-peer");
+    await peer.shutdown();
+    listing.sessions = [];
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
+    assert.equal(blocks().length, before + 1, "its exit is in the assignment's state, not a report or a notice");
+    assert.doesNotMatch(blocks().join("\n"), /Reviewing the synthetic PR|provider returned 529/);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-promoted", undefined);
+    setPrWatchHolds("promo-peer", undefined);
+    setCoordinationRole("promo-peer", undefined);
+  }
+});
+
+// PR Watch's shutdown, as pr-watch.ts does it: the hold goes, then the role.
+function prWatchShutsDown(sessionId: string): void {
+  setPrWatchHolds(sessionId, undefined);
+  setCoordinationRole(sessionId, undefined);
+}
+
+// A session given reporting work changes its role and exits at once, with no
+// tick or turn between, and with either extension's shutdown running first.
+async function changeRoleThenExit(name: string, change: (sessionId: string) => void, prWatchFirst: boolean): Promise<string> {
+  const root = machineRoot(name);
+  const sessionId = `${name}-peer`;
+  const { roster } = liveRoster([rosterSession({ terminal: "t63", sessionId })]);
+  const chief = chiefSession(`chief-${name}`, root, { roster });
+  const peer = peerSession(sessionId, root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: sessionId, title: "Quick effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    change(sessionId);
+    if (prWatchFirst) {
+      prWatchShutsDown(sessionId);
+      await peer.shutdown();
+    } else {
+      await peer.shutdown();
+      prWatchShutsDown(sessionId);
+    }
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "no roster check saw the change");
+    return chief.sent.map((item) => item.message.content as string).join("\n");
+  } finally {
+    await chief.shutdown();
+    setChiefRole(`chief-${name}`, undefined);
+    setPrWatchHolds(sessionId, undefined);
+    setCoordinationRole(sessionId, undefined);
+  }
+}
+
+test("a session made an orchestrator and exiting at once sends no exit report, whichever shutdown runs first", async () => {
+  const promote = (sessionId: string) => setCoordinationRole(sessionId, "orchestrator");
+  assert.doesNotMatch(await changeRoleThenExit("promote-prwatch-first", promote, true), /Report: automatic|exited \(quit\)/);
+  assert.doesNotMatch(await changeRoleThenExit("promote-mail-first", promote, false), /Report: automatic|exited \(quit\)/);
+});
+
+test("a session that stops orchestrating and exits at once sends its exit report, whichever shutdown runs first", async () => {
+  const demote = (sessionId: string) => {
+    setCoordinationRole(sessionId, "orchestrator");
+    setCoordinationRole(sessionId, undefined);
+  };
+  assert.match(await changeRoleThenExit("demote-prwatch-first", demote, true), /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
+  assert.match(await changeRoleThenExit("demote-mail-first", demote, false), /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
+});
+
+test("an assigned session that stops orchestrating reports its runs again", async () => {
+  const root = machineRoot("demoted");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t62", sessionId: "demo-peer", role: "orchestrator", orchestration: "orch-demo" })]);
+  const chief = chiefSession("chief-demoted", root, { roster });
+  const peer = peerSession("demo-peer", root);
+  setCoordinationRole("demo-peer", "orchestrator");
+  const reports = () => chief.sent.reduce((count, item) => count + ((item.message.content as string).match(/Report: automatic/g)?.length ?? 0), 0);
+  const deliver = async () => {
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    await chief.tick();
+    await chief.tick();
+  };
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "demo-peer", title: "Synthetic check", task: "Check the synthetic effort.", expected: "What it needs." });
+    await peer.start();
+    await deliver();
+    await peer.run("Orchestrating it.");
+    await chief.tick();
+    assert.equal(reports(), 0);
+    assert.equal((await readAssignment(root, "a1"))?.reports, false);
+
+    // The usual role change back to an ordinary session.
+    setCoordinationRole("demo-peer", undefined);
+    listing.sessions[0]!.role = "independent";
+    await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Check it yourself now.", assignment: "a1" });
+    await deliver();
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the roster showed it an ordinary session again");
+    await peer.tick();
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own/);
+    await peer.run("It needs a map.");
+    await chief.tick();
+    assert.equal(reports(), 1);
+    assert.match(lastText(chief), /Report: automatic[\s\S]*It needs a map\./);
+
+    // A role the roster can't read leaves the recorded one: promoted again, then read as unknown.
+    setCoordinationRole("demo-peer", "orchestrator");
+    listing.sessions[0]!.role = "orchestrator";
+    await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Orchestrate it after all.", assignment: "a1" });
+    await deliver();
+    assert.equal((await readAssignment(root, "a1"))?.reports, false);
+    listing.sessions[0]!.role = "unknown";
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.reports, false, "unknown is not evidence it stopped orchestrating");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-demoted", undefined);
+    setPrWatchHolds("demo-peer", undefined);
+    setCoordinationRole("demo-peer", undefined);
   }
 });
 
@@ -727,6 +987,17 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
     await chief.tick();
     assert.equal(reports(), 0);
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // In a run the user typed, the model can still report on purpose.
+    await peer.emit("agent_start");
+    typed("tell the chief the config is fine");
+    await peer.call(PEER_TOOL, { message: "The synthetic config is fine.", assignment: "a1" });
+    peer.branch.push({ type: "message", id: "a-told", message: { role: "assistant", content: [{ type: "text", text: "Told the Chief." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(reports(), 0, "a deliberate message, not an automatic report");
+    assert.match(lastText(chief), /Assignment: a1 · routed to a session · "Side check" · now reported[\s\S]*The synthetic config is fine\./);
+    assert.doesNotMatch(lastText(chief), /Told the Chief\./);
 
     // A harness-started run reports; repeated failures report once until a run works.
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
@@ -924,7 +1195,7 @@ test("the user takes one assignment over in its session: the Chief's mail about 
     await chief.tick();
     const notice = chief.sent.at(-1)!;
     assert.match(notice.message.content, /Assignment: a1[\s\S]*Direction: the user took it over in that session at /);
-    assert.deepEqual(notice.options, { triggerTurn: false }, "news for the Chief's next turn, not a turn of its own");
+    assert.deepEqual(notice.options, { triggerTurn: true }, "delivered as it comes, like any other message; the Chief decides what it means");
     assert.equal((await readAssignment(root, "a1"))?.direction?.director, "user");
     assert.equal((await readAssignment(root, "a1"))?.handsOn, false, "apart from a hands-on review");
     assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Equipment form"[\s\S]*the user directs it, since .*its session/);
@@ -951,7 +1222,9 @@ test("the user takes one assignment over in its session: the Chief's mail about 
 
     // "now go, report to the chief of staff again"
     await assert.rejects(peer.call(DIRECTION_TOOL, { user_directs: false, assignment: "a1" }), /needs the handoff/);
+    // The user says it by typing here: a run the user started still hands back.
     await peer.emit("agent_start");
+    peer.branch.push({ type: "message", id: "u-handback", message: { role: "user", content: [{ type: "text", text: "okay, I'm done with the synthetic form; pass it back" }] } });
     assert.match(await peer.call(DIRECTION_TOOL, {
       user_directs: false, assignment: "a1",
       handoff: "Filled every field with the user; they decided \"leave the cost centre blank\". Saved as a draft, not submitted.",

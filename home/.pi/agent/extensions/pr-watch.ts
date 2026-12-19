@@ -4349,9 +4349,11 @@ export default function prWatch(pi: ExtensionAPI): void {
     delete process.env.PI_ORCHESTRATION_SESSION_ID;
     unsubscribeRoles?.();
     unsubscribeRoles = undefined;
+    // The hold goes first: a role cleared while PR Watch still holds the
+    // session reads as the session ceasing to orchestrate.
     if (currentSessionId) {
-      setCoordinationRole(currentSessionId, undefined);
       setPrWatchHolds(currentSessionId, undefined);
+      setCoordinationRole(currentSessionId, undefined);
     }
     currentCtx = undefined;
   });
