@@ -1229,10 +1229,15 @@ STUB_GHP = """#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 if args == ["whoami", "--consumer", "agent-status"]:
+    # ghp's envelope. GHP_LOGIN=stale: a cached login whose refresh failed; empty: no login at all.
     login = os.environ.get("GHP_LOGIN")
-    if not login:
-        print("not logged in", file=sys.stderr); sys.exit(1)
-    print(login); sys.exit(0)
+    if login == "stale":
+        envelope = {"value": {"login": "me"}, "fetchedAt": 1, "stale": True, "error": "HTTP 502"}
+    elif login:
+        envelope = {"value": {"login": login}, "fetchedAt": 1, "stale": False, "error": None}
+    else:
+        envelope = {"value": None, "fetchedAt": None, "stale": True, "error": "gh auth: not logged in"}
+    print(json.dumps(envelope)); sys.exit(0)
 assert args[:2] == ["pr", "status"] and args[-2:] == ["--consumer", "agent-status"], args
 urls = args[2:-2]
 with open(os.environ["GHP_CALLS"], "a") as calls:
@@ -1719,10 +1724,18 @@ class AgentStatusTests(Harness):
         self.cli("refresh", "agent-status")
         drives = {i["pr"]: i["reasons"] for i in self.artifact()["items"] if i["bucket"] == "drive"}
         self.assertEqual(drives, {"o/r#8": ["has merge conflicts on teammate's PR"]})
-        # Without the shared login, whose PR it is is unknown, so neither is claimed.
-        self.cli("refresh", "agent-status", GHP_LOGIN="", WORKBENCH_INTEL_NOW="2026-12-18T18:40:00Z")
-        self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
-        self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
+        self.assertNotIn("gaps", self.result())
+        # Without the shared login, whose PR it is is unknown, so neither is claimed. ghp reports
+        # that as a null value, or as a stale value whose refresh failed.
+        for n, login in enumerate(("", "stale")):
+            self.cli("refresh", "agent-status", GHP_LOGIN=login, WORKBENCH_INTEL_NOW=f"2026-12-18T18:4{n}:00Z")
+            self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
+            self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
+            self.assertEqual(self.status("agent-status")["state"], "partial")
+        # The login is back: the teammate's conflict is driven again and the gap closes.
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:50:00Z")
+        self.assertEqual({i["pr"] for i in self.artifact()["items"] if i["bucket"] == "drive"}, {"o/r#8"})
+        self.assertEqual(self.status("agent-status")["state"], "fresh")
 
     def test_a_forgotten_handoff_needs_you_with_where_it_goes_back(self):
         self.prs = {"https://github.com/o/r/pull/7": pr(7)}

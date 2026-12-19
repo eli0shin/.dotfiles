@@ -290,14 +290,19 @@ def pr_url(ref: str) -> str | None:
 
 
 def self_login() -> str | None:
-    """The GitHub login every session shares: a PR it authored is a session's own."""
+    """The GitHub login every session shares: a PR it authored is a session's own.
+    ghp prints {"value": {"login"}, "stale", "error"}; like PR Watch's currentValue,
+    a null value or a stale read with an error is no login."""
     try:
         result = subprocess.run(["ghp", "whoami", "--consumer", "agent-status"], stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        envelope = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
-    login = result.stdout.strip()
-    return login if result.returncode == 0 and re.fullmatch(r"[\w-]+(?:\[bot\])?", login) else None
+    if not isinstance(envelope, dict) or (envelope.get("stale") and envelope.get("error")):
+        return None
+    login = (envelope.get("value") or {}).get("login") if isinstance(envelope.get("value"), dict) else None
+    return login if isinstance(login, str) and re.fullmatch(r"[\w-]+(?:\[bot\])?", login) else None
 
 
 def record_read(kept: dict | None, value: dict, now: datetime) -> dict:
