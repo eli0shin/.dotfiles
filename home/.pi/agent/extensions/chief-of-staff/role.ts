@@ -118,7 +118,8 @@ type Claimant = {
 };
 
 export type TakeUpResult =
-  | { held: true; record: ChiefRecord; predecessor?: ChiefTenure }
+  // tookOver: the role passed to the claimant now, rather than it already owning it.
+  | { held: true; record: ChiefRecord; predecessor?: ChiefTenure; tookOver: boolean }
   | { held: false; holder?: RoleHolder };
 
 // Makes the claimant the Chief of Staff. It first claims the holder file,
@@ -137,7 +138,7 @@ export async function takeUpChiefRole(root: string, claimant: Claimant): Promise
   const now = claimant.now ?? Date.now();
   const owner = previous?.owner;
   if (owner?.sessionId === claimant.sessionId) {
-    return { held: true, record: previous!, predecessor: predecessorOf(previous) };
+    return { held: true, record: previous!, predecessor: predecessorOf(previous), tookOver: false };
   }
   const predecessors = owner
     ? [{ ...owner, until: now, ended: "replaced" as const }, ...(previous?.predecessors ?? [])]
@@ -154,7 +155,7 @@ export async function takeUpChiefRole(root: string, claimant: Claimant): Promise
     await releaseRoleFile(holderPath(root), claimant.holder.token);
     throw error;
   }
-  return { held: true, record, predecessor: predecessorOf(record) };
+  return { held: true, record, predecessor: predecessorOf(record), tookOver: true };
 }
 
 export type ResumeResult =

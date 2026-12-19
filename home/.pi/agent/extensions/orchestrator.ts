@@ -78,7 +78,7 @@ type SummarizedMessage = SessionBeforeCompactEvent["preparation"]["messagesToSum
 // Pi serializes harness input such as notifications and resume prompts with the
 // user role, and carries no timestamps. Label harness input apart so the summary
 // never quotes it as the user, and mark the day before the user's messages.
-function datedConversation(messages: SummarizedMessage[]): string {
+export function datedConversation(messages: SummarizedMessage[]): string {
   const parts: string[] = [];
   let day: string | undefined;
   for (const message of messages) {
