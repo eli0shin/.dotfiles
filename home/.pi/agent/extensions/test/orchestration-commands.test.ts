@@ -830,3 +830,30 @@ test("spawn-worker rejects a model that does not name exactly one eligible model
     }
   }
 });
+
+test("spawn-worker refuses to restart a worker the user is hands-on with, before touching anything", async () => {
+  const { root, fakeBin } = await fixture();
+  const called = join(root, "called");
+  for (const command of ["git", "tickets", "repos", "hc", "hc-layout"]) {
+    await executable(join(fakeBin, command), `#!/bin/sh\ntouch ${JSON.stringify(called)}\n`);
+  }
+  const stateRoot = join(root, "state");
+  const orchestration = join(stateRoot, "session-123");
+  await import("node:fs/promises").then(({ mkdir }) => mkdir(join(orchestration, "direction"), { recursive: true }));
+  await writeFile(join(orchestration, "worker-one.json"), JSON.stringify({
+    version: 2, orchestrationId: "session-123", workerSessionId: "worker-one", revision: 1, branch: "042-widget", watchedPrs: [],
+  }));
+  await writeFile(join(orchestration, "direction", "worker-one.json"), JSON.stringify({
+    version: 1, orchestrationId: "session-123", workerSessionId: "worker-one", branch: "042-widget",
+    director: "user", since: Date.parse("2026-12-18T10:00:00Z"), by: "worker",
+  }));
+  try {
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, PI_ORCHESTRATION_SESSION_ID: "session-123", PI_PR_WATCH_STATE_DIR: stateRoot };
+    const refused = spawnSync(spawnWorker, ["042-widget"], { encoding: "utf8", env });
+    assert.equal(refused.status, 3, refused.stderr);
+    assert.match(refused.stderr, /The user is hands-on with worker 042-widget, directing it since 2026-12-18T10:00:00Z/);
+    await assert.rejects(readFile(called));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

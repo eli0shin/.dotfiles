@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isAssignmentDirection, time, type AssignmentDirection } from "./direction.ts";
 import type { MailRecord, Quote } from "./mail.ts";
 
 export const ASSIGNMENT_KINDS = ["errand", "orchestrator", "session"] as const;
@@ -63,7 +64,8 @@ export type AssignmentPlace = {
 
 export type AssignmentEventKind =
   | "prepared" | "launched" | "launch-failed" | "sent" | "delivered" | "undelivered"
-  | "help" | "report" | "failed" | "stopped" | "late" | "resolved" | "reopened" | "resumed" | "note";
+  | "help" | "report" | "failed" | "stopped" | "late" | "resolved" | "reopened" | "resumed" | "note"
+  | "hands-on" | "handed-back";
 
 export type AssignmentEvent = {
   id: string;
@@ -92,6 +94,9 @@ export type Assignment = {
   expected: string;
   destination?: string;
   handsOn: boolean;
+  // Who directs it now, when the user has ever taken it over (direction.ts).
+  // Apart from handsOn, which holds a result for the user's review.
+  direction?: AssignmentDirection;
   quotes: Quote[];
   map?: string;
   owner: AssignmentOwner;
@@ -124,6 +129,8 @@ export type AssignmentBrief = {
   destination?: string;
   handsOn: boolean;
   reports: boolean;
+  // The Chief's view of who directs it.
+  direction?: AssignmentDirection;
 };
 
 const MAX_EVENTS = 200;
@@ -156,7 +163,8 @@ export function isAssignmentBrief(value: unknown): value is AssignmentBrief {
     Array.isArray(value.limits) && value.limits.every((limit) => typeof limit === "string") &&
     (value.authorized === undefined || (Array.isArray(value.authorized) && value.authorized.every((item) => typeof item === "string"))) &&
     (value.destination === undefined || typeof value.destination === "string") &&
-    typeof value.handsOn === "boolean" && typeof value.reports === "boolean";
+    typeof value.handsOn === "boolean" && typeof value.reports === "boolean" &&
+    (value.direction === undefined || isAssignmentDirection(value.direction));
 }
 
 function isAssignment(value: unknown): value is Assignment {
@@ -396,6 +404,7 @@ export function brief(assignment: Assignment): AssignmentBrief {
     ...(assignment.destination ? { destination: assignment.destination } : {}),
     handsOn: assignment.handsOn,
     reports: assignment.reports,
+    ...(assignment.direction ? { direction: { ...assignment.direction } } : {}),
   };
 }
 
@@ -440,6 +449,32 @@ export function applyOwnerMessage(assignment: Assignment, record: MailRecord, no
   addEvent(assignment, late ? "late" : "report", line, { at: now, messageId: record.id, ...(late ? { late } : {}) });
   setStatus(assignment, assignment.handsOn ? "review" : "reported", now);
   return { changed: true, previous };
+}
+
+// The owner's Pi says the user took the assignment over in its session, or
+// handed it back there with this handoff. Applied once, by message ID, and
+// only when newer than what the Chief has: a hand-back the user made in the
+// Chief's conversation stands, and this handoff settles what it owed.
+export function applyDirectionMessage(assignment: Assignment, record: MailRecord, now = Date.now()): boolean {
+  if (!record.director || assignment.events.some((event) => event.messageId === record.id)) return false;
+  const current = assignment.direction;
+  if (record.director === "user") {
+    if (current && current.since >= record.createdAt) return false;
+    assignment.direction = { director: "user", since: record.createdAt, by: "session", handsOnSince: record.createdAt };
+    addEvent(assignment, "hands-on", `The user took it over in its session at ${time(record.createdAt)}.`, { at: now, messageId: record.id });
+    return true;
+  }
+  const handsOnSince = current?.handsOnSince ?? (current?.director === "user" ? current.since : undefined);
+  if (current?.handoffOwed) {
+    const { handoffOwed: _settled, ...rest } = current;
+    assignment.direction = rest;
+  } else if (!current || current.since < record.createdAt) {
+    assignment.direction = { director: "chief-of-staff", since: record.createdAt, by: "session", ...(handsOnSince ? { handsOnSince } : {}) };
+  }
+  addEvent(assignment, "handed-back", `Handed back with its handoff: ${record.text.trim().split("\n").find((line) => line.trim() && !line.startsWith("The user handed"))?.slice(0, 200) ?? ""}`, { at: now, messageId: record.id });
+  // The handoff is a result for the Chief to check, or for the user's review.
+  if (isOpen(assignment.status)) setStatus(assignment, assignment.handsOn ? "review" : "reported", now);
+  return true;
 }
 
 // One of the Chief's messages carrying the assignment reached the owner's
@@ -562,6 +597,12 @@ export function describeAssignment(assignment: Assignment, options: { where?: st
   if (assignment.map) lines.push(`  map: ${assignment.map}`);
   if ((assignment.authorized ?? []).length > 0) lines.push(`  authorized: ${assignment.authorized.join("; ")}`);
   if (assignment.handsOn) lines.push("  hands-on review by the user before it is final");
+  const direction = assignment.direction;
+  if (direction?.director === "user") {
+    lines.push(`  the user directs it, since ${time(direction.since)} (they took it over in ${direction.by === "session" ? "its session" : "your conversation"}); it comes back to you with a handoff`);
+  } else if (direction?.handoffOwed) {
+    lines.push(`  handed back to you at ${time(direction.since)}; its handoff has not arrived yet`);
+  }
   if (assignment.resolution) lines.push(`  resolved ${assignment.resolution.outcome}: ${assignment.resolution.note}`);
   const shown = assignment.events.slice(-(options.events ?? 2));
   for (const event of shown) lines.push(`  ${new Date(event.at).toISOString().replace(/\.\d{3}Z$/, "Z")} ${event.kind}: ${event.text}`);

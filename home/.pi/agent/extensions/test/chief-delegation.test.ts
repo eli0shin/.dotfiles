@@ -6,11 +6,14 @@ import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
 import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, STANDING_LIMITS, writeAssignment } from "../chief-of-staff/assignments.ts";
-import { exchange, readChiefMailState, sessionMailDirectory, type ExchangeRequest } from "../chief-of-staff/mail.ts";
+import { exchange, queueToSession, readChiefMailState, sessionMailDirectory, writeChiefMailState, type ExchangeRequest } from "../chief-of-staff/mail.ts";
 import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
   ASSIGN_TOOL,
   ASSIGNMENTS_TOOL,
+  DIRECTION_TOOL,
+  SET_DIRECTION_TOOL,
+  UNLINK_TOOL,
   ERRAND_TOOL,
   GO_TOOL,
   MESSAGE_TOOL,
@@ -893,5 +896,151 @@ test("an orchestrator whose launch failed is resumed as an orchestrator and rece
     setChiefRole("chief-orch-resume", undefined);
     setPrWatchHolds("orch-resumed", undefined);
     setCoordinationRole("orch-resumed", undefined);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Hands-on (map 002, D5): the user takes one assignment over in its session
+// and hands it back with one handoff. The session's other work goes on.
+
+test("the user takes one assignment over in its session: the Chief's mail about it waits, its other work goes on, and one handoff brings it back", async () => {
+  const root = machineRoot("hands-on");
+  const { roster } = liveRoster([rosterSession({ terminal: "t5", sessionId: "form-peer", title: "Forms" })]);
+  const chief = chiefSession("chief-hands-on", root, { roster });
+  const peer = peerSession("form-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Equipment form", task: "Fill in the synthetic equipment form.", expected: "A saved draft." });
+    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Travel form", task: "Fill in the synthetic travel form.", expected: "A saved draft." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /record it with assignment_direction; a question from them is not taking it over/);
+
+    // "hold on, let's go hands-on for a minute", said in the session.
+    assert.match(await peer.call(DIRECTION_TOOL, { user_directs: true, assignment: "a1" }), /The user directs a1 now\. .*your other assignments go on as before/);
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Assignment a1[\s\S]*Direction: the user took this assignment over at .*, in this conversation[\s\S]*Assignment a2[\s\S]*Reporting:/);
+    await chief.tick();
+    const notice = chief.sent.at(-1)!;
+    assert.match(notice.message.content, /Assignment: a1[\s\S]*Direction: the user took it over in that session at /);
+    assert.deepEqual(notice.options, { triggerTurn: false }, "news for the Chief's next turn, not a turn of its own");
+    assert.equal((await readAssignment(root, "a1"))?.direction?.director, "user");
+    assert.equal((await readAssignment(root, "a1"))?.handsOn, false, "apart from a hands-on review");
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Equipment form"[\s\S]*the user directs it, since .*its session/);
+
+    // Nothing competes with the user for a1; a2 is untouched.
+    await assert.rejects(chief.call(MESSAGE_TOOL, { session: "form-peer", message: "Use the blue template.", assignment: "a1" }), /The user directs a1 \("Equipment form"\) in its session, since .*nothing was sent/);
+    await assert.rejects(chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "Looks done." }), /not resolved behind them/);
+    await assert.rejects(chief.call(UNLINK_TOOL, { session: "form-peer" }), /stays linked until they hand it back/);
+    assert.match(await chief.call(MESSAGE_TOOL, { session: "form-peer", message: "Travel dates are in the folder.", assignment: "a2" }), /continuing a2/);
+    await chief.tick();
+    await peer.tick();
+    assert.match(lastText(peer), /Assignment: a2[\s\S]*Travel dates are in the folder\./);
+    await peer.run("Travel form saved as a draft.");
+    await chief.tick();
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Travel form" · now reported/);
+
+    // A message about a1 that was already on its way waits on the session's machine.
+    const state = await readChiefMailState(root);
+    await queueToSession(root, state, `${HERE}/form-peer`, { text: "Raced: also attach the receipt.", assignment: "a1" });
+    await writeChiefMailState(root, state);
+    await chief.tick();
+    await peer.tick();
+    assert.doesNotMatch(peer.sent.map((item) => item.message.content).join("\n"), /Raced: also attach the receipt/);
+
+    // "now go, report to the chief of staff again"
+    await assert.rejects(peer.call(DIRECTION_TOOL, { user_directs: false, assignment: "a1" }), /needs the handoff/);
+    await peer.emit("agent_start");
+    assert.match(await peer.call(DIRECTION_TOOL, {
+      user_directs: false, assignment: "a1",
+      handoff: "Filled every field with the user; they decided \"leave the cost centre blank\". Saved as a draft, not submitted.",
+    }), /Handed a1 back to the Chief of Staff with handoff/);
+    peer.branch.push({ type: "message", id: "m-handback", message: { role: "assistant", content: [{ type: "text", text: "Handed back." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    const handoff = chief.sent.filter((item) => /Direction: the user handed it back to you/.test(item.message.content));
+    assert.equal(handoff.length, 1);
+    assert.match(handoff[0]!.message.content, /Assignment: a1 · routed to a session · "Equipment form" · now reported[\s\S]*Handoff:\nFilled every field with the user/);
+    assert.doesNotMatch(chief.sent.map((item) => item.message.content).join("\n"), /Handed back\./, "the run that handed back is not reported as well");
+    assert.equal((await readAssignment(root, "a1"))?.direction?.director, "chief-of-staff");
+    // The message that waited arrives now, and the Chief may write about a1 again.
+    await peer.tick();
+    assert.match(peer.sent.map((item) => item.message.content).join("\n"), /Raced: also attach the receipt/);
+    assert.match(await chief.call(MESSAGE_TOOL, { session: "form-peer", message: "Thanks; submit nothing yet.", assignment: "a1" }), /continuing a1/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-hands-on", undefined);
+    setPrWatchHolds("form-peer", undefined);
+  }
+});
+
+test("the user takes an assignment over and hands it back in the Chief's conversation; a forgotten handoff stays visible through a restart and an exit", async () => {
+  const root = machineRoot("hands-on-chief");
+  const { roster } = liveRoster([rosterSession({ terminal: "t6", sessionId: "draft-peer", title: "Drafts" })]);
+  const chief = chiefSession("chief-hands-on-2", root, { roster });
+  const peer = peerSession("draft-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "draft-peer", title: "Release notes", task: "Draft synthetic release notes.", expected: "A draft." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    await assert.rejects(chief.call(SET_DIRECTION_TOOL, { assignment: "a1", user_directs: false }), /not directing a1/);
+
+    // The user says so to the Chief; the session hears once, when its machine is reached.
+    assert.match(await chief.call(SET_DIRECTION_TOOL, { assignment: "a1", user_directs: true }), /The user directs a1 \("Release notes"\) now/);
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    const told = peer.sent.filter((item) => /took assignment a1 over at .*, in the Chief's conversation/.test(item.message.content));
+    assert.equal(told.length, 1);
+    assert.match(told[0]!.message.content, /^<chief-of-staff-message>\nNot a user message/);
+    // Its only assignment is held, so a message naming none is refused too.
+    await assert.rejects(chief.call(MESSAGE_TOOL, { session: "draft-peer", message: "Any progress?" }), /nothing was sent/);
+
+    // No timer hands it back, and a restart keeps it.
+    await peer.shutdown("reload");
+    await peer.start();
+    await peer.tick();
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Direction: the user took this assignment over at .*, in the Chief's conversation/);
+    await peer.run("Working on the intro with the user.");
+    await chief.tick();
+    assert.doesNotMatch(lastText(chief) ?? "", /Working on the intro/, "a run while the user directs it is not reported");
+
+    // An exit while the user directs it says so: the handoff never came.
+    await peer.shutdown("quit");
+    await chief.tick();
+    assert.match(lastText(chief), /This session.s Pi exited \(quit\) while it owned assignment a1\. The user had been directing it here since .* and had not handed it back\./);
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /the user directs it, since/);
+    const cli = resolve(import.meta.dirname, "../chief-of-staff/mail-cli.ts");
+    const listed = spawnSync(process.execPath, [cli, "assignments"], { env: { ...process.env, PI_CHIEF_OF_STAFF_STATE_DIR: root }, encoding: "utf8" });
+    assert.equal(JSON.parse(listed.stdout)[0].direction.director, "user");
+
+    // The user tells the Chief to take it back; the session, started again,
+    // owes one handoff, and the reply its run ends with is it.
+    assert.match(await chief.call(SET_DIRECTION_TOOL, { assignment: "a1", user_directs: false }), /Handed a1 back to you/);
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /handed back to you at .*its handoff has not arrived yet/);
+    const restarted = peerSession("draft-peer", root);
+    await chief.tick();
+    await restarted.start();
+    await restarted.tick();
+    assert.match(lastText(restarted), /handed assignment a1 back to the Chief of Staff at .*Send your handoff now/);
+    await restarted.run("Intro and changes drafted; the user cut the migration section.");
+    await chief.tick();
+    const handoffs = chief.sent.filter((item) => /Handoff:\nIntro and changes drafted/.test(item.message.content));
+    assert.equal(handoffs.length, 1);
+    assert.equal((await readAssignment(root, "a1"))?.direction?.handoffOwed, undefined);
+    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
+    await restarted.run("Anything else?");
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /Handoff:/.test(item.message.content)).length, 1, "one handoff");
+    await restarted.shutdown();
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-hands-on-2", undefined);
+    setPrWatchHolds("draft-peer", undefined);
   }
 });

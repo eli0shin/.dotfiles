@@ -2,6 +2,8 @@
 
 set -o pipefail
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit
+
 usage() {
   echo "Usage: spawn-worker [--repo <path>] [--model <name>] <ticket-name> [--context <text>]" >&2
   echo "       spawn-worker [--repo <path>] [--model <name>] --branch <branch-name> [--task <text>]" >&2
@@ -130,6 +132,12 @@ elif [[ -n ${PI_ORCHESTRATION_SESSION_ID:-} ]]; then
 else
   echo "spawn-worker requires OPENCODE_ORCHESTRATION_SESSION_ID or PI_ORCHESTRATION_SESSION_ID" >&2
   exit 2
+fi
+
+# A worker the user is hands-on with is theirs until they hand it back:
+# restarting it would take it from them.
+if [[ $orchestration_harness == pi ]]; then
+  "$script_dir/hands-on" --check "$branch" || exit
 fi
 
 # Resolve the worker's model: the eligible model --model names, else the default.

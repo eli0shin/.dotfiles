@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+
+# Record who directs one ticket's Pi worker, when the user says so in the
+# orchestrator's conversation (docs/agents/hands-on.md in the dotfiles):
+#   hands-on <ticket>          the user takes the worker over
+#   hands-on --end <ticket>    the user hands it back; the worker sends its handoff
+#   hands-on --check <ticket>  exit 3 with the reason while the user directs it
+# The worker's PR Watch reads the same file and tells its conversation.
+
+set -o pipefail
+
+usage() {
+  echo "Usage: hands-on [--repo <path>] [--end | --check] <ticket-name>" >&2
+  exit 2
+}
+
+repo=""
+action=start
+while [[ $# -gt 1 ]]; do
+  case $1 in
+    --repo)
+      [[ -n ${2:-} && -z $repo ]] || usage
+      repo=$2
+      shift 2
+      ;;
+    --end) action=end; shift ;;
+    --check) action=check; shift ;;
+    *) usage ;;
+  esac
+done
+[[ $# -eq 1 && -n $1 && $1 != -* ]] || usage
+ticket=$1
+
+if [[ -z ${PI_ORCHESTRATION_SESSION_ID:-} ]]; then
+  # Only a Pi orchestration has workers whose direction is recorded.
+  [[ $action == check ]] && exit 0
+  echo "hands-on requires PI_ORCHESTRATION_SESSION_ID" >&2
+  exit 2
+fi
+
+state_root=${PI_PR_WATCH_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pi/pr-watch/orchestrations}
+
+# --check counts a worker on the branch in any repo: refusing too much is safe.
+git_common_dir=""
+if [[ $action != check ]]; then
+  git_common_dir=$(git -C "${repo:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+fi
+if [[ $action != check && -n $repo && -z $git_common_dir ]]; then
+  echo "hands-on --repo requires a Git checkout: $repo" >&2
+  exit 2
+fi
+
+python3 - "$state_root" "$PI_ORCHESTRATION_SESSION_ID" "$ticket" "$action" "$git_common_dir" "${repo:+explicit}" <<'PY'
+import json
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+state_root, orchestration_id, ticket, action, git_common_dir, repo_mode = sys.argv[1:7]
+
+# Match encodeURIComponent in pr-watch.ts.
+encode = lambda value: quote(value, safe="-_.!~*'()")
+directory = os.path.join(state_root, encode(orchestration_id))
+direction_dir = os.path.join(directory, "direction")
+iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_direction(session_id):
+    path = os.path.join(direction_dir, f"{encode(session_id)}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read who directs worker {ticket}: {error}")
+    if not isinstance(value, dict) or value.get("workerSessionId") != session_id:
+        raise SystemExit(f"cannot read who directs worker {ticket}: {path} does not match")
+    return value
+
+
+def write_direction(record):
+    os.makedirs(direction_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(direction_dir, f"{encode(record['workerSessionId'])}.json")
+    descriptor, temporary = tempfile.mkstemp(dir=direction_dir, prefix=".direction.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+            handle.write("\n")
+        os.rename(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+# The workers on the ticket's branch, as message-worker finds them.
+workers = []
+try:
+    names = os.listdir(directory)
+except FileNotFoundError:
+    names = []
+for name in names:
+    if not name.endswith(".json"):
+        continue
+    try:
+        with open(os.path.join(directory, name), encoding="utf-8") as handle:
+            snapshot = json.load(handle)
+    except (OSError, ValueError):
+        continue
+    if (
+        isinstance(snapshot, dict)
+        and snapshot.get("orchestrationId") == orchestration_id
+        and snapshot.get("branch") == ticket
+        and isinstance(snapshot.get("workerSessionId"), str)
+        and isinstance(snapshot.get("revision"), (int, float))
+    ):
+        common = snapshot.get("gitCommonDir")
+        workers.append((snapshot["revision"], snapshot["workerSessionId"], common if isinstance(common, str) else None))
+
+if git_common_dir:
+    in_repo = [worker for worker in workers if worker[2] == git_common_dir]
+    if in_repo:
+        workers = in_repo
+    elif repo_mode:
+        workers = [worker for worker in workers if worker[2] is None]
+
+if action == "check":
+    # Any session on the branch the user directs, including one a respawn would replace.
+    for _, session_id, _ in sorted(workers):
+        direction = read_direction(session_id)
+        if direction and direction.get("director") == "user":
+            print(f"The user is hands-on with worker {ticket}, directing it since {iso(direction['since'])}. "
+                  f"Leave it to them until it comes back with its handoff; when the user says here that they are done with it, run hands-on --end {ticket}.",
+                  file=sys.stderr)
+            raise SystemExit(3)
+    raise SystemExit(0)
+
+if not workers:
+    where = f" in {os.path.dirname(git_common_dir)}" if repo_mode else ""
+    raise SystemExit(f"no Pi worker found on branch {ticket}{where}")
+repos = {worker[2] for worker in workers}
+if len(repos) > 1:
+    names = ", ".join(sorted(os.path.dirname(common) if common else "unknown" for common in repos))
+    raise SystemExit(f"workers on branch {ticket} in several repos ({names}); pass --repo <path>")
+
+worker_session_id = max(workers)[1]
+current = read_direction(worker_session_id)
+now = int(time.time() * 1000)
+# A later write always wins, even against a worker clock a moment ahead.
+since = max(now, (current or {}).get("since", 0) + 1)
+
+if action == "start":
+    if current and current.get("director") == "user":
+        print(f"The user already directs worker {ticket}, since {iso(current['since'])}.")
+        raise SystemExit(0)
+    write_direction({
+        "version": 1, "orchestrationId": orchestration_id, "workerSessionId": worker_session_id, "branch": ticket,
+        "director": "user", "since": since, "by": "orchestrator", "handsOnSince": since,
+    })
+    print(f"The user directs worker {ticket} now. Its messages from you are refused and its PR updates and reports wait until they hand it back; "
+          "it hears of this within seconds. Send the user to its tab.")
+else:
+    if not current or current.get("director") != "user":
+        raise SystemExit(f"the user is not directing worker {ticket}; you do")
+    record = {
+        "version": 1, "orchestrationId": orchestration_id, "workerSessionId": worker_session_id, "branch": ticket,
+        "director": "orchestrator", "since": since, "by": "orchestrator", "handoffOwed": True,
+    }
+    if isinstance(current.get("handsOnSince"), int) or isinstance(current.get("since"), int):
+        record["handsOnSince"] = current.get("handsOnSince", current.get("since"))
+    write_direction(record)
+    print(f"Handed worker {ticket} back to you. It sends one handoff as a <worker-message>; its held messages and PR updates follow.")
+PY

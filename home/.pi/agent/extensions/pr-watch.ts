@@ -30,6 +30,14 @@ import {
 } from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
 import { chiefRole, onRoleChange, refreshChiefRole, setCoordinationRole, setPrWatchHolds } from "./chief-of-staff/registry.ts";
+import { handsOnLabelPublisher } from "./hands-on/label.ts";
+import {
+  readWorkerDirection,
+  readWorkerDirections,
+  time as isoTime,
+  writeWorkerDirection,
+  type WorkerDirection,
+} from "./hands-on/worker.ts";
 
 type WatchedPr = {
   repo: string;
@@ -109,6 +117,9 @@ type CoordinationMessage = {
   text: string;
   // The user's answer to an ask_user question; text is the answer.
   userAnswer?: { questionId: string; question: string; context: string };
+  // PR Watch telling a worker that the user changed who directs it, in its
+  // orchestrator's conversation. It is not an orchestrator message to answer.
+  direction?: true;
   worker?: {
     orchestrationId: string;
     sessionId: string;
@@ -172,6 +183,9 @@ type WatchState = {
   latestWorkerSettlement?: WorkerSettlement;
   // A worker received an orchestrator message that no settlement has answered yet.
   orchestratorMessageUnanswered?: boolean;
+  // The worker's direction, as written in its orchestrator's conversation,
+  // that this worker has told its conversation about.
+  noticedDirectionSince?: number;
   workerReplies?: WorkerSettlement[];
   pendingMessages?: CoordinationMessage[];
   deliveredMessageIds?: string[];
@@ -279,11 +293,12 @@ type ShaSyncResult = {
 };
 
 const CUSTOM_STATE = "pr-watch-state";
+export const WORKER_DIRECTION_TOOL = "worker_direction";
 // Replies a worker keeps publishing until newer ones displace them.
 const MAX_WORKER_REPLIES = 5;
 const NOTIFICATION_TYPE = "pr-watch-harness";
 // Coordination tools shown only to the session role that can use them.
-const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "yield_turn", "ask_orchestrator", "ask_user", "withdraw_question"];
+const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "yield_turn", "ask_orchestrator", WORKER_DIRECTION_TOOL, "ask_user", "withdraw_question"];
 // Orchestrators and ordinary sessions ask the user; workers ask their orchestrator.
 const QUESTION_TOOLS = ["ask_user", "withdraw_question"];
 const ORCHESTRATOR_TOOLS = ["stop_orchestrating", "yield_turn", ...QUESTION_TOOLS];
@@ -1107,6 +1122,43 @@ export function commandTargets(command: string, group: "pr" | "stack", subcomman
   return [...new Set(targets)];
 }
 
+export type HandsOnWorker = {
+  branch: string;
+  since: number;
+  prs: Array<Pick<WatchedPr, "repo" | "number" | "url">>;
+};
+
+// What an orchestrator's command would do to a worker the user directs:
+// merge its PR (gh pr merge, or the merge-async API a stacked PR needs) or
+// clean it up (repos clean). The reason to refuse it, or undefined.
+export function handsOnBlock(command: string, workers: HandsOnWorker[]): string | undefined {
+  if (workers.length === 0) return undefined;
+  const refuse = (worker: HandsOnWorker, what: string) =>
+    `The user is hands-on with worker ${worker.branch} (directing it since ${new Date(worker.since).toISOString().replace(/\.\d{3}Z$/, "Z")}), so ${what} waits until they hand it back with a handoff.`;
+  for (const target of commandTargets(command, "pr", ["merge"])) {
+    const number = /^\d+$/.test(target) ? Number(target) : undefined;
+    const worker = workers.find((candidate) => candidate.prs.some((pr) => pr.url === target || pr.number === number));
+    if (worker) return refuse(worker, `merging its PR (${target})`);
+  }
+  for (const tokens of commandSegments(command)) {
+    const gh = tokens.indexOf("gh");
+    if (gh >= 0 && tokens[gh + 1] === "api") {
+      for (const token of tokens.slice(gh + 2)) {
+        const match = token.match(/(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/);
+        if (!match) continue;
+        const worker = workers.find((candidate) => candidate.prs.some((pr) => pr.number === Number(match[2]) && pr.repo.toLowerCase() === match[1]!.toLowerCase()));
+        if (worker) return refuse(worker, `merging its PR (#${match[2]})`);
+      }
+    }
+    const repos = tokens.indexOf("repos");
+    if (repos >= 0 && tokens[repos + 1] === "clean") {
+      const worker = workers.find((candidate) => tokens.slice(repos + 2).includes(candidate.branch));
+      if (worker) return refuse(worker, "cleaning it up");
+    }
+  }
+  return undefined;
+}
+
 function isCoordinationMessage(value: unknown): value is CoordinationMessage & { version: 1 } {
   return (
     isObject(value) &&
@@ -1268,6 +1320,14 @@ export default function prWatch(pi: ExtensionAPI): void {
   let currentSessionId: string | undefined;
   let currentCtx: ExtensionContext | undefined;
   let unsubscribeRoles: (() => void) | undefined;
+  // Hands-on (map 002, D5). On a worker: who directs it, as last read. On an
+  // orchestrator: every worker's, by worker session ID.
+  let workerDirection: WorkerDirection | undefined;
+  let workerDirections: Record<string, WorkerDirection> = {};
+  // The run that handed the worker back sent its handoff; its reply is not
+  // forwarded as well.
+  let handedBackThisRun = false;
+  const handsOnLabel = handsOnLabelPublisher();
 
   // The Chief of Staff extension sets this role, held or on standby. The
   // Chief gets no orchestration or watch tools and watches no PR or SHA. An
@@ -1302,7 +1362,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       : state.orchestrationSessionId
         ? ORCHESTRATOR_TOOLS
         : state.workerOrchestrationSessionId
-          ? ["ask_orchestrator"]
+          ? ["ask_orchestrator", WORKER_DIRECTION_TOOL]
           : isChief() ? questionTools : ["orchestrate", ...questionTools];
     // The Chief has no watch tools; other sessions get them back in place.
     const chief = isChief();
@@ -1694,6 +1754,8 @@ export default function prWatch(pi: ExtensionAPI): void {
         const stale = () =>
           generation !== sessionGeneration ||
           (state.orchestrationSessionId ?? state.workerOrchestrationSessionId) !== orchestrationId;
+        await refreshDirections(ctx);
+        if (stale()) return added;
         added += await receiveInbox(ctx, orchestrationId, stale);
         if (!stale() && state.orchestrationSessionId) added += await receiveAnswers(ctx, orchestrationId, stale);
       }
@@ -1710,6 +1772,9 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   async function receiveInbox(ctx: ExtensionContext, orchestrationId: string, stale: () => boolean): Promise<number> {
     const fromWorkers = Boolean(state.orchestrationSessionId);
+    // The orchestrator's messages stay in the inbox while the user directs
+    // this worker, and arrive once it is handed back.
+    if (!fromWorkers && workerHeld()) return 0;
     const source = fromWorkers ? "worker" : "orchestrator";
     const directory = fromWorkers
       ? orchestratorInboxDirectory(orchestrationId)
@@ -1931,7 +1996,12 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   async function captureWorkerSettlement(ctx: ExtensionContext, aborted: boolean): Promise<void> {
-    if (!state.workerOrchestrationSessionId || !(await refreshWorkerBranch())) return;
+    if (!state.workerOrchestrationSessionId) return;
+    // The run that handed the worker back sent its handoff instead, and a
+    // run while the user directs the worker is their conversation.
+    const handedBack = handedBackThisRun;
+    handedBackThisRun = false;
+    if (handedBack || workerDirection?.director === "user" || !(await refreshWorkerBranch())) return;
 
     const entry = [...ctx.sessionManager.getBranch()].reverse().find(
       (candidate) => candidate.type === "message" && candidate.message.role === "assistant",
@@ -1945,6 +2015,21 @@ export default function prWatch(pi: ExtensionAPI): void {
       `Assistant stopped with reason: ${entry.message.stopReason}.`;
 
     const pausedForQuota = !aborted && Boolean(pendingQuotaWait(ctx));
+    // Handed back in the orchestrator's conversation, a run that ends without
+    // sending the handoff sends the reply it ended with as the handoff, so
+    // the hold never outlives a forgetful model.
+    if (workerDirection?.handoffOwed) {
+      if (!aborted && !pausedForQuota && visibleText && entry.message.stopReason !== "error") {
+        try {
+          await handBack(ctx, visibleText);
+        } catch (error) {
+          state.lastError = `Could not send the handoff: ${error instanceof Error ? error.message : String(error)}`;
+          save();
+        }
+        handedBackThisRun = false;
+      }
+      return;
+    }
     const settlement: WorkerSettlement = {
       assistantEntryId: entry.id,
       response,
@@ -3299,7 +3384,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       ...(state.pendingDelivery?.pendingMessages ?? []).map((message) => message.id),
       ...(state.pendingSteers ?? []).flatMap((steer) => steer.messageIds),
     ]);
-    const messages = (state.pendingMessages ?? []).filter((message) => !queued.has(message.id));
+    const messages = (state.pendingMessages ?? []).filter((message) => !queued.has(message.id) && !heldMessage(message));
     if (messages.length === 0) return;
 
     // Worker messages steer as one batch; each user answer steers on its own.
@@ -3338,8 +3423,198 @@ export default function prWatch(pi: ExtensionAPI): void {
     return answer ? { label, question: { id: answer.questionId, question: answer.question } } : { label };
   }
 
+  // ---------------------------------------------------------------------------
+  // Hands-on (map 002, D5; docs/agents/hands-on.md): the user directs a worker
+  // in place of its orchestrator, until they hand it back.
+
+  // A worker holds its orchestrator's messages and forwards no run while the
+  // user directs it, and, once the user handed it back in the orchestrator's
+  // conversation, until its handoff is sent.
+  function workerHeld(): boolean {
+    return isWorker() && (workerDirection?.director === "user" || workerDirection?.handoffOwed === true);
+  }
+
+  function heldMessage(message: CoordinationMessage): boolean {
+    return workerHeld() && !message.worker && !message.userAnswer && !message.direction;
+  }
+
+  // On an orchestrator, the workers the user directs and their PRs.
+  function handsOnWorkers(): Array<{ direction: WorkerDirection; prs: Array<Pick<WatchedPr, "repo" | "number" | "url">> }> {
+    if (!state.orchestrationSessionId || standby) return [];
+    return Object.values(workerDirections)
+      .filter((direction) => direction.director === "user")
+      .map((direction) => ({ direction, prs: state.workerSnapshots?.[direction.workerSessionId]?.watchedPrs ?? [] }))
+      .sort((a, b) => a.direction.since - b.direction.since);
+  }
+
+  // Their PR updates wait for the handoff.
+  function heldPrKeys(): Set<string> {
+    return new Set(handsOnWorkers().flatMap(({ prs }) => prs.map(prIdentityKey)));
+  }
+
+  function directionNotice(direction: WorkerDirection): string {
+    if (direction.director === "user") {
+      return `The user took this worker over from your orchestrator at ${isoTime(direction.since)}, in the orchestrator's conversation: they direct it now, here. Your orchestrator's messages wait and your runs do not reach it until the user hands you back. Then call ${WORKER_DIRECTION_TOOL} with user_directs false and your handoff.`;
+    }
+    return `The user handed this worker back to your orchestrator at ${isoTime(direction.since)}, in the orchestrator's conversation. Send your handoff now: call ${WORKER_DIRECTION_TOOL} with user_directs false and one message saying what changed while the user directed you, what they decided (in their words), where the work stands and what comes next. Your orchestrator's messages wait until it is sent.`;
+  }
+
+  function publishHandsOnLabel(): void {
+    if (disposed || !labelTerminal || !isWorker() || standby) return;
+    const direction = workerDirection;
+    void handsOnLabel.publish(labelTerminal, direction?.director === "user"
+      ? { since_ms: direction.handsOnSince ?? direction.since, returns_to: "orchestrator", orchestration: direction.orchestrationId }
+      : undefined);
+  }
+
+  // Rereads who directs this worker, or, on an orchestrator, its workers. A
+  // change the user made in the orchestrator's conversation reaches the
+  // worker's conversation once. A file that cannot be read keeps the last
+  // known direction.
+  async function refreshDirections(ctx: ExtensionContext): Promise<void> {
+    if (standby) return;
+    const orchestrationId = state.orchestrationSessionId;
+    if (orchestrationId) {
+      try {
+        const { directions, errors } = await readWorkerDirections(orchestrationDirectory(orchestrationId));
+        if (state.orchestrationSessionId !== orchestrationId) return;
+        workerDirections = errors.length > 0 ? { ...workerDirections, ...directions } : directions;
+        if (errors.length > 0) state.lastError = `Could not read who directs a worker: ${errors.join("; ")}`;
+      } catch (error) {
+        state.lastError = `Could not read who directs the workers: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      return;
+    }
+    workerDirections = {};
+    const workerOrchestration = state.workerOrchestrationSessionId;
+    if (!workerOrchestration) {
+      workerDirection = undefined;
+      return;
+    }
+    let direction: WorkerDirection | undefined;
+    try {
+      direction = await readWorkerDirection(orchestrationDirectory(workerOrchestration), ctx.sessionManager.getSessionId());
+    } catch (error) {
+      state.lastError = `Could not read who directs this worker: ${error instanceof Error ? error.message : String(error)}`;
+      setStatus(ctx);
+      return;
+    }
+    if (state.workerOrchestrationSessionId !== workerOrchestration) return;
+    workerDirection = direction;
+    if (direction?.by === "orchestrator" && state.noticedDirectionSince !== direction.since &&
+      (direction.director === "user" || direction.handoffOwed)) {
+      state.noticedDirectionSince = direction.since;
+      (state.pendingMessages ??= []).push({ id: `direction-${direction.since}`, text: directionNotice(direction), direction: true });
+      save();
+      setStatus(ctx);
+    }
+    publishHandsOnLabel();
+  }
+
+  // Queues a message in the orchestrator's inbox from this worker, as
+  // ask_orchestrator does. Returns its ID.
+  async function queueToOrchestrator(ctx: ExtensionContext, text: string): Promise<string> {
+    const orchestrationId = state.workerOrchestrationSessionId;
+    if (!orchestrationId || state.orchestrationSessionId) throw new Error("Only a worker session writes to its orchestrator");
+    const generation = sessionGeneration;
+    if (!(await refreshWorkerBranch())) throw new Error("Could not resolve worker branch");
+    const gitCommonDir = await resolveWorkerGitCommonDir();
+    if (!gitCommonDir) throw new Error("Could not resolve worker repository");
+    await publishWorkerSnapshot(ctx, true);
+    if (generation !== sessionGeneration) throw new Error("Worker session changed while preparing the message");
+    const createdAt = Date.now();
+    const id = `${String(createdAt).padStart(16, "0")}-${randomUUID()}`;
+    const envelope: CoordinationMessage & { version: 1 } = {
+      version: 1,
+      id,
+      text,
+      worker: { orchestrationId, sessionId: ctx.sessionManager.getSessionId(), branch: state.workerBranch!, gitCommonDir, createdAt },
+    };
+    // Publishing errors are surfaced here before promising a queued message.
+    await validateWorkerMessage(envelope, orchestrationId);
+    const directory = orchestratorInboxDirectory(orchestrationId);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const temporary = join(directory, `.${id}.tmp`);
+    try {
+      await writeFile(temporary, `${JSON.stringify(envelope)}\n`, { mode: 0o600 });
+      if (generation !== sessionGeneration) throw new Error("Worker session changed while queuing the message");
+      await rename(temporary, join(directory, `${id}.json`));
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    return id;
+  }
+
+  // The user hands the worker back: its one handoff goes to the orchestrator
+  // first, then the direction changes, so the orchestrator never acts on the
+  // worker again before it has the handoff. Returns the message ID.
+  async function handBack(ctx: ExtensionContext, handoff: string): Promise<string> {
+    const orchestrationId = state.workerOrchestrationSessionId!;
+    const current = workerDirection;
+    const handsOnSince = current?.handsOnSince ?? (current?.director === "user" ? current.since : undefined);
+    const heading = `The user handed this worker back to you${handsOnSince ? `; they had directed it since ${isoTime(handsOnSince)}` : ""}.\n\nHandoff:\n`;
+    const body = handoff.trim();
+    const room = MAX_WORKER_MESSAGE_LENGTH - heading.length;
+    const text = heading + (body.length > room ? `${body.slice(0, room - 40)}\n…(cut; the rest is in the session)` : body);
+    const id = await queueToOrchestrator(ctx, text);
+    const next: WorkerDirection = {
+      version: 1,
+      orchestrationId,
+      workerSessionId: ctx.sessionManager.getSessionId(),
+      branch: state.workerBranch ?? current?.branch ?? "",
+      director: "orchestrator",
+      // A hand-back the orchestrator recorded keeps its time and side.
+      since: current?.handoffOwed ? current.since : Math.max(Date.now(), (current?.since ?? 0) + 1),
+      by: current?.handoffOwed ? current.by : "worker",
+      ...(handsOnSince ? { handsOnSince } : {}),
+    };
+    await writeWorkerDirection(orchestrationDirectory(orchestrationId), next);
+    workerDirection = next;
+    handedBackThisRun = true;
+    // The handoff answers whatever the orchestrator asked before.
+    state.orchestratorMessageUnanswered = undefined;
+    save();
+    publishHandsOnLabel();
+    return id;
+  }
+
+  async function setWorkerDirection(ctx: ExtensionContext, userDirects: boolean, handoff: string | undefined): Promise<string> {
+    const orchestrationId = state.workerOrchestrationSessionId;
+    if (!orchestrationId || state.orchestrationSessionId) throw new Error(`${WORKER_DIRECTION_TOOL} requires a worker session`);
+    if (standby) throw new Error(`Another live Pi process holds this worker session; ${WORKER_DIRECTION_TOOL} works only there`);
+    await refreshDirections(ctx);
+    const current = workerDirection;
+    if (userDirects) {
+      if (current?.director === "user") return `The user already directs this worker, since ${isoTime(current.since)}.`;
+      if (!(await refreshWorkerBranch())) throw new Error("Could not resolve worker branch");
+      // A later change always wins, even against a clock a moment behind.
+      const now = Math.max(Date.now(), (current?.since ?? 0) + 1);
+      await writeWorkerDirection(orchestrationDirectory(orchestrationId), {
+        version: 1,
+        orchestrationId,
+        workerSessionId: ctx.sessionManager.getSessionId(),
+        branch: state.workerBranch!,
+        director: "user",
+        since: now,
+        by: "worker",
+        handsOnSince: now,
+      });
+      await refreshDirections(ctx);
+      return `The user directs this worker now. Your orchestrator's messages wait and your runs do not reach it; PR Watch still brings failed CI and conflicts on your PR. When the user hands you back, call ${WORKER_DIRECTION_TOOL} with user_directs false and your handoff.`;
+    }
+    if (current?.director !== "user" && !current?.handoffOwed) {
+      throw new Error("The user is not directing this worker; its orchestrator does. Nothing to hand back.");
+    }
+    if (!handoff?.trim()) throw new Error("Handing back needs the handoff: what changed while the user directed you, what they decided, where the work stands and what comes next");
+    const id = await handBack(ctx, handoff);
+    await receiveMessages(ctx);
+    flushPending(ctx);
+    return `Handed back to your orchestrator with handoff ${id}. Its messages reach you again; your runs reach it again from the next one.`;
+  }
+
   function markMessagesDelivered(ids: Set<string>): void {
-    if (state.workerOrchestrationSessionId && (state.pendingMessages ?? []).some((message) => ids.has(message.id) && !message.worker)) {
+    if (state.workerOrchestrationSessionId && (state.pendingMessages ?? []).some((message) => ids.has(message.id) && !message.worker && !message.direction)) {
       state.orchestratorMessageUnanswered = true;
     }
     state.pendingMessages = (state.pendingMessages ?? []).filter((message) => !ids.has(message.id));
@@ -3361,13 +3636,18 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (pendingCount() === 0) return;
 
     if (!state.pendingDelivery) {
+      // What waits for a hand-back stays pending, out of the delivery.
+      const heldPrs = heldPrKeys();
+      const prUpdates = state.pendingPrUpdates.filter((pending) => !heldPrs.has(prIdentityKey(pending.pr)));
+      const messages = (state.pendingMessages ?? []).filter((message) => !heldMessage(message));
+      if (prUpdates.length === 0 && !state.pendingShaUpdate && state.pendingWorkerSettlements.length === 0 && messages.length === 0) return;
       const id = randomUUID();
       // A user answer goes first, and alone, so it keeps its own message.
-      const answer = state.pendingMessages?.find((message) => message.userAnswer);
-      const pendingPrUpdates = answer ? [] : structuredClone(state.pendingPrUpdates);
+      const answer = messages.find((message) => message.userAnswer);
+      const pendingPrUpdates = answer ? [] : structuredClone(prUpdates);
       const pendingShaUpdate = answer ? undefined : structuredClone(state.pendingShaUpdate);
       const pendingWorkerSettlements = answer ? [] : structuredClone(state.pendingWorkerSettlements);
-      const pendingMessages = answer ? [structuredClone(answer)] : structuredClone(state.pendingMessages ?? []);
+      const pendingMessages = answer ? [structuredClone(answer)] : structuredClone(messages);
       state.pendingDelivery = {
         id,
         message: `${buildPendingMessage(
@@ -3733,8 +4013,38 @@ export default function prWatch(pi: ExtensionAPI): void {
   }
 
   pi.on("before_agent_start", (event) => {
+    const handsOn = handsOnSection();
+    if (handsOn) event.systemPromptOptions.sections.hands_on = handsOn;
     if (state.mode === "off") return;
     event.systemPromptOptions.sections.pr_watch = isChief() ? CHIEF_HARNESS_GUIDANCE : HARNESS_GUIDANCE;
+  });
+
+  // Who directs this worker, or which of this orchestrator's workers the
+  // user directs, on every turn while it holds.
+  function handsOnSection(): string | undefined {
+    if (standby) return undefined;
+    const direction = workerDirection;
+    if (isWorker() && direction?.director === "user") {
+      const where = direction.by === "worker" ? "in this conversation" : "in your orchestrator's conversation";
+      return `The user directs this worker now: they took it over from your orchestrator at ${isoTime(direction.since)}, ${where}. Work with them here; they decide. Your orchestrator's messages wait and your runs do not reach it. PR Watch still brings failed CI and conflicts on your PR. When the user hands you back ("report to the orchestrator again"), call ${WORKER_DIRECTION_TOOL} with user_directs false and your handoff. A question, a pause or time passing does not hand you back.`;
+    }
+    if (isWorker() && direction?.handoffOwed) return directionNotice(direction);
+    const workers = handsOnWorkers();
+    if (workers.length === 0) return undefined;
+    const lines = workers.map(({ direction: item, prs }) => {
+      const where = item.by === "worker" ? "in its own conversation" : "in your conversation";
+      const owned = prs.length > 0 ? `, PR ${prs.map((pr) => `#${pr.number}`).join(", ")}` : "";
+      return `- ${item.branch}${owned}: since ${isoTime(item.since)}, ${where}.`;
+    });
+    return `The user is hands-on with these workers, directing them in place of you:\n${lines.join("\n")}\n\nLeave each one to the user until it comes back with its handoff, a <worker-message>. Don't message, restart, merge or clean it up. Its PR updates and reports wait and arrive with the handoff. If the user tells you here that they are done with one, hand it back with \`~/.agents/skills/orchestrator/scripts/hands-on --end <branch>\`; it then sends its handoff.`;
+  }
+
+  // An orchestrator's command can't merge or clean up a worker the user directs.
+  pi.on("tool_call", async (event) => {
+    if (event.toolName !== "bash" || !state.orchestrationSessionId || standby) return undefined;
+    const workers = handsOnWorkers().map(({ direction, prs }) => ({ branch: direction.branch, since: direction.since, prs }));
+    const reason = handsOnBlock(String(event.input.command ?? ""), workers);
+    return reason ? { block: true, reason } : undefined;
   });
 
   pi.on("session_start", async (event, ctx) => {
@@ -3747,6 +4057,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     // reload never labels the terminal with less in between.
     labelTerminal = undefined;
     publishedLabel = undefined;
+    workerDirection = undefined;
+    workerDirections = {};
+    handedBackThisRun = false;
+    handsOnLabel.reset();
     stopInboxPolling();
     sessionGeneration += 1;
     state = initialState();
@@ -3826,6 +4140,8 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   async function startWatching(ctx: ExtensionContext): Promise<void> {
     reconcileSteers(ctx, true);
+    // Before anything is delivered: a hold outlives a restart.
+    await refreshDirections(ctx);
     if (state.workerOrchestrationSessionId) await refreshWorkerBranch();
     await claimSessionStore(ctx);
     await receiveMessages(ctx);
@@ -3938,6 +4254,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     reconcileDelivery(ctx);
     if (state.workerOrchestrationSessionId) {
       await discoverWorkerPr(ctx);
+      await refreshDirections(ctx);
       await captureWorkerSettlement(ctx, event.aborted);
       await publishWorkerSnapshot(ctx, true, event.aborted);
       await receiveMessages(ctx);
@@ -4352,37 +4669,25 @@ export default function prWatch(pi: ExtensionAPI): void {
       const evidence = context?.trim();
       const text = request.trim() + (evidence ? `\n\nContext:\n${evidence}` : "");
       if (text.length > MAX_WORKER_MESSAGE_LENGTH) throw new Error("ask_orchestrator request and context must total at most 16000 characters, including formatting");
-      const generation = sessionGeneration;
-      if (!(await refreshWorkerBranch())) throw new Error("Could not resolve worker branch");
-      const gitCommonDir = await resolveWorkerGitCommonDir();
-      if (!gitCommonDir) throw new Error("Could not resolve worker repository");
-      await publishWorkerSnapshot(ctx, true);
-      if (generation !== sessionGeneration) throw new Error("Worker session changed while preparing the message");
-      const createdAt = Date.now();
-      const id = `${String(createdAt).padStart(16, "0")}-${randomUUID()}`;
-      const envelope: CoordinationMessage & { version: 1 } = {
-        version: 1,
-        id,
-        text,
-        worker: { orchestrationId, sessionId: ctx.sessionManager.getSessionId(), branch: state.workerBranch!, gitCommonDir, createdAt },
-      };
-      // Publishing errors are surfaced here before promising a queued message.
-      await validateWorkerMessage(envelope, orchestrationId);
-      const directory = orchestratorInboxDirectory(orchestrationId);
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      const temporary = join(directory, `.${id}.tmp`);
-      try {
-        await writeFile(temporary, `${JSON.stringify(envelope)}\n`, { mode: 0o600 });
-        if (generation !== sessionGeneration) throw new Error("Worker session changed while queuing the message");
-        await rename(temporary, join(directory, `${id}.json`));
-      } catch (error) {
-        await rm(temporary, { force: true }).catch(() => undefined);
-        throw error;
-      }
+      const id = await queueToOrchestrator(ctx, text);
       return {
         content: [{ type: "text", text: `Queued request ${id} for your orchestrator. It steers an active run or starts a turn when idle; this is not acknowledgment of a reply.` }],
         details: { messageId: id, orchestrationId },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: WORKER_DIRECTION_TOOL,
+    label: "Worker direction",
+    description: "Record who directs this worker, when the user says so in this conversation. user_directs true when the user takes the work over here from your orchestrator (\"hold on, let's go hands-on for a minute\"): until they hand it back, your orchestrator's messages wait and your runs stop reaching it. user_directs false, with handoff, when they hand you back (\"now go, report to the orchestrator again\"): the handoff is the one message your orchestrator gets about the hands-on stretch. A question or a quick instruction from the user is not taking over, and the user going quiet never hands you back. Worker sessions only.",
+    parameters: Type.Object({
+      user_directs: Type.Boolean({ description: "true: the user directs this worker from now. false: they hand it back to the orchestrator." }),
+      handoff: Type.Optional(Type.String({ maxLength: MAX_WORKER_MESSAGE_LENGTH, description: "With user_directs false: what changed while the user directed you, what they decided (in their words), where the work stands (branch, PR, head) and what comes next." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, { user_directs, handoff }, _signal, _onUpdate, ctx) {
+      return { content: [{ type: "text", text: await setWorkerDirection(ctx, user_directs, handoff) }], details: undefined };
     },
   });
 

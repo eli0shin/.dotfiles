@@ -21,7 +21,7 @@ Run [`scripts/agent-status --signals`](scripts/agent-status) for per-agent JSON 
 
 Put every session except the current one in exactly one bucket, judging its last assistant message by its content. The first match wins:
 
-1. **Needs you:** `herdr_status` is `blocked` or `done`, the last message asks Eli a question or waits for his decision, or a linked run has `waiting_jobs`.
+1. **Needs you:** `herdr_status` is `blocked` or `done`, the last message asks Eli a question or waits for his decision, a linked run has `waiting_jobs`, or Eli is **hands-on** with it and it is idle: its terminal's `dotfiles.pi_hands_on` label (`hands_on` in `pi-roster`) says he took it over from its orchestrator or the Chief of Staff. Say since when and whom it goes back to, so he can hand it back or carry on. A session he is hands-on with is his: never Close or Check on worker, and its orchestrator is not stalled on it. A hands-on label on a terminal whose Pi has exited is a handoff he may have forgotten. List it the same way and say the session is not running (docs/agents/hands-on.md in the dotfiles).
 2. **Check on worker:** the worker has stopped and nothing is in flight, so the orchestrator keeps waiting on an event that will never come. All of these hold:
    - the orchestrator is idle;
    - the worker has been idle 30+ minutes, with `last_turn_reaches_orchestrator: false`;

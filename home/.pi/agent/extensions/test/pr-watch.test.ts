@@ -6983,3 +6983,233 @@ test("after Pi's own compaction a hidden message lists the open questions; the o
     assert.deepEqual(parent.sentMessages, [list("- q1: Ship it?")]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Hands-on (map 002, D5): the user directs a worker in place of its
+// orchestrator, and hands it back with one handoff. Synthetic work only.
+
+const handsOnScript = join(import.meta.dirname, "../../../../.agents/skills/orchestrator/scripts/hands-on");
+
+function runHandsOn(args: string[], orchestrationId = "session-123") {
+  return spawnSync(handsOnScript, args, {
+    encoding: "utf8",
+    env: { ...process.env, PI_ORCHESTRATION_SESSION_ID: orchestrationId },
+  });
+}
+
+function assistantEntry(id: string, text: string) {
+  return { type: "message", id, message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } };
+}
+
+async function direct(harness: ReturnType<typeof createHarness>, params: Record<string, unknown>): Promise<string> {
+  const tool = harness.tools.get("worker_direction");
+  assert.ok(tool, "worker_direction must be registered");
+  const result = await harness.withFakeTimer(() => tool.execute("direct", params as any, undefined, undefined, harness.ctx));
+  return result.content[0].text as string;
+}
+
+async function promptSections(harness: ReturnType<typeof createHarness>): Promise<Record<string, string>> {
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  await harness.handlers.get("before_agent_start")?.(event, harness.ctx);
+  return event.systemPromptOptions.sections;
+}
+
+async function orchestratorInbox(harness: ReturnType<typeof createHarness>): Promise<any[]> {
+  const directory = parentInbox(harness);
+  const names = existsSync(directory) ? (await readdir(directory)).filter((name) => name.endsWith(".json")).sort() : [];
+  return Promise.all(names.map(async (name) => JSON.parse(await readFile(join(directory, name), "utf8"))));
+}
+
+function workerDirectionFile(harness: ReturnType<typeof createHarness>, workerSessionId = "worker-session"): any {
+  return JSON.parse(readFileSync(join(harness.stateRoot, "session-123", "direction", `${workerSessionId}.json`), "utf8"));
+}
+
+test("a worker the user takes over holds its orchestrator's messages and runs, then hands back with one handoff", async () => {
+  await withWorker(async (worker) => {
+    assert.ok(worker.activeTools().includes("worker_direction"), "a worker is offered worker_direction");
+    await assert.rejects(direct(worker, { user_directs: false, handoff: "Nothing happened." }), /not directing this worker/);
+
+    assert.match(await direct(worker, { user_directs: true }), /The user directs this worker now/);
+    assert.match(await direct(worker, { user_directs: true }), /already directs this worker/);
+    const direction = workerDirectionFile(worker);
+    assert.equal(direction.director, "user");
+    assert.equal(direction.by, "worker");
+    assert.equal(direction.branch, "ticket-one");
+    assert.match((await promptSections(worker)).hands_on ?? "", /The user directs this worker now: they took it over .*in this conversation/);
+
+    // The orchestrator can't direct it meanwhile, and one message that raced the change waits.
+    const refused = runMessageWorker(["ticket-one", "Address review 77 on the retry loop."]);
+    assert.equal(refused.status, 3);
+    assert.match(refused.stderr, /The user is hands-on with worker ticket-one, directing it since .*nothing was sent/);
+    const inbox = worker.workerInbox("session-123", "worker-session");
+    await mkdir(inbox, { recursive: true });
+    await writeFile(join(inbox, "0001-raced.json"), JSON.stringify({ version: 1, id: "0001-raced", text: "Rebase onto main." }));
+    await worker.runInboxPoll();
+    assert.deepEqual(worker.sentMessages, []);
+    assert.deepEqual(await readdir(inbox), ["0001-raced.json"]);
+
+    // Its runs are the user's conversation: none reaches the orchestrator.
+    worker.setBranchEntries([assistantEntry("assistant-hands-on", "Tried the streaming parser with you.")]);
+    await worker.settleAgent();
+    assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+
+    // Handing back takes a handoff, which is the one message the orchestrator gets.
+    await assert.rejects(direct(worker, { user_directs: false, handoff: "  " }), /needs the handoff/);
+    assert.match(await direct(worker, {
+      user_directs: false,
+      handoff: "Switched to the streaming parser. The user decided: \"keep the old flag\". Next: tests.",
+    }), /Handed back to your orchestrator with handoff/);
+    const sent = await orchestratorInbox(worker);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /^The user handed this worker back to you; they had directed it since \d{4}-\d\d-\d\dT[\d:]+Z\.\n\nHandoff:\nSwitched to the streaming parser\./);
+    assert.equal(sent[0].worker.branch, "ticket-one");
+    assert.equal(workerDirectionFile(worker).director, "orchestrator");
+    assert.equal(workerDirectionFile(worker).handsOnSince, direction.since);
+    assert.equal((await promptSections(worker)).hands_on, undefined);
+
+    // The held message arrives now, and the run that handed back is not reported again.
+    assert.equal(worker.sentMessages.length, 1);
+    assert.match(worker.sentMessages[0] ?? "", /Message from the orchestrator:\n\nRebase onto main\./);
+    worker.setBranchEntries([assistantEntry("assistant-handback", "Handed back to the orchestrator.")]);
+    await worker.settleAgent();
+    assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+    worker.setBranchEntries([assistantEntry("assistant-after", "Rebased onto main.")]);
+    await worker.settleAgent();
+    assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement.assistantEntryId, "assistant-after");
+    assert.equal((await orchestratorInbox(worker)).length, 1, "one handoff, no other report");
+  });
+});
+
+test("a worker stays held across a restart until the user hands it back, without a timer", async () => {
+  await withWorker(async (worker) => {
+    await direct(worker, { user_directs: true });
+    const inbox = worker.workerInbox("session-123", "worker-session");
+    await mkdir(inbox, { recursive: true });
+    await writeFile(join(inbox, "0002-later.json"), JSON.stringify({ version: 1, id: "0002-later", text: "Open the PR." }));
+    await worker.shutdown();
+    await worker.startSession("resume");
+    await worker.runInboxPoll();
+    await worker.runInboxPoll();
+    assert.deepEqual(worker.sentMessages, []);
+    assert.match((await promptSections(worker)).hands_on ?? "", /The user directs this worker now/);
+    assert.equal(runHandsOn(["--check", "ticket-one"]).status, 3);
+  });
+});
+
+test("the user takes a worker over and hands it back in the orchestrator's conversation; a forgetful worker's reply is its handoff", async () => {
+  await withWorker(async (worker) => {
+    assert.equal(runHandsOn(["--check", "ticket-one"]).status, 0);
+    const started = runHandsOn(["ticket-one"]);
+    assert.equal(started.status, 0, started.stderr);
+    assert.match(started.stdout, /The user directs worker ticket-one now/);
+    assert.equal(workerDirectionFile(worker).by, "orchestrator");
+    const check = runHandsOn(["--check", "ticket-one"]);
+    assert.equal(check.status, 3);
+    assert.match(check.stderr, /hands-on with worker ticket-one/);
+
+    // The worker's conversation hears of it once.
+    await worker.runInboxPoll();
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, 1);
+    assert.match(worker.sentMessages[0] ?? "", /^<orchestrator-message>[\s\S]*The user took this worker over from your orchestrator at .*, in the orchestrator's conversation/);
+    assert.equal(worker.savedStates.at(-1)?.orchestratorMessageUnanswered, undefined, "a direction notice is not a message to answer");
+    worker.setBranchEntries([assistantEntry("assistant-ack", "Ready for you.")]);
+    await worker.settleAgent();
+    assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+
+    const ended = runHandsOn(["--end", "ticket-one"]);
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.match(ended.stdout, /It sends one handoff/);
+    assert.equal(runHandsOn(["--end", "ticket-one"]).status, 1, "nothing left to hand back");
+    assert.equal(runHandsOn(["--check", "ticket-one"]).status, 0);
+
+    // Messages may be queued again, and wait for the handoff.
+    const queued = runMessageWorker(["ticket-one", "Address review 81."]);
+    assert.equal(queued.status, 0, queued.stderr);
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, 2);
+    assert.match(worker.sentMessages[1] ?? "", /handed this worker back to your orchestrator at .*Send your handoff now/);
+    assert.doesNotMatch(worker.sentMessages[1] ?? "", /Address review 81/);
+
+    // The model ends the run without the tool: its reply goes as the handoff.
+    worker.setBranchEntries([assistantEntry("assistant-summary", "Parser switched; the user kept the old flag; tests next.")]);
+    await worker.settleAgent();
+    const handoffs = await orchestratorInbox(worker);
+    assert.equal(handoffs.length, 1);
+    assert.match(handoffs[0].text, /handed this worker back to you[\s\S]*Handoff:\nParser switched; the user kept the old flag; tests next\./);
+    assert.equal(workerDirectionFile(worker).handoffOwed, undefined);
+    assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+    await worker.runInboxPoll();
+    assert.match(worker.sentMessages.at(-1) ?? "", /Message from the orchestrator:\n\nAddress review 81\./);
+  });
+});
+
+test("an orchestrator leaves a worker the user directs alone: its PR updates wait, and merging or cleaning it up is refused", async () => {
+  await withOrchestrator(async (parent) => {
+    await parent.writeWorkerSnapshot("session-123", "worker-one", [104]);
+    await parent.runPoll();
+    const directory = join(parent.stateRoot, "session-123");
+    const handsOn = {
+      version: 1, orchestrationId: "session-123", workerSessionId: "worker-one", branch: "branch-worker-one",
+      director: "user", since: Date.parse("2026-12-18T10:00:00Z"), by: "worker", handsOnSince: Date.parse("2026-12-18T10:00:00Z"),
+    };
+    await mkdir(join(directory, "direction"), { recursive: true });
+    await writeFile(join(directory, "direction", "worker-one.json"), JSON.stringify(handsOn));
+    await parent.runInboxPoll();
+    const before = parent.sentMessages.length;
+
+    parent.checks.set(104, [terminalCheck("104")]);
+    await parent.runPoll();
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, before, "its CI result waits for the handoff");
+    const section = (await promptSections(parent)).hands_on ?? "";
+    assert.match(section, /The user is hands-on with these workers[\s\S]*- branch-worker-one, PR #104: since 2026-12-18T10:00:00Z, in its own conversation\./);
+    assert.match(section, /hands-on --end <branch>/);
+
+    const toolCall = (command: string) => parent.handlers.get("tool_call")?.({ toolName: "bash", input: { command } }, parent.ctx) as Promise<any>;
+    assert.match((await toolCall("gh pr merge 104 --squash --match-head-commit abc104"))?.reason ?? "", /hands-on with worker branch-worker-one .*merging its PR \(104\) waits/);
+    assert.match((await toolCall("gh api -X PUT repos/eli0shin/repos/pulls/104/merge-async -f sha=abc104"))?.reason ?? "", /merging its PR \(#104\)/);
+    assert.match((await toolCall("cd /work && repos clean --no-focus branch-worker-one"))?.reason ?? "", /cleaning it up waits/);
+    assert.equal(await toolCall("gh pr merge 105 --squash"), undefined);
+    assert.equal(await toolCall("gh pr view 104"), undefined);
+
+    // Handed back: the update that waited arrives.
+    await writeFile(join(directory, "direction", "worker-one.json"), JSON.stringify({ ...handsOn, director: "orchestrator", since: handsOn.since + 60_000 }));
+    await parent.runInboxPoll();
+    assert.equal(parent.sentMessages.length, before + 1);
+    assert.match(parent.sentMessages.at(-1) ?? "", /CI finished for worker PR #104\./);
+    assert.equal((await promptSections(parent)).hands_on, undefined);
+    assert.equal(await toolCall("gh pr merge 104 --squash"), undefined);
+  });
+});
+
+test("a worker the user directs labels its terminal with when and where it goes back, and clears it on hand-back", { timeout: 10_000 }, async () => {
+  await withFakeHc(async (lines) => {
+    const original = process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+    process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = "session-123";
+    const worker = createHarness();
+    (worker.ctx as any).mode = "tui";
+    worker.setCurrentBranch("ticket-one");
+    try {
+      await worker.startSession();
+      await direct(worker, { user_directs: true });
+      const since = workerDirectionFile(worker).since;
+      await direct(worker, { user_directs: false, handoff: "Done with it." });
+      // Each label is written in order; wait for the third hands-on write.
+      let handsOn: string[] = [];
+      for (let count = 1; handsOn.length < 3; count += 1) {
+        handsOn = (await lines(count)).filter((line) => line.includes("dotfiles.pi_hands_on"));
+      }
+      assert.deepEqual(handsOn, [
+        // Clears whatever an earlier Pi in this terminal left.
+        "label t7 dotfiles.pi_hands_on=",
+        `label t7 dotfiles.pi_hands_on={"since_ms":${since},"returns_to":"orchestrator","orchestration":"session-123"}`,
+        "label t7 dotfiles.pi_hands_on=",
+      ]);
+    } finally {
+      await worker.shutdown();
+      if (original === undefined) delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+      else process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = original;
+    }
+  });
+});
