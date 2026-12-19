@@ -283,10 +283,10 @@ const CUSTOM_STATE = "pr-watch-state";
 const MAX_WORKER_REPLIES = 5;
 const NOTIFICATION_TYPE = "pr-watch-harness";
 // Coordination tools shown only to the session role that can use them.
-const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "ask_orchestrator", "ask_user", "withdraw_question"];
+const ROLE_TOOLS = ["orchestrate", "stop_orchestrating", "yield_turn", "ask_orchestrator", "ask_user", "withdraw_question"];
 // Orchestrators and ordinary sessions ask the user; workers ask their orchestrator.
 const QUESTION_TOOLS = ["ask_user", "withdraw_question"];
-const ORCHESTRATOR_TOOLS = ["stop_orchestrating", ...QUESTION_TOOLS];
+const ORCHESTRATOR_TOOLS = ["stop_orchestrating", "yield_turn", ...QUESTION_TOOLS];
 // Every session but the Chief of Staff has these.
 const WATCH_TOOLS = ["watch_pr", "unwatch_pr"];
 // Coordination traffic shares PR Watch's delivery path; the label tells the
@@ -4435,6 +4435,21 @@ export default function prWatch(pi: ExtensionAPI): void {
       const orchestrationId = await stopOrchestrating(ctx);
       const text = `This session no longer orchestrates ${orchestrationId}. Disregard the orchestrator instructions from now on; worker updates and messages no longer reach this session.`;
       return { content: [{ type: "text", text }], details: undefined };
+    },
+  });
+
+  // Asked to write nothing, models still close a routine turn with a status
+  // line. A terminating tool gives them a way to end it: Pi skips the model
+  // call that would follow.
+  pi.registerTool({
+    name: "yield_turn",
+    label: "Yield",
+    description: "End this turn without a reply to the user, once you have acted on harness input and it has nothing for the user. Call it alone, as the turn's last call; Pi then skips the response that would follow it.",
+    parameters: Type.Object({}),
+    executionMode: "sequential",
+    async execute() {
+      if (!state.orchestrationSessionId) throw new Error("This session is not an orchestrator");
+      return { content: [{ type: "text", text: "Yielded." }], details: undefined, terminate: true };
     },
   });
 
