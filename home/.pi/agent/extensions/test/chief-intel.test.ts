@@ -161,9 +161,6 @@ test("new and changed artifacts are announced by where they are: a collector's l
   assert.deepEqual(revised.map((change) => [change.change, change.line, change.evidence]), [
     ["changed", 'Meeting "Synthetic sync" (2026-12-18T14:00:00Z): evidence, revision 2.', "meeting:rec-1@r2"],
   ]);
-  // An older runner's field name still reads.
-  wb.setCollectors([{ collector: "other", state: "fresh", covers_through: "2026-12-18T15:00:00Z", latest_material: { summary: "Other report", artifacts: ["other/x.md"], commit: "o1" } }]);
-  assert.ok((await round(state, wb, minutes(4))).some((change) => change.key === "material:other"));
 });
 
 test("a failed or stalled revisit of processed meeting evidence is stale evidence, not missing", async () => {
@@ -189,6 +186,15 @@ test("a failed or stalled revisit of processed meeting evidence is stale evidenc
     seen.push(...changes.map((change) => change.line));
   }
   assert.equal(new Set(seen).size, 8, "no two states read alike");
+  // A deleted recording is no stale revision.
+  wb.write("meetings/ledger.json", { meetings: {
+    "rec-2": { title: "Revisited", state: "gone", artifact: "meetings/r2.md", revision: 2, processed: "2026-12-18T14:00:00Z" },
+    "rec-3": { title: "Never read", state: "gone", artifact: "meetings/r3.md", revision: 1 },
+  } });
+  assert.deepEqual((await round(state, wb, minutes(9))).map((change) => change.line), [
+    'Meeting "Revisited": its recording was deleted (ledger state: gone); the evidence in the file is the meeting as read before.',
+    'Meeting "Never read": its recording was deleted (ledger state: gone); it never had evidence.',
+  ]);
   assert.ok(seen.every((line) => /ledger state: (pending|queued|retrying|failed)/.test(line)));
 });
 

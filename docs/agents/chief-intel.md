@@ -17,7 +17,7 @@ Only the process holding the Chief role reads or writes this. Every minute (`TIC
 | Source | Fact key | Its version (a change when it differs) |
 |---|---|---|
 | `workbench-intel status --json` collectors | `collector:<name>` | its `state`, and for `partial` the gap sources; a running collector keeps its last |
-| the same, `latest_change` (or an older runner's `latest_material`), for every collector but the agent inventory (`agent-status`, read, not announced) and `meetings` (announced per file, next row) | `material:<name>` | the change's commit; the line is its summary and artifact paths, such as a dated FFS report or the day's daily-evidence file |
+| the same, `latest_change`, for every collector but the agent inventory (`agent-status`, read, not announced) and `meetings` (announced per file, next row) | `material:<name>` | the change's commit; the line is its summary and artifact paths, such as a dated FFS report or the day's daily-evidence file |
 | `meetings/ledger.json` | `meeting:<recording>` | revision and state; the line names the meeting and its evidence file, or why it has none |
 | `readQuestionHistory` on this machine | `question:<store>/<id>` | its state |
 
@@ -25,7 +25,7 @@ A version is the evidence, never a polling time: a run that only moved `covers_t
 
 The first round is the **baseline**, not news. After it, each new, changed or cleared fact is one journal entry (`seq`, time, line, source, `evidence`), so a repeated scan of the same evidence adds nothing. A source that can't be read, or whose file disappears, keeps its last facts, clears nothing, and is listed in `unread` with since when. A check more than ten minutes after the last one records a **gap**, when no holder was reading; the next notice and read name it. The state lives in `<chief root>/intel/state.json` (`PI_CHIEF_OF_STAFF_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/pi/chief-of-staff`), written atomically. It belongs to the role, so a replacement Chief continues from it. An unreadable state file is left alone and nothing is sent.
 
-A processed meeting whose revisit failed or stalled is stale evidence that still stands; one never processed has none. Either line names the ledger state (`pending`, `queued`, `retrying`, `failed`, `stalled`), so each move between states reads as the change it is.
+A processed meeting whose revisit failed or stalled is stale evidence that still stands; one never processed has none. One whose recording was deleted (`gone`) says so. Each line names the ledger state (`pending`, `queued`, `retrying`, `failed`, `stalled`, `gone`), so each move between states reads as the change it is.
 
 **Evidence keys:** a meeting is `meeting:<recording>@r<revision>`, and an item in its file `…#<item id>` (item ids are renumbered in each revision); a collector's change `material:<collector>:<artifact>`, its health `collector:<name>`, a question `question:<store>/<id>`.
 
@@ -50,7 +50,7 @@ The Chief's holder has PR Watch's `yield_turn`; its standby copy doesn't. A turn
 
 ## Upstream fields read
 
-`workbench-intel status --json` (`state`, `covers_through`, `gaps`, `last_attempt.error`, `latest_change`/`latest_material` with `summary`, `artifacts`, `commit`), `meetings/ledger.json` (`state`, `artifact`, `revision`, `processed`, `stale_since`, `title`, `recorded`), and `questions/store.ts`. Nothing reads `agents/status.json` or `daily-evidence/ledger.json`. Missing optional fields are left out of a line.
+`workbench-intel status --json` (`state`, `covers_through`, `gaps`, `last_attempt.error`, `latest_change` with `summary`, `artifacts`, `commit`), `meetings/ledger.json` (`state`, `artifact`, `revision`, `processed`, `stale_since`, `title`, `recorded`), and `questions/store.ts`. Nothing reads `agents/status.json` or `daily-evidence/ledger.json`. Missing optional fields are left out of a line.
 
 ## Not verified live
 

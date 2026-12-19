@@ -143,10 +143,8 @@ export type CollectorEntry = {
   state: string;
   covers_through?: string | null;
   last_attempt?: { result?: string; error?: string } | null;
-  // The newest run that changed the collector's artifacts. Older runners
-  // call it latest_material.
+  // The newest run that changed the collector's artifacts.
   latest_change?: CollectorChange | null;
-  latest_material?: CollectorChange | null;
   gaps?: Array<{ source?: string; state?: string; error?: string; through?: string | null }>;
 };
 
@@ -194,7 +192,7 @@ function collectorFacts(entries: CollectorEntry[], round: Round, previous: Recor
         : `${name} is ${entry.state}; covers through ${through ?? "nothing yet"}.${attempt}`;
       round.facts[key] = { kind: "collector", version, line, source: `workbench-intel status ${name}`, evidence: key };
     }
-    const material = entry.latest_change ?? entry.latest_material;
+    const material = entry.latest_change;
     if (material && name !== AGENT_INVENTORY && name !== MEETINGS) {
       const artifacts = material.artifacts ?? [];
       round.facts[`material:${name}`] = {
@@ -217,7 +215,8 @@ function meetingFacts(value: unknown, round: Round): void {
     if (!isObject(entry) || typeof entry.artifact !== "string") continue;
     const key = `meeting:${id}`;
     const state = String(entry.state ?? "");
-    const stale = Boolean(entry.stale_since) || (state !== "processed" && Boolean(entry.processed));
+    const gone = state === "gone";
+    const stale = !gone && (Boolean(entry.stale_since) || (state !== "processed" && Boolean(entry.processed)));
     const version = `${entry.revision ?? 0}:${state}${stale ? ":stale" : ""}`;
     const title = short(entry.title ?? "Untitled meeting", 100);
     const when = typeof entry.recorded === "string" ? ` (${entry.recorded})` : "";
@@ -225,11 +224,13 @@ function meetingFacts(value: unknown, round: Round): void {
     // Item ids are numbered afresh in each revision, so evidence keys name it.
     const evidence = `${key}@r${entry.revision ?? 0}`;
     const ledgerState = `ledger state: ${state || "unknown"}`;
-    const line = !entry.processed
-      ? `Meeting "${title}"${when} has no evidence (${ledgerState}${state === "stalled" ? ", no transcript arrived" : ""}). What was said is unknown, not empty.`
-      : stale || state === "failed" || state === "stalled"
-        ? `Meeting "${title}"${when}: its recording changed since ${entry.stale_since ?? "the last revision"} and no new revision has landed (${ledgerState}); the evidence in the file is the meeting as read before.`
-        : `Meeting "${title}"${when}: evidence${Number(entry.revision ?? 1) > 1 ? `, revision ${entry.revision}` : ""}.`;
+    const line = gone
+      ? `Meeting "${title}"${when}: its recording was deleted (${ledgerState}); ${entry.processed ? "the evidence in the file is the meeting as read before" : "it never had evidence"}.`
+      : !entry.processed
+        ? `Meeting "${title}"${when} has no evidence (${ledgerState}${state === "stalled" ? ", no transcript arrived" : ""}). What was said is unknown, not empty.`
+        : stale || state === "failed" || state === "stalled"
+          ? `Meeting "${title}"${when}: its recording changed since ${entry.stale_since ?? "the last revision"} and no new revision has landed (${ledgerState}); the evidence in the file is the meeting as read before.`
+          : `Meeting "${title}"${when}: evidence${Number(entry.revision ?? 1) > 1 ? `, revision ${entry.revision}` : ""}.`;
     round.facts[key] = { kind: "meeting", version, line, source: artifact, evidence };
   }
 }
