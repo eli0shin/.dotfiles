@@ -23,6 +23,8 @@ import { hcTransport, runCourier, type MailMachine, type MailTransport } from ".
 import {
   MAX_MAIL_TEXT,
   MAX_QUOTES,
+  closeFromChief,
+  endedFromChief,
   linkPeer,
   mailHistory,
   markDeliveredFromChief,
@@ -230,7 +232,9 @@ function historyLine(item: MailHistoryItem, state: ChiefMailState): string {
   const status = item.status === "answered"
     ? `answered by ${item.answeredBy}`
     : item.status === "on-its-machine"
-      ? "on its machine, waiting for the session to read it"
+      ? link && (link.state !== "linked" || link.linkId !== item.linkId)
+        ? "on its machine; its link ended, waiting for the session's Pi to say whether it read it"
+        : "on its machine, waiting for the session to read it"
       : item.status === "queued" && item.direction === "to-session"
         ? `queued here${link && !link.local && state.machines[link.machineId]?.state === "unreachable" ? `: its machine is unreachable since ${time(state.machines[link.machineId].since)}` : ""}`
         : item.status === "queued"
@@ -352,9 +356,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     const root = rootOf();
     const link = await readSessionLink(root, sessionId);
+    const linked = link?.state === "linked" ? link : undefined;
     // A worker takes its direction from its orchestrator alone. PR Watch
     // tells which process runs the session; until it has, none reads mail.
-    if (link?.state !== "linked" || coordinationRole(sessionId) === "worker" || prWatchHolds(sessionId) !== true) {
+    const ended = link && coordinationRole(sessionId) !== "worker" && prWatchHolds(sessionId) === true
+      ? await endedFromChief(root, sessionId, linked?.linkId)
+      : [];
+    if (!linked && ended.length === 0 || coordinationRole(sessionId) === "worker" || prWatchHolds(sessionId) !== true) {
       await releaseClaim();
       peerLink = undefined;
       return undefined;
@@ -367,9 +375,39 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (claim.held) mailHolderTokens().add(token);
     else mailHolderTokens().delete(token);
     if (!claim.held) return undefined;
-    if (peerLink?.linkId !== link.linkId) sent.clear();
-    peerLink = link;
+    const unsettled = await settleEnded(ctx, ended);
+    if (disposed) return undefined;
+    if (!linked) {
+      // Holds the claim until every message of the ended link is settled.
+      if (unsettled === 0) await releaseClaim();
+      peerLink = undefined;
+      return undefined;
+    }
+    if (peerLink?.linkId !== linked.linkId) {
+      for (const id of [...sent.keys()]) if (!ended.some((envelope) => envelope.id === id)) sent.delete(id);
+    }
+    peerLink = linked;
     return "peer";
+  }
+
+  // Messages of a link that ended: delivered if the transcript on disk has
+  // them, closed if they never reached it. One still on its way into the
+  // transcript (a steer not yet seen, a file not yet written) waits for a
+  // later round. Returns how many wait.
+  async function settleEnded(ctx: ExtensionContext, ended: Envelope[]): Promise<number> {
+    if (ended.length === 0 || !sessionId) return 0;
+    const root = rootOf();
+    const confirmed = await confirmedIds(ctx);
+    const seen = inBranch(ctx);
+    let waiting = 0;
+    for (const envelope of ended) {
+      if (confirmed.has(envelope.id)) {
+        await markDeliveredFromChief(root, sessionId, envelope.id);
+        sent.delete(envelope.id);
+      } else if (seen.has(envelope.id) || sent.has(envelope.id)) waiting += 1;
+      else await closeFromChief(root, sessionId, envelope.id);
+    }
+    return waiting;
   }
 
   // Message IDs whose marker is in this session's branch.
@@ -501,8 +539,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const resolved = await serialized(resolveSide);
       if (disposed) return;
       if (resolved !== side) {
+        // A steer still on its way stays known when a link ends, so it is
+        // not taken for unread; the Chief's side is a different mailbox.
+        if (resolved === "chief" || side === "chief") sent.clear();
         side = resolved;
-        sent.clear();
         syncTools();
       }
       const ctx = currentCtx;

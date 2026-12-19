@@ -10,6 +10,7 @@
 //   link.json           whether it is linked now, and the link's id
 //   inbox/<id>.json     messages from the Chief
 //   delivered/<id>.json their delivery into the session's transcript
+//   closed/<id>.json    those its link ended before the session read them
 //   outbox/<id>.json    messages to the Chief, until the Chief has them
 //   sent/<id>.json      those messages afterwards, with their delivery
 //   holder.json         the one live Pi process that reads this session's mail
@@ -20,7 +21,10 @@
 // fails or stops partway is repeated, never lost or doubled. A message is
 // queued until its recipient's Pi has it in the transcript on disk
 // (delivered), and a message that asks for a reply is answered once one
-// names it in reply_to.
+// names it in reply_to. When a link ends (unlinked, or replaced by a new
+// link), the session's own Pi settles each message of the old link it has
+// not reported: delivered if its transcript has it, closed if not. The Chief
+// cancels a message only once the session's side says it is closed.
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -290,16 +294,34 @@ export async function queueToChief(root: string, sessionId: string, input: MailI
 // Messages from the Chief under the current link that the session has not
 // had delivered yet, oldest first.
 export async function pendingFromChief(root: string, sessionId: string, linkId: string): Promise<Envelope[]> {
+  return (await unsettledFromChief(root, sessionId)).filter((envelope) => envelope.linkId === linkId);
+}
+
+// Messages from the Chief neither delivered nor closed, oldest first.
+async function unsettledFromChief(root: string, sessionId: string): Promise<Envelope[]> {
   const directory = sessionMailDirectory(root, sessionId);
-  const [ids, delivered] = await Promise.all([jsonIds(join(directory, "inbox")), jsonIds(join(directory, "delivered"))]);
-  const done = new Set(delivered);
+  const [ids, delivered, closed] = await Promise.all([
+    jsonIds(join(directory, "inbox")), jsonIds(join(directory, "delivered")), jsonIds(join(directory, "closed")),
+  ]);
+  const done = new Set([...delivered, ...closed]);
   const pending: Envelope[] = [];
   for (const id of ids) {
     if (done.has(id)) continue;
     const value = await readJson(join(directory, "inbox", `${id}.json`));
-    if (isEnvelope(value) && value.id === id && value.from === "chief-of-staff" && value.linkId === linkId) pending.push(value);
+    if (isEnvelope(value) && value.id === id && value.from === "chief-of-staff") pending.push(value);
   }
   return pending;
+}
+
+// Messages from links that ended (any but currentLinkId, the session's
+// link while it is linked) that the session has not yet settled.
+export async function endedFromChief(root: string, sessionId: string, currentLinkId: string | undefined): Promise<Envelope[]> {
+  return (await unsettledFromChief(root, sessionId)).filter((envelope) => envelope.linkId !== currentLinkId);
+}
+
+// The session will never read this message: its link ended first.
+export async function closeFromChief(root: string, sessionId: string, id: string, at = Date.now()): Promise<void> {
+  await createOnce(join(sessionMailDirectory(root, sessionId), "closed", `${id}.json`), { id, closed_ms: at });
 }
 
 export async function markDeliveredFromChief(root: string, sessionId: string, id: string, at = Date.now()): Promise<void> {
@@ -322,11 +344,13 @@ export async function sessionMailHistory(root: string, sessionId: string): Promi
     const value = await readJson(join(directory, "delivered", `${id}.json`));
     if (isObject(value) && Number.isSafeInteger(value.delivered_ms)) delivered.set(id, value.delivered_ms as number);
   }
+  const closed = new Set(await jsonIds(join(directory, "closed")));
   for (const id of await jsonIds(join(directory, "inbox"))) {
     const value = await readJson(join(directory, "inbox", `${id}.json`));
     if (!isEnvelope(value)) continue;
     const at = delivered.get(id);
-    items.push({ ...value, direction: "from-chief", status: at ? "delivered" : "on-its-machine", ...(at ? { deliveredAt: at } : {}) });
+    const status = at ? "delivered" : closed.has(id) ? "cancelled" : "on-its-machine";
+    items.push({ ...value, direction: "from-chief", status, ...(at ? { deliveredAt: at } : {}) });
   }
   for (const folder of ["outbox", "sent"] as const) {
     for (const id of await jsonIds(join(directory, folder))) {
@@ -379,6 +403,8 @@ export type ExchangeResponse = {
   accepted: string[];
   rejected: Array<{ id: string; reason: string }>;
   delivered: Array<{ id: string; deliveredAt: number }>;
+  // Awaited messages the session will never read: their link ended first.
+  closed: string[];
   acknowledged: string[];
   receipted: string[];
   outgoing: Array<Envelope & { sessionId: string }>;
@@ -391,7 +417,7 @@ export function isExchangeRequest(value: unknown): value is ExchangeRequest {
 }
 
 export function isExchangeResponse(value: unknown): value is ExchangeResponse {
-  return isObject(value) && value.version === 1 && ["linked", "accepted", "rejected", "delivered", "acknowledged", "receipted", "outgoing", "invalid"]
+  return isObject(value) && value.version === 1 && ["linked", "accepted", "rejected", "delivered", "closed", "acknowledged", "receipted", "outgoing", "invalid"]
     .every((field) => Array.isArray(value[field]));
 }
 
@@ -401,7 +427,7 @@ function validSessionId(value: unknown): value is string {
 
 export async function exchange(root: string, request: ExchangeRequest): Promise<ExchangeResponse> {
   const response: ExchangeResponse = {
-    version: 1, linked: [], accepted: [], rejected: [], delivered: [], acknowledged: [], receipted: [], outgoing: [], invalid: [],
+    version: 1, linked: [], accepted: [], rejected: [], delivered: [], closed: [], acknowledged: [], receipted: [], outgoing: [], invalid: [],
   };
   const links = new Map<string, LinkUpdate>();
   for (const update of request.links) {
@@ -434,9 +460,12 @@ export async function exchange(root: string, request: ExchangeRequest): Promise<
 
   for (const { sessionId, id } of request.awaiting) {
     if (!validSessionId(sessionId) || !isMailId(id)) continue;
-    const value = await readJson(join(sessionMailDirectory(root, sessionId), "delivered", `${id}.json`));
+    const directory = sessionMailDirectory(root, sessionId);
+    const value = await readJson(join(directory, "delivered", `${id}.json`));
     if (isObject(value) && Number.isSafeInteger(value.delivered_ms)) {
       response.delivered.push({ id, deliveredAt: value.delivered_ms as number });
+    } else if (await readJson(join(directory, "closed", `${id}.json`)) !== undefined) {
+      response.closed.push(id);
     }
   }
 
@@ -585,7 +614,8 @@ export function linkPeer(state: ChiefMailState, target: LinkTarget, now = Date.n
 }
 
 // Ends a link. Messages to the session that have not reached its machine are
-// cancelled now; those already there, once its machine has the unlink.
+// cancelled now; those already there wait for the session's Pi to settle
+// them: delivered if it had read them, cancelled if not.
 export async function unlinkPeer(root: string, state: ChiefMailState, key: string, now = Date.now()): Promise<PeerLink> {
   const link = state.links[key];
   if (!link || link.state !== "linked") throw new Error(`Session ${key} is not linked`);
@@ -643,11 +673,18 @@ function machineLinks(state: ChiefMailState, machineId: string): PeerLink[] {
   return Object.values(state.links).filter((link) => link.machineId === machineId && (link.state === "linked" || !link.synced));
 }
 
-// The machines the Chief has something to exchange with.
-export function exchangeMachines(state: ChiefMailState): string[] {
+// The machines the Chief has something to exchange with: linked sessions,
+// links their machines do not have yet, messages still on their way or
+// waiting to be settled, and acknowledgments and receipts to pass on.
+export async function exchangeMachines(root: string, state: ChiefMailState): Promise<string[]> {
   const machines = new Set<string>();
   for (const link of Object.values(state.links)) {
     if (link.state === "linked" || !link.synced) machines.add(link.machineId);
+  }
+  for (const id of [...state.outgoing, ...state.awaiting]) {
+    const record = await readMailRecord(root, id);
+    const link = record && state.links[record.peer];
+    if (link) machines.add(link.machineId);
   }
   for (const [machine, refs] of [...Object.entries(state.acks), ...Object.entries(state.receipts)]) {
     if (refs.length > 0) machines.add(machine);
@@ -693,28 +730,21 @@ export async function applyExchange(
 
   for (const update of response.linked) {
     const link = bySession.get(update.sessionId);
-    if (!link || link.linkId !== update.linkId || link.state !== update.state) continue;
-    link.synced = true;
-    if (link.state === "unlinked") {
-      // The session's machine will not deliver these any more.
-      const remaining: string[] = [];
-      for (const id of state.awaiting) {
-        const record = await readMailRecord(root, id);
-        if (record?.peer === link.key && !record.deliveredAt) {
-          await writeMailRecord(root, { ...record, cancelledAt: now, cancelReason: "unlinked before the session read it" });
-        } else remaining.push(id);
-      }
-      state.awaiting = remaining;
-    }
+    if (link && link.linkId === update.linkId && link.state === update.state) link.synced = true;
   }
 
-  const accepted = new Set(response.accepted);
-  for (const id of state.outgoing.filter((id) => accepted.has(id))) {
+  // Accepted on the machine: waiting for the session. One that unlinkPeer
+  // cancelled while this exchange ran is on the machine all the same, so
+  // the session settles it like any other.
+  for (const id of response.accepted) {
     const record = await readMailRecord(root, id);
-    if (record) await writeMailRecord(root, { ...record, acceptedAt: now });
-    state.awaiting.push(id);
+    const waiting = state.outgoing.includes(id);
+    if (!record || (!waiting && !(record.cancelledAt && !record.acceptedAt))) continue;
+    const { cancelledAt: _c, cancelReason: _r, ...rest } = record;
+    await writeMailRecord(root, { ...rest, acceptedAt: now });
+    state.outgoing = state.outgoing.filter((other) => other !== id);
+    if (!state.awaiting.includes(id)) state.awaiting.push(id);
   }
-  state.outgoing = state.outgoing.filter((id) => !accepted.has(id));
   for (const { id, reason } of response.rejected) {
     if (!state.outgoing.includes(id)) continue;
     const record = await readMailRecord(root, id);
@@ -726,6 +756,14 @@ export async function applyExchange(
     if (!state.awaiting.includes(id)) continue;
     const record = await readMailRecord(root, id);
     if (record) await writeMailRecord(root, { ...record, deliveredAt });
+    state.awaiting = state.awaiting.filter((other) => other !== id);
+  }
+  for (const id of response.closed) {
+    if (!state.awaiting.includes(id)) continue;
+    const record = await readMailRecord(root, id);
+    if (record && !record.deliveredAt) {
+      await writeMailRecord(root, { ...record, cancelledAt: now, cancelReason: "its link ended before the session read it" });
+    }
     state.awaiting = state.awaiting.filter((other) => other !== id);
   }
 

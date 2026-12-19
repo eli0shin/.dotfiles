@@ -7,14 +7,18 @@ import test, { after } from "node:test";
 
 import { hcTransport, REMOTE_EXCHANGE, runCourier, type MailTransport } from "../chief-of-staff/courier.ts";
 import {
+  closeFromChief,
+  endedFromChief,
   exchange,
   linkPeer,
+  markDeliveredFromChief,
   mailHistory,
   queueToChief,
   queueToSession,
   readChiefMailState,
   sessionMailDirectory,
   sessionMailHistory,
+  unlinkPeer,
   writeChiefMailState,
   type ExchangeRequest,
 } from "../chief-of-staff/mail.ts";
@@ -247,7 +251,7 @@ test("the sender is told no when it replies to a message that asked for no reply
   await assert.rejects(queueToSession(root, current, link.key, { text: "👍", replyTo: ack.id }), /asked for no reply/);
 });
 
-test("unlinking cancels what has not reached the session and stops it reading the rest", async () => {
+test("unlinking cancels what has not reached the session, and what has once the session says it never read it", async () => {
   const root = machineRoot("unlink");
   const state = await readChiefMailState(root);
   const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-4", local: true, label: { role: "independent" } });
@@ -257,22 +261,73 @@ test("unlinking cancels what has not reached the session and stops it reading th
   const late = await queueToChief(root, "peer-4", { text: "sent before the unlink" });
   const current = await readChiefMailState(root);
   const queued = await queueToSession(root, current, link.key, { text: "still here" });
-  const { unlinkPeer } = await import("../chief-of-staff/mail.ts");
   await unlinkPeer(root, current, link.key);
   await writeChiefMailState(root, current);
   assert.equal((await mailHistory(root)).find((item) => item.id === queued.record.id)?.status, "cancelled");
   await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
-  const history = await mailHistory(root);
-  assert.equal(history.find((item) => item.id === reached.record.id)?.status, "cancelled");
+  let history = await mailHistory(root);
+  assert.equal(history.find((item) => item.id === reached.record.id)?.status, "on-its-machine",
+    "on its machine: only the session can say whether it read it");
   assert.equal(history.find((item) => item.id === late.id)?.status, "queued", "its last message still arrives");
   assert.equal(JSON.parse(readFileSync(join(sessionMailDirectory(root, "peer-4"), "link.json"), "utf8")).state, "unlinked");
   await assert.rejects(queueToChief(root, "peer-4", { text: "anyone?" }), /not linked/);
-  // An unlink the session's machine has is not sent again.
+  // The session's Pi had not read it, and closes it.
+  assert.deepEqual((await endedFromChief(root, "peer-4", undefined)).map((envelope) => envelope.id), [reached.record.id]);
+  await closeFromChief(root, "peer-4", reached.record.id);
   const calls = fakeTransport({ [HERE]: root });
   await runCourier(root, calls, { lock: unlocked });
-  assert.deepEqual(calls.calls, [HERE], "the receipt for its last message still goes back");
+  history = await mailHistory(root);
+  assert.equal(history.find((item) => item.id === reached.record.id)?.status, "cancelled");
+  assert.match(history.find((item) => item.id === reached.record.id)?.cancelReason ?? "", /link ended before the session read it/);
+  assert.equal((await sessionMailHistory(root, "peer-4")).find((item) => item.id === reached.record.id)?.status, "cancelled");
+  // Nothing is left for that machine: it is not asked again.
   await runCourier(root, calls, { lock: unlocked });
-  assert.deepEqual(calls.calls, [HERE]);
+  assert.deepEqual(calls.calls, [HERE], "the receipt for its last message went back in the same round");
+});
+
+test("a message the session read stays delivered when the unlink reaches its machine in the same round as the receipt", async () => {
+  const root = machineRoot("unlink-receipt");
+  const state = await readChiefMailState(root);
+  const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-read", local: true, label: { role: "independent" } });
+  const { record } = await queueToSession(root, state, link.key, { text: "read just before the unlink", expectsReply: true });
+  await writeChiefMailState(root, state);
+  await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  await markDeliveredFromChief(root, "peer-read", record.id, 7);
+  const current = await readChiefMailState(root);
+  await unlinkPeer(root, current, link.key);
+  await writeChiefMailState(root, current);
+  await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  const item = (await mailHistory(root)).find((other) => other.id === record.id);
+  assert.equal(item?.status, "delivered");
+  assert.equal(item?.deliveredAt, 7);
+  assert.equal(item?.cancelledAt, undefined);
+});
+
+test("a message an unlink cancelled while an exchange was already delivering it is settled by the session, not lost", async () => {
+  const root = machineRoot("unlink-race");
+  const state = await readChiefMailState(root);
+  const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-race", local: true, label: { role: "independent" } });
+  const { record } = await queueToSession(root, state, link.key, { text: "in flight" });
+  await writeChiefMailState(root, state);
+  // The Chief unlinks while this exchange runs outside the lock.
+  const racing: MailTransport = {
+    async exchange(_machine, request) {
+      const response = await exchange(root, request);
+      const during = await readChiefMailState(root);
+      await unlinkPeer(root, during, link.key);
+      await writeChiefMailState(root, during);
+      return response;
+    },
+  };
+  await runCourier(root, racing, { lock: unlocked });
+  let item = (await mailHistory(root)).find((other) => other.id === record.id);
+  assert.equal(item?.status, "on-its-machine", "it is in the session's inbox, so it is not called cancelled yet");
+  assert.deepEqual((await readChiefMailState(root)).awaiting, [record.id]);
+  // The session's Pi had already read it.
+  await markDeliveredFromChief(root, "peer-race", record.id, 9);
+  await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  item = (await mailHistory(root)).find((other) => other.id === record.id);
+  assert.equal(item?.status, "delivered");
 });
 
 test("hcTransport runs pi-mail on the other machine by its current hc name, and reports one that is down", async () => {
@@ -704,7 +759,11 @@ test("an unlinked session loses its mail tool and reads nothing more from the Ch
     assert.deepEqual(await peer.sections(), {});
     await assert.rejects(peer.call(PEER_TOOL, { message: "hello?" }), /not linked/);
     await assert.rejects(chief.call(MESSAGE_TOOL, { session: "gone-peer", message: "again" }), /No linked session matches/);
-    assert.match(await chief.call(HISTORY_TOOL), /cancelled: unlinked before the session read it/);
+    // Its Pi never read the message, so it closed it; the Chief hears so.
+    assert.match(await chief.call(HISTORY_TOOL), /its link ended, waiting for the session's Pi/);
+    await chief.tick();
+    assert.match(await chief.call(HISTORY_TOOL), /cancelled: its link ended before the session read it/);
+    assert.equal(existsSync(join(sessionMailDirectory(root, "gone-peer"), "holder.json")), false, "settled, it lets its mail go");
   } finally {
     await chief.shutdown();
     await peer.shutdown();
@@ -857,4 +916,69 @@ test("the same words sent after the first copy was delivered and answered are a 
   await runCourier(root, transport, { lock: unlocked });
   const later = await readChiefMailState(root);
   assert.equal((await queueToSession(root, later, link.key, { text: "What changed?", expectsReply: true })).duplicateOf, undefined);
+});
+
+test("a message the session has in its transcript when the unlink arrives is reported delivered, not cancelled", async () => {
+  const root = machineRoot("unlink-in-transcript");
+  const listing = roster([rosterSession({ terminal: "t2", sessionId: "read-peer" })]);
+  const chief = chiefSession("chief-read", root, { roster: async () => listing });
+  const peer = peerSession("read-peer", root);
+  try {
+    await chief.start();
+    await peer.start();
+    await chief.call(LINK_TOOL, { session: "read-peer" });
+    const id = idsIn(await chief.call(MESSAGE_TOOL, { session: "read-peer", message: "Please pause the rollout.", expects_reply: true }))[0]!;
+    await chief.tick();
+    // In the session's transcript; its receipt would be written next round.
+    await peer.tick();
+    assert.equal(peer.sent.length, 1);
+    await chief.call(UNLINK_TOOL, { session: "read-peer" });
+    await chief.tick();
+    await peer.tick();
+    assert.deepEqual(peer.mailTools(), []);
+    await chief.tick();
+    const item = (await mailHistory(root)).find((other) => other.id === id);
+    assert.equal(item?.status, "delivered");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-read", undefined);
+    setPrWatchHolds("read-peer", undefined);
+  }
+});
+
+test("unlinking and relinking before the unlink reaches the session settles the old link's mail and delivers the new", async () => {
+  const root = machineRoot("relink");
+  const listing = roster([rosterSession({ terminal: "t2", sessionId: "relink-peer", role: "orchestrator", orchestration: "orch-r" })]);
+  const chief = chiefSession("chief-relink", root, { roster: async () => listing });
+  const peer = peerSession("relink-peer", root);
+  try {
+    await chief.start();
+    await peer.start();
+    await chief.call(LINK_TOOL, { session: "orch-r" });
+    const old = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-r", message: "Old question?", expects_reply: true }))[0]!;
+    await chief.tick();
+    // The session reads nothing in between; the Chief unlinks and links again.
+    await chief.call(UNLINK_TOOL, { session: "orch-r" });
+    assert.match(await chief.call(LINK_TOOL, { session: "orch-r" }), /^Linked/);
+    const fresh = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-r", message: "New question?", expects_reply: true }))[0]!;
+    await chief.tick();
+    await peer.tick();
+    assert.equal(peer.sent.length, 1);
+    assert.match(peer.sent[0]!.message.content, /New question\?/);
+    assert.doesNotMatch(peer.sent[0]!.message.content, /Old question\?/);
+    await peer.tick();
+    await chief.tick();
+    const history = await mailHistory(root);
+    assert.equal(history.find((item) => item.id === old)?.status, "cancelled");
+    assert.equal(history.find((item) => item.id === fresh)?.status, "delivered");
+    assert.deepEqual((await readChiefMailState(root)).awaiting, []);
+    await chief.emit("session_compact", {});
+    assert.doesNotMatch(chief.sent.at(-1)!.message.content, /Old question\?/, "no stale thread survives compaction");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-relink", undefined);
+    setPrWatchHolds("relink-peer", undefined);
+  }
 });

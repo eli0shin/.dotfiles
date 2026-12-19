@@ -26,7 +26,9 @@ Only the Chief's holder moves mail. Every five seconds it runs one `exchange()` 
 | `on-its-machine` | Chief → session only: in the session's inbox, waiting for its Pi to read it. |
 | `delivered` | Its marker (`<!-- chief-mail:<id> -->`) is in the recipient's transcript branch and the session file exists on disk. The recipient records this, and the sender hears of it on the next round. It does not mean the recipient acted on it. |
 | `answered` | It asked for a reply and a later message names it in `replyTo`. |
-| `cancelled` | Unlinked before the session read it. |
+| `cancelled` | Unlinked before it reached the session's machine, or its link ended (unlinked, or replaced by a relink) and the session's own Pi reported that its transcript never had it. |
+
+When a link ends, the Chief cancels at once only the messages still queued on its side. A message already in the session's inbox is settled by the session's Pi: it records `delivered/<id>.json` when its transcript on disk has the message, and `closed/<id>.json` when the transcript doesn't. A steer still on its way waits until it lands or is dropped. The Chief keeps asking that machine until each one is settled. Until then `session_mail` shows it on its machine, waiting for the session to say whether it read it. A delivered message is never later called cancelled.
 
 Delivery is a custom message (`customType: "chief-mail"`). It steers a running turn (`deliverAs: "steer"`) or starts a turn when idle, and waits while Pi compacts. A steer still missing from the transcript when the run settles is sent again: the same ID twice is preferred over a lost message. Mail is never typed into an editor or sent in the user's role.
 

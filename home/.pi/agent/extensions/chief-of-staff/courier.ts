@@ -102,7 +102,7 @@ export async function runCourier(
   const plans = await options.lock(async () => {
     const state = await readChiefMailState(root);
     const plans: Array<{ machine: MailMachine; request: ExchangeRequest }> = [];
-    for (const id of exchangeMachines(state)) {
+    for (const id of await exchangeMachines(root, state)) {
       const machine = { id, local: Object.values(state.links).some((link) => link.machineId === id && link.local) };
       if (options.due && !options.due(machine)) continue;
       plans.push({ machine, request: await exchangeRequestFor(root, state, id) });
