@@ -392,13 +392,15 @@ export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: READ_MAP_TOOL,
     label: "Read working map",
-    description: "Read the Chief of Staff's whole working map: every initiative's thread with its current decisions, rejections, alternatives, open questions, commitments and next steps.",
-    parameters: Type.Object({}),
+    description: "Read the Chief of Staff's working map: every open initiative's thread with its current decisions, rejections, alternatives, open questions, commitments and next steps.",
+    parameters: Type.Object({
+      closed: Type.Optional(Type.Boolean({ description: "Also list closed threads that have nothing current, one line each." })),
+    }),
     executionMode: "sequential",
-    async execute() {
+    async execute(_id, params) {
       if (role !== "held") throw new Error("Only the Chief of Staff reads the working map");
       const map = await serialized(() => readWorkingMap(root));
-      return { content: [{ type: "text", text: renderWorkingMap(map) }], details: undefined };
+      return { content: [{ type: "text", text: renderWorkingMap(map, { closed: params.closed === true }) }], details: undefined };
     },
   });
 

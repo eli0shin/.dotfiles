@@ -255,6 +255,76 @@ test("an unreadable map is never treated as empty or overwritten", async () => {
   assert.equal(readFileSync(workingMapPath(stateRoot), "utf8"), "{ not json");
 });
 
+test("takeover and compaction carry only the working set, not settled history", async () => {
+  let map: WorkingMap | undefined;
+  ({ map } = applyChanges(undefined, [
+    { op: "add_thread", title: "Live" },
+    { op: "add_item", thread: "t1", kind: "decision", text: "OLD-DECISION" },
+    { op: "add_item", thread: "t1", kind: "question", text: "ANSWERED-QUESTION" },
+    { op: "add_item", thread: "t1", kind: "commitment", text: "DROPPED-COMMITMENT" },
+    { op: "add_thread", title: "FINISHED-THREAD", status: "closed" },
+    { op: "add_item", thread: "t2", kind: "note", text: "FINISHED-NOTE" },
+    { op: "add_thread", title: "Closed but owed", status: "closed" },
+    { op: "add_item", thread: "t3", kind: "commitment", text: "STILL-OWED" },
+  ], { now: 1 }));
+  ({ map } = applyChanges(map, [
+    { op: "supersede_item", item: "i1", text: "NEW-DECISION" },
+    { op: "update_item", item: "i2", status: "done" },
+    { op: "update_item", item: "i3", status: "dropped" },
+    { op: "update_item", item: "i4", status: "done" },
+  ], { now: 2 }));
+  const working = renderWorkingMap(map);
+  for (const settled of ["OLD-DECISION", "ANSWERED-QUESTION", "DROPPED-COMMITMENT", "FINISHED-NOTE", "FINISHED-THREAD"]) {
+    assert.ok(!working.includes(settled), `${settled} is not in the working set`);
+  }
+  assert.match(working, /- i6 decision: NEW-DECISION \(replaces i1\)/);
+  assert.match(working, /## Closed threads with items still current\n- t3 · Closed but owed\n  - i5 commitment: STILL-OWED/);
+  assert.match(working, /1 closed thread\(s\) with nothing current are left out/);
+  assert.match(renderWorkingMap(map, { closed: true }), /- t2 · FINISHED-THREAD/);
+  await writeWorkingMap(stateRoot, map);
+
+  // The same working set is what takeover and compaction put in context.
+  const { restored } = await chief();
+  const session = newSession();
+  user(session, "x");
+  let request = "";
+  const pi = harness(session, {
+    model: { provider: "synthetic", id: "model" },
+    streamSimple: (_model: any, context: any) => {
+      request = context.messages[0].content[0].text;
+      return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "(none)" }], usage }) };
+    },
+  });
+  await pi.start();
+  writeFileSync(join(stateRoot, "holder.json"), JSON.stringify({ version: 1, pid: 2 ** 22 + 54321, token: "gone", sessionId: "x", claimedAt: 1 }));
+  await pi.call(BECOME_TOOL);
+  const result: any = await pi.beforeCompact(compactionEvent());
+  for (const context of [restored, request, result.compaction.summary]) {
+    assert.match(context, /NEW-DECISION/);
+    for (const settled of ["OLD-DECISION", "ANSWERED-QUESTION", "DROPPED-COMMITMENT", "FINISHED-NOTE", "FINISHED-THREAD"]) {
+      assert.ok(!context.includes(settled), `${settled} stays out of context`);
+    }
+  }
+});
+
+test("predecessors share one dialogue budget", async () => {
+  const budgets: number[] = [];
+  const tenure = (id: string) => ({ sessionId: id, sessionFile: `/sessions/${id}.jsonl`, since: 1, until: 2, ended: "replaced" as const });
+  const memory = await readWorkingMemory({
+    root: stateRoot,
+    record: { version: 1, address: CHIEF_OF_STAFF_ADDRESS as typeof CHIEF_OF_STAFF_ADDRESS, predecessors: [tenure("newest"), tenure("middle"), tenure("oldest"), tenure("fourth")] },
+    sessionId: "successor",
+    budgetTokens: 1_000,
+    // Each whole session (start "root") holds 400 tokens of dialogue.
+    read: async (options) => {
+      budgets.push(options.budgetTokens!);
+      return { status: "ok", sessionFile: options.sessionFile, items: [], tokens: 400, start: "root", partialTail: false, skipped: {} as any, scannedBytes: 0, fileBytes: 0 };
+    },
+  });
+  assert.deepEqual(budgets, [1_000, 600, 200], "each earlier session gets what the later ones left");
+  assert.equal(memory.dialogues.length, 3, "the budget ran out before the fourth");
+});
+
 // --- The holder keeps it current -------------------------------------------------------
 
 test("only the holder sees and changes the map, and each update records its checkpoint", async () => {

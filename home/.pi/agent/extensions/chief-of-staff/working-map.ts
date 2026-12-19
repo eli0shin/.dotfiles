@@ -431,11 +431,14 @@ export function describeCheckpoint(checkpoint: MapCheckpoint | undefined): strin
 }
 
 /**
- * The map as the Chief reads it: every thread that is not closed, with its
- * current items grouped by kind, then one line per closed thread. Settled
- * items are left out; an item that replaced one says which.
+ * The working set as the Chief reads it, on takeover, at compaction and by
+ * default from read_working_map: every thread that is not closed, with its
+ * current items grouped by kind, and closed threads that still have current
+ * items. Settled and superseded items stay in the file but never render; an
+ * item that replaced one says which. Closed threads with nothing current are
+ * only counted, unless `closed` asks for them, one line each.
  */
-export function renderWorkingMap(map: WorkingMap | undefined): string {
+export function renderWorkingMap(map: WorkingMap | undefined, options: { closed?: boolean } = {}): string {
   const lines: string[] = [];
   if (!map || map.threads.length === 0) {
     lines.push(`<working-map${map ? ` updated="${iso(map.updatedAt)}"` : ""}>`, "The working map is empty: no threads yet.", "</working-map>");
@@ -444,6 +447,7 @@ export function renderWorkingMap(map: WorkingMap | undefined): string {
   lines.push(`<working-map updated="${iso(map.updatedAt)}" checkpoint="${attribute(describeCheckpoint(map.checkpoint))}">`);
   const open = map.threads.filter((thread) => thread.status !== "closed");
   const closed = map.threads.filter((thread) => thread.status === "closed");
+  const hasCurrent = (thread: MapThread) => thread.items.some((item) => item.status === "current");
   for (const thread of [...open.filter((t) => t.status === "active"), ...open.filter((t) => t.status === "paused")]) {
     lines.push("", `## ${thread.id} · ${escape(thread.title)} · ${thread.status}`);
     if (thread.state) lines.push(`Where it stands: ${escape(thread.state)}`);
@@ -452,14 +456,16 @@ export function renderWorkingMap(map: WorkingMap | undefined): string {
     for (const kind of ITEM_KINDS) for (const item of current.filter((candidate) => candidate.kind === kind)) lines.push(renderItem(item));
     if (current.length === 0) lines.push("(no current items)");
   }
-  if (closed.length) {
-    lines.push("", "## Closed threads");
-    for (const thread of closed) {
-      const left = thread.items.filter((item) => item.status === "current");
+  const shown = options.closed ? closed : closed.filter(hasCurrent);
+  if (shown.length) {
+    lines.push("", options.closed ? "## Closed threads" : "## Closed threads with items still current");
+    for (const thread of shown) {
       lines.push(`- ${thread.id} · ${escape(thread.title)}${thread.state ? `: ${escape(thread.state)}` : ""}`);
-      for (const item of left) lines.push(`  ${renderItem(item)}`);
+      for (const item of thread.items.filter((candidate) => candidate.status === "current")) lines.push(`  ${renderItem(item)}`);
     }
   }
+  const hidden = closed.length - shown.length;
+  if (hidden > 0) lines.push("", `${hidden} closed thread(s) with nothing current are left out; read_working_map with closed: true lists them.`);
   lines.push("</working-map>");
   return lines.join("\n");
 }
