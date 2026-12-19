@@ -762,6 +762,51 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
   }
 });
 
+test("an assigned session that stops orchestrating reports its runs again", async () => {
+  const root = machineRoot("demoted");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t62", sessionId: "demo-peer", role: "orchestrator", orchestration: "orch-demo" })]);
+  const chief = chiefSession("chief-demoted", root, { roster });
+  const peer = peerSession("demo-peer", root);
+  setCoordinationRole("demo-peer", "orchestrator");
+  const reports = () => chief.sent.reduce((count, item) => count + ((item.message.content as string).match(/Report: automatic/g)?.length ?? 0), 0);
+  const deliver = async () => {
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    await chief.tick();
+    await chief.tick();
+  };
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "demo-peer", title: "Synthetic check", task: "Check the synthetic effort.", expected: "What it needs." });
+    await peer.start();
+    await deliver();
+    await peer.run("Orchestrating it.");
+    await chief.tick();
+    assert.equal(reports(), 0);
+    assert.equal((await readAssignment(root, "a1"))?.reports, false);
+
+    // The usual role change back to an ordinary session.
+    setCoordinationRole("demo-peer", undefined);
+    listing.sessions[0]!.role = "independent";
+    await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Check it yourself now.", assignment: "a1" });
+    await deliver();
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the roster showed it an ordinary session again");
+    await peer.tick();
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own/);
+    await peer.run("It needs a map.");
+    await chief.tick();
+    assert.equal(reports(), 1);
+    assert.match(lastText(chief), /Report: automatic[\s\S]*It needs a map\./);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-demoted", undefined);
+    setPrWatchHolds("demo-peer", undefined);
+    setCoordinationRole("demo-peer", undefined);
+  }
+});
+
 test("after compaction the Chief gets its open assignments back", async () => {
   const root = machineRoot("compaction");
   const { roster } = liveRoster([rosterSession({ terminal: "t6", sessionId: "compact-peer" })]);

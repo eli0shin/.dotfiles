@@ -909,6 +909,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       return;
     }
     await serialized(async () => {
+      let rolesChanged = false;
       for (const assignment of await openAssignments(root)) {
         if (!unfinished(assignment)) {
           absent.delete(assignment.id);
@@ -928,11 +929,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
             assignment.place = { ...assignment.place, terminal: live.terminal };
             changed = true;
           }
-          // Its session became an orchestrator since: it writes only on
-          // purpose, so its stopping is no longer a notice either.
-          if (assignment.reports && copies.some((session) => session.role === "orchestrator")) {
-            assignment.reports = false;
+          // It reports while its session is not an orchestrator, as at
+          // dispatch: one made an orchestrator since writes only on purpose,
+          // and one that stopped orchestrating reports again.
+          const reports = assignment.kind !== "orchestrator" && !copies.some((session) => session.role === "orchestrator");
+          if (assignment.reports !== reports) {
+            assignment.reports = reports;
             changed = true;
+            rolesChanged = true;
           }
           if (changed) await writeAssignment(root, assignment);
           continue;
@@ -948,6 +952,12 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (applyAbsence(assignment, `no Pi runs session ${assignment.owner.sessionId} on ${where}`, now)) {
           await writeAssignment(root, assignment);
         }
+      }
+      // The session's own briefs follow.
+      if (rolesChanged) {
+        const state = await readChiefMailState(root);
+        await refreshBriefs(root, state);
+        await writeChiefMailState(root, state);
       }
     });
   }
