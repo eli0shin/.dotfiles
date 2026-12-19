@@ -11,7 +11,7 @@ Tracked first-pass Pi extensions for this dotfiles setup.
   - **Files:** `read_file`, `list_files` and `search_files` under `WORKBENCH_INTEL_READ_ROOTS`; `write_file` and `edit_file` under `WORKBENCH_INTEL_WRITE_ROOTS`.
   - **Reads:** fixed-argv requests, with validated values and no shell: GitHub PR view/diff and search; `git_log`, `git_show` and `git_file` on configured clones; a LaunchDarkly flag; Slack conversation (the Slack skill's reader script) and search; a Jira work item.
 
-  Every other tool call is refused. On load it writes `tools-loaded.json` to `WORKBENCH_INTEL_RUN_DIR`.
+  `WORKBENCH_INTEL_TOOLS` (comma-separated) registers only that subset, such as the file tools alone for `meetings`; an unknown name fails the load. Every other tool call is refused. On load it writes `tools-loaded.json`, naming the registered tools, to `WORKBENCH_INTEL_RUN_DIR`.
 - `status-line.ts`: show simple turn progress in the footer
 - `model-status.ts`: notify when the active model changes
 - `usage-limit-resume/`: on by default for `claude-bridge` in interactive Pi. After a confirmed five-hour or weekly subscription block, resumes the same session with `Continue.` about two minutes after the reported reset. No usage polling. PR Watch tells an orchestrator when a worker is paused or has resumed; a quota wait does not block message delivery. Waits survive `/reload`; keep Pi running. A new turn, model change, `/tree`, exit, or `/cancel-usage-limit-resume` cancels the wait. To disable globally, create `~/.pi/agent/usage-limit-resume.json` with `{"providers": []}` and reload; the only supported provider is `claude-bridge`.

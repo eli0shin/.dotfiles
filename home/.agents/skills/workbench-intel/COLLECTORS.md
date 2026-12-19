@@ -1,6 +1,6 @@
 # Collector contract
 
-A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector for a Workbench skill that needs a model. [`collectors/daily-evidence`](collectors/daily-evidence) is the reference for one that needs none.
+A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector for a Workbench skill that needs a model. [`collectors/daily-evidence`](collectors/daily-evidence) is the reference for one that needs none. [`collectors/meetings`](collectors/meetings) is the one to copy when the model's reading must be checked before it lands.
 
 ## collector.json
 
@@ -77,7 +77,7 @@ Consumers read `workbench-intel status --json`, not `status.json` directly. Its 
 The model in a collector reads untrusted text: PR bodies, Slack messages, meeting transcripts. Its capabilities come from the tools it is given, not from its prompt, and it gets no shell. [`collectors/ffs-changes/run`](collectors/ffs-changes/run) is the pattern:
 
 1. **Trusted collection first.** `run` itself runs the skill's own collection script (`gather`) for the window, outside the model, with only the window bounds and an output path in the run directory as input. A failed gather fails the run before the model starts.
-2. **The model gets only the collector tools.** Pi runs with `--print --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-approve`, and `--tools` naming only the tools of [`~/.pi/agent/extensions/workbench-intel/collector.ts`](../../../.pi/agent/extensions/workbench-intel/collector.ts), loaded with `-e`. There is no `bash`, no built-in file tool, no PR Watch, Slack watch, `ask_user`, orchestration or MCP. Without that extension the model has no tools at all, so a missing extension fails closed before it can act.
+2. **The model gets only the collector tools.** Pi runs with `--print --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-approve`, and `--tools` naming only the tools of [`~/.pi/agent/extensions/workbench-intel/collector.ts`](../../../.pi/agent/extensions/workbench-intel/collector.ts), loaded with `-e`. There is no `bash`, no built-in file tool, no PR Watch, Slack watch, `ask_user`, orchestration or MCP. Without that extension the model has no tools at all, so a missing extension fails closed before it can act. Set `WORKBENCH_INTEL_TOOLS` to the same comma-separated names, and the extension registers and allows only those; a source that needs only files never has the GitHub, Slack or Jira tools at all.
 3. **Each tool is a bounded, data-only operation.** It runs a fixed argv, never a shell. The model supplies validated values (a PR number, an `owner/name`, a revision, a flag key, a channel ID, a search query placed after `--`), never flags or commands:
    - **Files:** `read_file`, `list_files` and `search_files` read under `WORKBENCH_INTEL_READ_ROOTS`; `write_file` and `edit_file` write under `WORKBENCH_INTEL_WRITE_ROOTS`. Paths are resolved through symlinks before they are checked.
    - **GitHub:** `github_pr` (view or diff) and `github_search_prs`.
@@ -91,6 +91,8 @@ The model in a collector reads untrusted text: PR bodies, Slack messages, meetin
 The extension writes `tools-loaded.json` to the run directory when Pi loads it, and a collector discards a run without it.
 
 Judge the outcome from files, not from the reply. `ffs-changes` requires the skill's `Covers-Through` cursor to land exactly on the window's end, and counts a new dated report as material.
+
+**Checked output.** When the source is untrusted text whose claims matter (who committed to what), give the model a write root in the run directory only, and have `run` validate what it wrote against the source before rendering the artifact itself. `meetings` keeps a passage only when its words are in that speaker's turn, and keeps a per-item ledger in its owned path, so late material is picked up and an unchanged item is never processed twice ([its README](collectors/meetings/README.md)).
 
 Limits:
 - **Reads:** the model reads everything under its read roots. Its search queries, PR numbers and repository names still reach GitHub, Slack, LaunchDarkly and Jira as read requests.

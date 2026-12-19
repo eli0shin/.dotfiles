@@ -15,6 +15,7 @@
 //   WORKBENCH_INTEL_SLACK_READER  the Slack skill's read-conversation script
 //   WORKBENCH_INTEL_GITHUB_REPO   owner/name github_pr reads when no repo is given
 //   WORKBENCH_INTEL_RUN_DIR       where the extension records that it loaded
+//   WORKBENCH_INTEL_TOOLS         comma-separated subset of the tools to register; all of them when unset
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -191,7 +192,7 @@ const repoParam = Type.Optional(Type.String({ description: "Local clone name; de
 export const TOOLS: Tool[] = [
   {
     name: "read_file",
-    description: "Read a text file under the readable directories (the Workbench, this run's directory and meeting recordings). Returns numbered lines; use offset for long files.",
+    description: "Read a text file under the readable directories this collector names. Returns numbered lines; use offset for long files.",
     parameters: Type.Object({
       path: Type.String({ description: "Absolute, or relative to the Workbench" }),
       offset: Type.Optional(Type.Number({ description: "First line, 1-based" })),
@@ -244,7 +245,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "write_file",
-    description: "Create or overwrite a file under the writable directories (the Workbench's changes/).",
+    description: "Create or overwrite a file under the writable directories this collector names.",
     parameters: Type.Object({ path: Type.String(), content: Type.String() }),
     async run(params, config) {
       const target = writable(config, params.path);
@@ -387,18 +388,34 @@ export async function runTool(name: string, params: unknown, config: Config): Pr
   return tool.run(params, config);
 }
 
+// The collector's own subset, so a source that needs only files never has the others registered.
+export function selectedTools(value: string | undefined): Tool[] {
+  const names = (value ?? "").split(",").map((name) => name.trim()).filter(Boolean);
+  if (names.length === 0) return TOOLS;
+  const unknown = names.filter((name) => !(TOOL_NAMES as readonly string[]).includes(name));
+  if (unknown.length) throw new Error(`WORKBENCH_INTEL_TOOLS names unknown tools: ${unknown.join(", ")}`);
+  return TOOLS.filter((tool) => names.includes(tool.name));
+}
+
 export default function workbenchIntelCollector(pi: ExtensionAPI): void {
+  // An unknown name throws before the marker is written, so the collector discards the run.
+  const tools = selectedTools(process.env.WORKBENCH_INTEL_TOOLS);
   const runDir = process.env.WORKBENCH_INTEL_RUN_DIR;
   if (runDir) {
     fs.mkdirSync(runDir, { recursive: true });
     const config = configFromEnv(process.env, process.cwd());
     fs.writeFileSync(
       path.join(runDir, "tools-loaded.json"),
-      JSON.stringify({ pid: process.pid, tools: TOOL_NAMES, read_roots: config.readRoots, write_roots: config.writeRoots }) + "\n",
+      JSON.stringify({
+        pid: process.pid,
+        tools: tools.map((tool) => tool.name),
+        read_roots: config.readRoots,
+        write_roots: config.writeRoots,
+      }) + "\n",
     );
   }
 
-  for (const tool of TOOLS) {
+  for (const tool of tools) {
     pi.registerTool({
       name: tool.name,
       label: tool.name,
@@ -417,7 +434,7 @@ export default function workbenchIntelCollector(pi: ExtensionAPI): void {
   }
 
   // Any other tool (a provider's own, one Pi enables by default) is refused.
-  const allowed = new Set<string>(TOOL_NAMES);
+  const allowed = new Set<string>(tools.map((tool) => tool.name));
   pi.on("tool_call", async (event) => {
     if (allowed.has(event.toolName)) return undefined;
     return { block: true, reason: `Blocked for an unattended Workbench collector: the \`${event.toolName}\` tool is not available.` };

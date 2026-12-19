@@ -1,6 +1,6 @@
 ---
 name: workbench-intel
-description: Background Workbench intelligence — collectors such as FFS changes and daily-update evidence that refresh Workbench artifacts outside any conversation. Use when checking what the latest background results say or how fresh they are, preparing a daily update from background evidence, correcting that evidence, refreshing a collector now, turning a collector's schedule on or off, or adding a collector.
+description: Background Workbench intelligence — collectors such as FFS changes, daily-update evidence and meeting evidence that refresh Workbench artifacts outside any conversation. Use when checking what the latest background results say or how fresh they are, preparing a daily update from background evidence, correcting that evidence, refreshing a collector now, turning a collector's schedule on or off, or adding a collector.
 ---
 
 # Workbench intelligence
@@ -44,6 +44,10 @@ When Eli corrects an item ("that ask is handled", "ignore that PR", "the failing
 ```
 
 `resolved` holds until new activity on the item arrives after that time. `mute` keeps the item out entirely until the line is removed. `not-urgent` clears its attention flag until a different reason appears. A correction is never reported back as a change. Commit promptly: while `daily-evidence/` has uncommitted edits, the collector defers its runs.
+
+## Meeting evidence
+
+The `meetings` collector leaves one evidence file per recording in `meetings/`, and `meetings/ledger.json` says which recordings are still pending. Before you rely on a meeting's decisions, commitments or owners, read [its README](collectors/meetings/README.md) for what each status proves.
 
 ## Refresh now
 
