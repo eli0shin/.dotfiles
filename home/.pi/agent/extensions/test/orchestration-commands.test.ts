@@ -852,6 +852,7 @@ esac
   await mkdir(join(orchestration, "direction"), { recursive: true });
   await writeFile(join(orchestration, "worker-one.json"), JSON.stringify({
     version: 2, orchestrationId: "session-123", workerSessionId: "worker-one", revision: 1, branch: "042-widget", watchedPrs: [],
+    gitCommonDir: "/work/repo/.git",
   }));
   await writeFile(join(orchestration, "direction", "worker-one.json"), JSON.stringify({
     version: 1, orchestrationId: "session-123", workerSessionId: "worker-one", branch: "042-widget",
@@ -881,8 +882,20 @@ esac
     const script = await readFile(launcher, "utf8");
     await rm(launcher, { force: true });
     assert.match(script, /^export PI_PARENT_ORCHESTRATION_SESSION_ID=session-123$/m);
-    assert.match(script, /^exec pi --session worker-one \$'<orchestrator-message>\\nNot a user message\.\\n\\nYour orchestrator started your Pi again in this same session\..*call worker_direction with user_directs false/m);
+    // No message of its own: the worker's PR Watch asks for the handoff, once.
+    assert.match(script, /^exec pi --session worker-one$/m);
     assert.doesNotMatch(script, /ticket-worker/, "the session keeps its ticket; it is not handed it again");
+
+    // The same branch's owed worker in another repo is refused, never resumed here.
+    await writeFile(calls, "");
+    await writeFile(join(orchestration, "worker-one.json"), JSON.stringify({
+      version: 2, orchestrationId: "session-123", workerSessionId: "worker-one", revision: 1, branch: "042-widget", watchedPrs: [],
+      gitCommonDir: "/work/other-repo/.git",
+    }));
+    const elsewhere = spawnSync(spawnWorker, ["042-widget"], { encoding: "utf8", env });
+    assert.equal(elsewhere.status, 3, elsewhere.stderr);
+    assert.match(elsewhere.stderr, /handoff has not arrived yet\. It works in \/work\/other-repo; resume it with spawn-worker from there\./);
+    assert.doesNotMatch(await readFile(calls, "utf8"), /repos|hc /, "nothing was started");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

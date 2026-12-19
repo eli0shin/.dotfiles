@@ -1373,6 +1373,8 @@ export default function prWatch(pi: ExtensionAPI): void {
   // The run that handed the worker back sent its handoff; its reply is not
   // forwarded as well.
   let handedBackThisRun = false;
+  // A fresh Pi start (not /reload), until this session first starts watching.
+  let freshStart = false;
   const handsOnLabel = handsOnLabelPublisher();
 
   // The Chief of Staff extension sets this role, held or on standby. The
@@ -3559,6 +3561,26 @@ export default function prWatch(pi: ExtensionAPI): void {
     publishHandsOnLabel();
   }
 
+  // A worker whose Pi started again (spawn-worker resumes its session) while
+  // its handoff is owed is asked for it through the same hand-back request:
+  // the one still waiting if it never arrived, else one more copy for this
+  // start, since nothing else would start a turn. Never on /reload.
+  function requestOwedHandoff(ctx: ExtensionContext): void {
+    const fresh = freshStart;
+    freshStart = false;
+    const direction = workerDirection;
+    if (!fresh || !isWorker() || !direction?.handoffOwed || state.noticedDirectionSince !== direction.since) return;
+    const id = `direction-${direction.since}`;
+    if ((state.pendingMessages ?? []).some((message) => message.id === id || message.id.startsWith(`${id}-`))) return;
+    (state.pendingMessages ??= []).push({
+      id: `${id}-restart-${Date.now()}`,
+      text: `Your Pi started again in this session while your handoff was still owed. ${directionNotice(direction)}`,
+      direction: true,
+    });
+    save();
+    setStatus(ctx);
+  }
+
   // Queues a message in the orchestrator's inbox from this worker, as
   // ask_orchestrator does. Returns its ID.
   async function queueToOrchestrator(ctx: ExtensionContext, text: string): Promise<string> {
@@ -4166,6 +4188,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     workerDirection = undefined;
     workerDirections = {};
     handedBackThisRun = false;
+    freshStart = event.reason !== "reload";
     handsOnLabel.reset();
     stopInboxPolling();
     sessionGeneration += 1;
@@ -4248,6 +4271,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     reconcileSteers(ctx, true);
     // Before anything is delivered: a hold outlives a restart.
     await refreshDirections(ctx);
+    requestOwedHandoff(ctx);
     if (state.workerOrchestrationSessionId) await refreshWorkerBranch();
     await claimSessionStore(ctx);
     await receiveMessages(ctx);

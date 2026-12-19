@@ -44,7 +44,8 @@ fi
 
 state_root=${PI_PR_WATCH_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pi/pr-watch/orchestrations}
 
-# --check counts a worker on the branch in any repo: refusing too much is safe.
+# --check refuses for a worker on the branch in any repo, since refusing too
+# much is safe, but resumes only one in this checkout's repo.
 git_common_dir=""
 if [[ $action != check ]]; then
   git_common_dir=$(git -C "${repo:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
@@ -54,7 +55,7 @@ if [[ $action != check && -n $repo && -z $git_common_dir ]]; then
   exit 2
 fi
 
-python3 - "$state_root" "$PI_ORCHESTRATION_SESSION_ID" "$ticket" "$action" "$git_common_dir" "${repo:+explicit}" <<'PY'
+python3 - "$state_root" "$PI_ORCHESTRATION_SESSION_ID" "$ticket" "$action" "$git_common_dir" "${repo:+explicit}" "${repo:-.}" <<'PY'
 import json
 import os
 import sys
@@ -63,7 +64,15 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-state_root, orchestration_id, ticket, action, git_common_dir, repo_mode = sys.argv[1:7]
+state_root, orchestration_id, ticket, action, git_common_dir, repo_mode, checkout = sys.argv[1:8]
+
+
+def here_common_dir():
+    """This checkout's Git common directory, read only when a resume needs it."""
+    import subprocess
+    result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            cwd=checkout, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 # Match encodeURIComponent in pr-watch.ts.
 encode = lambda value: quote(value, safe="-_.!~*'()")
@@ -152,7 +161,7 @@ if git_common_dir:
 
 if action == "check":
     # Any session on the branch the user directs, including one a respawn would replace.
-    for _, session_id, _ in sorted(workers):
+    for _, session_id, common in sorted(workers):
         direction = read_direction(session_id)
         if direction and direction.get("director") == "user":
             print(f"The user is hands-on with worker {ticket}, directing it since {iso(direction['since'])}. "
@@ -160,12 +169,15 @@ if action == "check":
                   file=sys.stderr)
             raise SystemExit(3)
         if direction and direction.get("handoffOwed") is True:
-            # A new session would never send the old one's handoff: resume this one.
-            if not running(session_id):
+            # A new session would never send the old one's handoff: resume
+            # this one, when it is this repo's. Pi would fork a session from
+            # another repo's checkout instead of resuming it.
+            if not running(session_id) and common and common == here_common_dir():
                 print(session_id)
                 raise SystemExit(4)
             print(f"The user handed worker {ticket} back at {iso(direction['since'])}, but its handoff has not arrived yet. "
-                  "Its Pi is running and sends it on its next run.",
+                  + ("Its Pi is running and sends it on its next run." if running(session_id)
+                     else f"It works in {os.path.dirname(common) if common else 'another checkout'}; resume it with spawn-worker from there."),
                   file=sys.stderr)
             raise SystemExit(3)
     raise SystemExit(0)

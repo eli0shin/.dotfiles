@@ -236,13 +236,12 @@ print(ids[0] if ids else "")
 ' "$worker_identity") || exit
 
 if [[ -n $resume_session ]]; then
-  # The worker's own session keeps its ticket and role; this only wakes it.
-  # Wrapped as harness input, so checkpoints and history never read it as the user.
-  prompt="Your orchestrator started your Pi again in this same session. The user handed this worker back to your orchestrator while your Pi was not running, and your handoff has not been sent. Send it now: call worker_direction with user_directs false and one handoff saying what changed while the user directed you, what they decided (in their words), where the work stands and what comes next."
+  # The worker's own session keeps its ticket and role. Its PR Watch asks it
+  # for the owed handoff, so this launch sends no message of its own.
+  prompt=""
   if [[ -n $text ]]; then
-    printf -v prompt '%s\n\nContext:\n%s' "$prompt" "$text"
+    echo "spawn-worker: resuming worker $branch in its own session to send its owed handoff; the context is not sent" >&2
   fi
-  printf -v prompt '<orchestrator-message>\nNot a user message.\n\n%s\n</orchestrator-message>' "$prompt"
 elif [[ -n $ticket ]]; then
   printf -v prompt '%s \n\nTicket: %s\nWorker identity: %s\nPR base: %s' \
     '/skill:ticket-worker' "$ticket" "$worker_identity" "$landing_branch"
@@ -266,14 +265,12 @@ if ! {
   else
     printf '%s\n' "unset ${role_variables[*]}"
     printf 'export PI_PARENT_ORCHESTRATION_SESSION_ID=%q\n' "$orchestration_session_id"
-    resume_args=""
     if [[ -n $resume_session ]]; then
-      printf -v resume_args -- '--session %q ' "$resume_session"
-    fi
-    if [[ -n $model_id ]]; then
-      printf 'exec pi %s--model %q %q\n' "$resume_args" "$model_id" "$prompt"
+      printf 'exec pi --session %q%s\n' "$resume_session" "${model_id:+ --model $(printf %q "$model_id")}"
+    elif [[ -n $model_id ]]; then
+      printf 'exec pi --model %q %q\n' "$model_id" "$prompt"
     else
-      printf 'exec pi %s%q\n' "$resume_args" "$prompt"
+      printf 'exec pi %q\n' "$prompt"
     fi
   fi
 } > "$launcher"; then

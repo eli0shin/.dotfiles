@@ -7321,7 +7321,12 @@ test("a worker resumed in its own session after exiting owes the same handoff, a
     try {
       await worker.startSession("startup");
       await worker.runInboxPoll();
-      assert.equal(worker.sentMessages.length, notices, "no second notice; spawn-worker's message wakes it");
+      // The request had arrived before it exited: one copy wakes the resumed session.
+      assert.equal(worker.sentMessages.length, notices + 1);
+      assert.match(worker.sentMessages.at(-1) ?? "", /^<orchestrator-message>[\s\S]*Your Pi started again in this session while your handoff was still owed\.[\s\S]*Send your handoff now/);
+      await worker.runInboxPoll();
+      assert.equal(worker.sentMessages.length, notices + 1, "once per start");
+      assert.equal(worker.savedStates.at(-1)?.orchestratorMessageUnanswered, undefined, "a request, not an orchestrator message to answer");
       assert.match((await promptSections(worker)).hands_on ?? "", /Send your handoff now/);
       worker.setBranchEntries([assistantEntry("assistant-resumed", "Resumed: parser done with the user, tests next.")]);
       await worker.settleAgent();
@@ -7334,5 +7339,31 @@ test("a worker resumed in its own session after exiting owes the same handoff, a
     } finally {
       if (original !== undefined) process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = original;
     }
+  });
+});
+
+test("a worker whose Pi was down when it was handed back gets the hand-back request once on resume, and a reload sends none", async () => {
+  await withWorker(async (worker) => {
+    assert.equal(runHandsOn(["ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    const before = worker.sentMessages.length;
+    await worker.shutdown();
+    // Handed back while its Pi was down.
+    assert.equal(runHandsOn(["--end", "ticket-one"]).status, 0);
+    await worker.startSession("startup");
+    await worker.runInboxPoll();
+    const requests = worker.sentMessages.slice(before).filter((message) => /Send your handoff now/.test(message));
+    assert.equal(requests.length, 1);
+    assert.doesNotMatch(requests[0]!, /started again/, "the request it never had, not a recovery copy");
+
+    // The request reached the transcript; a /reload sends nothing more.
+    const delivered = { type: "custom_message", customType: "pr-watch-harness", content: requests[0], display: true };
+    worker.setBranchEntries([delivered]);
+    await worker.settleAgent();
+    const count = worker.sentMessages.length;
+    await worker.shutdown();
+    await worker.startSession("reload");
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, count);
   });
 });
