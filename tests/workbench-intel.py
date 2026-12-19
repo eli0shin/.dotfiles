@@ -1555,6 +1555,10 @@ class AgentStatusTests(Harness):
         self.assertIn("vps unreachable since Dec 18 1:05 PM: ssh: timed out, so its sessions are unknown", markdown)
         self.assertIn("Last known state: vps has been unreachable since Dec 18 1:05 PM.", markdown)
         self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 needs you; sessions on vps unknown")
+        entry = self.status("agent-status")
+        self.assertEqual(entry["state"], "partial")
+        self.assertEqual(entry["gaps"], [{"source": "sessions on vps", "state": "failed", "error": "ssh: timed out",
+                                          "since": "2026-12-18T18:05:00Z", "through": None}])
 
     def test_an_unread_roster_fails_and_the_last_artifact_ages_to_stale(self):
         self.standard_roster()
@@ -1651,7 +1655,12 @@ class AgentStatusTests(Harness):
         self.session("aaaaaaaa", "Opened https://github.com/o/r/pull/9.", tab="opened")
         self.save_fixtures()  # #9 is missing from GitHub's fixture: its read fails
         result = self.cli("refresh", "agent-status")
+        self.assertEqual(result.returncode, 0)  # a useful partial result lands
         self.assertIn("agent-status: material", result.stdout)
+        self.assertIn("; gaps: GitHub PR o/r#9 not found", result.stdout)
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("partial", "2026-12-18T18:00:00Z"))
+        self.assertEqual([g["source"] for g in entry["gaps"]], ["GitHub PR o/r#9"])
         drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#9")
         self.assertEqual(drive["reasons"], ["its state is unknown; it has never been read"])
         self.assertEqual(drive["unknown"], ["o/r#9 state unknown: never read (not found; since Dec 18 1:00 PM)"])
@@ -1669,6 +1678,8 @@ class AgentStatusTests(Harness):
         self.assertNotIn("o/r#9", self.buckets())
         self.assertNotIn("unknown", self.item("synthetic / opened"))
         self.assertNotIn("gaps", self.result())
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
 
     def test_a_failing_read_marks_the_last_good_state_as_old(self):
         self.standard_roster()
@@ -1686,6 +1697,15 @@ class AgentStatusTests(Harness):
         self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#7", "state": "failed", "error": "not found",
                                                   "since": "2026-12-18T18:40:00Z", "through": "2026-12-18T18:00:00Z"}])
         self.assertIn("unread: GitHub PR o/r#7", self.status("agent-status")["last_success"]["summary"])
+        line = self.cli("status", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:50:00Z").stdout
+        self.assertIn("agent-status: partial", line)
+        self.assertIn("gaps: GitHub PR o/r#7 not found; nothing is known from those sources after their own coverage", line)
+        # Back: the next run reads it, drops the note and the gap, and is fresh again.
+        self.prs["https://github.com/o/r/pull/7"] = pr(7)
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:55:00Z")
+        self.assertNotIn("unknown", next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7"))
+        self.assertEqual(self.status("agent-status")["state"], "fresh")
 
     def test_conflicts_are_driven_only_on_someone_elses_pr(self):
         self.prs = {"https://github.com/o/r/pull/7": pr(7, reviews=["reviewer"], mergeable="CONFLICTING", author="me"),
@@ -1733,6 +1753,8 @@ class AgentStatusTests(Harness):
         # Unchanged: no second alert.
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
         self.assertIn("agent-status: quiet", result.stdout)
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["latest_material"]["summary"]), ("fresh", "2 need you, 1 PR to drive (3 new)"))
         # Handed back: the worker is its orchestrator's again, and its missed escalation shows.
         del self.roster_sessions[1]["hands_on"]
         self.save_fixtures()
