@@ -4110,7 +4110,12 @@ export default function prWatch(pi: ExtensionAPI): void {
       ...(directed.length > 0 ? [`The user is hands-on with these workers, directing them in place of you:\n${directed.join("\n")}`] : []),
       ...(pending.length > 0 ? [`The user handed these workers back to you; each owes its handoff, which it sends on its next run:\n${pending.join("\n")}`] : []),
     ];
-    return `${sections.join("\n\n")}\n\nLeave each one alone until its handoff arrives, a <worker-message>. Don't message, restart, merge or clean it up. Its PR updates and reports wait and arrive with the handoff.${directed.length > 0 ? " If the user tells you here that they are done with one, hand it back with \`~/.agents/skills/orchestrator/scripts/hands-on --end <branch>\`; it then sends its handoff." : ""}`;
+    const rules = [
+      "Until a worker's handoff arrives, a <worker-message>, don't merge or clean it up. Its PR updates and reports wait and arrive with the handoff.",
+      ...(directed.length > 0 ? ["Leave a worker the user directs to them: don't message or restart it. If the user tells you here that they are done with one, hand it back with `~/.agents/skills/orchestrator/scripts/hands-on --end <branch>`; it then sends its handoff."] : []),
+      ...(pending.length > 0 ? ["A worker that owes its handoff is asked for it by the harness; your messages wait until it is sent. If its Pi has stopped, run `~/.agents/skills/orchestrator/scripts/spawn-worker <branch>`, which resumes that worker's own session to send it. While its Pi runs, spawn-worker refuses and the hand-back request does the work."] : []),
+    ];
+    return `${sections.join("\n\n")}\n\n${rules.join("\n\n")}`;
   }
 
   // An orchestrator's command can't merge or clean up a worker the user

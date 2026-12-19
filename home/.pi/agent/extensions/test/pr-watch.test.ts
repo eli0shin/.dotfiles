@@ -7172,6 +7172,9 @@ test("an orchestrator leaves a worker the user directs alone: its PR updates wai
     const section = (await promptSections(parent)).hands_on ?? "";
     assert.match(section, /The user is hands-on with these workers[\s\S]*- branch-worker-one, PR #104: since 2026-12-18T10:00:00Z, in its own conversation\./);
     assert.match(section, /hands-on --end <branch>/);
+    assert.match(section, /Leave a worker the user directs to them: don't message or restart it\./);
+    assert.match(section, /don't merge or clean it up/);
+    assert.doesNotMatch(section, /spawn-worker/, "no restart advice while the user directs it");
 
     const toolCall = (command: string) => parent.handlers.get("tool_call")?.({ toolName: "bash", input: { command } }, parent.ctx) as Promise<any>;
     assert.match((await toolCall("gh pr merge 104 --squash --match-head-commit abc104"))?.reason ?? "", /hands-on with worker branch-worker-one .*merging its PR \(104\) waits/);
@@ -7188,6 +7191,9 @@ test("an orchestrator leaves a worker the user directs alone: its PR updates wai
     const pending = (await promptSections(parent)).hands_on ?? "";
     assert.match(pending, /handed these workers back to you; each owes its handoff[\s\S]*- branch-worker-one, PR #104: handed back at 2026-12-18T10:01:00Z; its handoff has not arrived yet\./);
     assert.doesNotMatch(pending, /hands-on with these workers|hands-on --end/);
+    assert.doesNotMatch(pending, /don't message or restart/, "an owed worker may be resumed");
+    assert.match(pending, /don't merge or clean it up/);
+    assert.match(pending, /If its Pi has stopped, run `~\/\.agents\/skills\/orchestrator\/scripts\/spawn-worker <branch>`, which resumes that worker's own session to send it\. While its Pi runs, spawn-worker refuses and the hand-back request does the work\./);
     assert.match((await toolCall("gh pr merge 104 --squash"))?.reason ?? "", /handed worker branch-worker-one back at 2026-12-18T10:01:00Z, but its handoff has not arrived yet, so merging its PR \(104\) waits until it does\./);
     assert.match((await toolCall("gh api -X PUT repos/eli0shin/repos/pulls/104/merge-async -f sha=abc104"))?.reason ?? "", /handoff has not arrived yet/);
     assert.match((await toolCall("repos clean --no-focus branch-worker-one"))?.reason ?? "", /handoff has not arrived yet, so cleaning it up waits/);
