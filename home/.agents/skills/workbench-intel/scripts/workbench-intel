@@ -361,6 +361,10 @@ def run_dir_for(name: str, run_id: str) -> Path:
     return state_dir() / "collectors" / name / "runs" / run_id
 
 
+def collector_state_for(name: str) -> Path:
+    return state_dir() / "collectors" / name / "state"
+
+
 def boot_time() -> datetime | None:
     fixed = os.environ.get("WORKBENCH_INTEL_BOOT_TIME")
     if fixed:
@@ -501,6 +505,8 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     owned = spec["owned_paths"]
     run_dir = run_dir_for(name, running["run_id"])
     run_dir.mkdir(parents=True, exist_ok=True)
+    collector_state = collector_state_for(name)
+    collector_state.mkdir(parents=True, exist_ok=True)
     result_path = run_dir / "result.json"
     previous = status.get("last_success") or {}
     base = head()
@@ -513,6 +519,7 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         "WORKBENCH_INTEL_CHECKOUT": str(workbench_dir()),
         "WORKBENCH_INTEL_COLLECTOR": name,
         "WORKBENCH_INTEL_RUN_DIR": str(run_dir),
+        "WORKBENCH_INTEL_COLLECTOR_STATE": str(collector_state),
         "WORKBENCH_INTEL_RESULT": str(result_path),
         "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(tree / p) for p in owned] + [str(run_dir)]),
         "WORKBENCH_INTEL_PREVIOUS_THROUGH": (previous.get("coverage") or {}).get("through") or "",

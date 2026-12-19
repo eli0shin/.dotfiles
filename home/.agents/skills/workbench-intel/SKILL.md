@@ -1,6 +1,6 @@
 ---
 name: workbench-intel
-description: Background Workbench intelligence — collectors such as FFS changes, daily-update evidence and meeting evidence that refresh Workbench artifacts outside any conversation. Use when checking what the latest background results say or how fresh they are, preparing a daily update from background evidence, correcting that evidence, refreshing a collector now, turning a collector's schedule on or off, or adding a collector.
+description: Background Workbench intelligence — collectors such as FFS changes, daily-update evidence, meeting evidence and agent triage that refresh Workbench artifacts outside any conversation. Use when checking what the latest background results say or how fresh they are, preparing a daily update from background evidence, correcting that evidence, refreshing a collector now, turning a collector's schedule on or off, or adding a collector.
 ---
 
 # Workbench intelligence
@@ -23,7 +23,7 @@ Run `scripts/workbench-intel status` (add `--json` for every field). It prints o
 
 Coverage is evidence only up to its `covers through` time, and a gap's source only up to its own. With a stale, failing, waiting, partial or unavailable collector, what happened after that time is unknown, which is different from nothing happening. When a fact matters, check its source yourself.
 
-`latest material` names the artifact holding the newest material result, such as `changes/2026-12-18-1300.md` in the Workbench. Read that file for the substance. A quiet run updates coverage only. A new artifact is a result for you to read. It isn't a message for Eli: you decide separately whether it bears on what he is doing.
+`latest material` names the artifact holding the newest material result, such as `changes/2026-12-18-1300.md` in the Workbench. Read that file for the substance. The `agent-status` collector keeps one current triage of every Pi session in `agents/status.md`; its [README](collectors/agent-status/README.md) says how to read it. A quiet run updates coverage only. A new artifact is a result for you to read. It isn't a message for Eli: you decide separately whether it bears on what he is doing.
 
 ## Daily evidence
 

@@ -1217,5 +1217,641 @@ class MeetingsTests(Harness):
         self.assertIn("meetings: Meeting evidence", self.cli("collectors").stdout)
 
 
+# Stands in for pi-roster: prints $ROSTER_FIXTURE, or fails per $ROSTER_FAIL.
+STUB_ROSTER = """#!/bin/sh
+echo roster >> "$ROSTER_CALLS"
+[ -n "$ROSTER_FAIL" ] && { echo "pi-roster: $ROSTER_FAIL" >&2; exit 1; }
+cat "$ROSTER_FIXTURE"
+"""
+
+# Stands in for ghp: `ghp pr status <urls...> --consumer agent-status`, from $GHP_FIXTURE.
+STUB_GHP = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args == ["whoami", "--consumer", "agent-status"]:
+    # ghp's envelope. GHP_LOGIN=stale: a cached login whose refresh failed; empty: no login at all.
+    login = os.environ.get("GHP_LOGIN")
+    if login == "stale":
+        envelope = {"value": {"login": "me"}, "fetchedAt": 1, "stale": True, "error": "HTTP 502"}
+    elif login:
+        envelope = {"value": {"login": login}, "fetchedAt": 1, "stale": False, "error": None}
+    else:
+        envelope = {"value": None, "fetchedAt": None, "stale": True, "error": "gh auth: not logged in"}
+    print(json.dumps(envelope)); sys.exit(0)
+assert args[:2] == ["pr", "status"] and args[-2:] == ["--consumer", "agent-status"], args
+urls = args[2:-2]
+with open(os.environ["GHP_CALLS"], "a") as calls:
+    calls.write(" ".join(urls) + "\\n")
+prs = json.load(open(os.environ["GHP_FIXTURE"]))
+print(json.dumps([{"value": prs[u]} if u in prs else {"error": "not found"} for u in urls]))
+"""
+
+# Stands in for `gh run view <id> -R <repo> --json ...`, from $GH_RUNS.
+STUB_GH = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["GH_CALLS"], "a") as calls:
+    calls.write(" ".join(args[:4]) + "\\n")
+runs = json.load(open(os.environ["GH_RUNS"]))
+key = args[4] + "/" + args[2] if args[:2] == ["run", "view"] and args[3] == "-R" else None
+if key not in runs:
+    print("not found", file=sys.stderr); sys.exit(1)
+print(json.dumps(runs[key]))
+"""
+
+NOW_MS = int(datetime(2026, 12, 18, 18, 0, tzinfo=timezone.utc).timestamp() * 1000)
+MINUTE_MS = 60_000
+CORE = "core-here"
+
+
+def pr(number, state="OPEN", pending=(), failed=(), reviews=(), mergeable="MERGEABLE", author="someone"):
+    checks = [{"name": n, "bucket": "pending", "startedAt": "2026-12-18T17:50:00Z"} for n in pending]
+    checks += [{"name": n, "bucket": "fail", "state": "FAILURE"} for n in failed]
+    return {"url": f"https://github.com/o/r/pull/{number}", "number": number, "state": state, "isDraft": False,
+            "author": {"login": author}, "mergeable": mergeable, "checks": checks,
+            "reviews": [{"author": {"login": r}, "state": "APPROVED"} for r in reviews], "reviewRequests": [],
+            "updatedAt": "2026-12-18T17:00:00Z", "mergedAt": None}
+
+
+class AgentStatusTests(Harness):
+    """The agent-status collector against a synthetic roster, transcripts and GitHub."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["WORKBENCH_INTEL_COLLECTORS_DIR"] = str(REAL_COLLECTORS)
+        self.sessions_dir = self.tmp / "sessions"
+        self.watch_dir = self.tmp / "pr-watch"
+        self.chief_dir = self.tmp / "chief"
+        self.fixtures = self.tmp / "fixtures"
+        self.env.update({
+            "WORKBENCH_INTEL_PI_ROSTER": str(write(self.bin / "pi-roster", STUB_ROSTER, 0o755)),
+            "ROSTER_FIXTURE": str(self.fixtures / "roster.json"),
+            "ROSTER_CALLS": str(self.tmp / "roster.calls"),
+            "GHP_FIXTURE": str(self.fixtures / "prs.json"),
+            "GHP_CALLS": str(self.tmp / "ghp.calls"),
+            "GH_RUNS": str(self.fixtures / "runs.json"),
+            "GH_CALLS": str(self.tmp / "gh.calls"),
+            "PI_PR_WATCH_STATE_DIR": str(self.watch_dir),
+            "PI_CHIEF_OF_STAFF_STATE_DIR": str(self.chief_dir),
+            "GHP_LOGIN": "me",
+        })
+        write(self.bin / "ghp", STUB_GHP, 0o755)
+        write(self.bin / "gh", STUB_GH, 0o755)
+        # A model must never start: this pi records that it was called.
+        write(self.bin / "pi", f"#!/bin/sh\ntouch {self.tmp / 'pi-was-called'}\nexit 1\n", 0o755)
+        self.prs = {}
+        self.runs_fixture = {}
+        self.machines = []
+        self.roster_sessions = []
+        self.next_id = 0
+        self.unconfirmed = []
+
+    # --- fixture builders ---
+
+    def transcript(self, name, *texts, user_last=False):
+        """A session file whose active branch ends with these assistant texts."""
+        session_id = f"{name}-0000-4000-8000-000000000000"
+        path = self.sessions_dir / f"2026-12-18T12-00-00-000Z_{session_id}.jsonl"
+        entries = [{"type": "session", "id": session_id, "timestamp": "2026-12-18T17:00:00Z", "cwd": "/w"}]
+        parent = None
+        for n, text in enumerate(texts):
+            entries.append({"type": "message", "id": f"{name}-m{n}", "parentId": parent, "timestamp": f"2026-12-18T17:{10 + n:02d}:00Z",
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+            parent = f"{name}-m{n}"
+        if user_last:
+            entries.append({"type": "message", "id": f"{name}-u", "parentId": parent, "timestamp": "2026-12-18T17:40:00Z",
+                            "message": {"role": "user", "content": "go on"}})
+        write(path, "\n".join(json.dumps(e) for e in entries) + "\n")
+        return session_id, path, parent
+
+    def session(self, name, *texts, role="independent", state="idle", turn=1, idle_minutes=5, unseen=False, tab=None,
+                prs=(), questions=(), orchestration=None, orchestrator=None, workers=(), machine=None, title=None,
+                settled=None, pending_reports=0, warnings=(), hands_on=None):
+        session_id, path, last = self.transcript(name, *texts)
+        terminal = f"t{len(self.roster_sessions) + 1}"
+        local = machine is None
+        machine_id = CORE if local else machine
+        address = terminal if local else f"{machine}/{terminal}"
+        row = {
+            "id": f"{machine_id}/{terminal}",
+            "session": {"key": f"{machine_id}/{session_id}", "id": session_id, "file": str(path)},
+            "machine": {"name": machine, "id": machine_id, "local": local},
+            "terminal": address,
+            "this": False,
+            "role": role,
+            "orchestration": orchestration,
+            "orchestrator": orchestrator,
+            "workers": list(workers),
+            "ticket": None,
+            "status": {"state": state, "message": title, "unseen": unseen, "since_ms": NOW_MS - idle_minutes * MINUTE_MS, "turn": turn},
+            "title": title,
+            "cwd": f"/w/{name}",
+            "place": {"workspace": "synthetic", "tab": tab or name},
+            "route": {"terminal": address, "space_id": "sp1", "tab_id": f"tb-{name}", "pane_id": f"pa-{name}"},
+            "prs": list(prs),
+            "sha": None,
+            "paused": False,
+            "questions": [{"id": f"q-{name}", "question": q, "asked_ms": NOW_MS - 15 * MINUTE_MS, "store": "s"} for q in questions],
+            "warnings": list(warnings),
+        }
+        if hands_on is not None:
+            row["hands_on"] = hands_on
+        self.roster_sessions.append(row)
+        state_file = {}
+        if role == "worker":
+            state_file["latestWorkerSettlement"] = {"assistantEntryId": last if settled else "an-older-entry", "response": "x"}
+        if pending_reports:
+            state_file["pendingWorkerSettlements"] = [{"id": n} for n in range(pending_reports)]
+        if state_file:
+            write(self.watch_dir / ".sessions" / f"{session_id}.json", json.dumps(state_file))
+        return row
+
+    def save_fixtures(self, complete=None):
+        machines = [{"name": None, "id": CORE, "host": "here", "local": True, "state": "connected", "why": None,
+                     "since_ms": None, "sessions_known": True, "layout": "read"}] + self.machines
+        known = {m["id"] for m in machines if m["sessions_known"]}
+        roster = {"version": 1, "generated_ms": NOW_MS, "machines": machines,
+                  "complete": all(m["sessions_known"] for m in machines) if complete is None else complete,
+                  "sessions": [s for s in self.roster_sessions if s["machine"]["id"] in known],
+                  "orchestrations": {}, "unconfirmed": self.unconfirmed}
+        write(self.fixtures / "roster.json", json.dumps(roster))
+        write(self.fixtures / "prs.json", json.dumps(self.prs))
+        write(self.fixtures / "runs.json", json.dumps(self.runs_fixture))
+
+    def standard_roster(self, worker_idle=45):
+        """One session for each bucket, and the Chief."""
+        self.prs = {"https://github.com/o/r/pull/7": pr(7), "https://github.com/o/r/pull/8": pr(8, state="MERGED")}
+        self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", state="done", unseen=True, tab="ship")
+        self.session("bbbbbbbb", "Waiting on the popup.", tab="ask", questions=["Which cache size?"])
+        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1",
+                                    idle_minutes=40, tab="orchestrate", workers=[f"{CORE}/t4"])
+        self.session("dddddddd", "CI still fails on lint; stopping here.", role="worker", orchestration="orch-1",
+                     orchestrator=orchestrator["id"], idle_minutes=worker_idle, tab="worker", prs=["o/r#7"], settled=False)
+        self.session("eeeeeeee", "Done. Want me to remove the worktree and delete the backup?", tab="tidy")
+        self.session("ffffffff", "Merged in https://github.com/o/r/pull/8.", tab="merged")
+        self.session("99999999", "Halfway.", state="working", tab="busy", title="Refactor the parser")
+        self.session("11111111", "Its orchestrator closed.", role="worker", orchestration="orch-gone", tab="orphan", settled=True)
+        chief = self.session("22222222", "What next?", tab="chief")
+        write(self.chief_dir / "owner.json", json.dumps({"version": 1, "address": "chief-of-staff", "predecessors": [],
+                                                         "owner": {"sessionId": chief["session"]["id"], "sessionFile": "x", "since": 1}}))
+        self.save_fixtures()
+
+    # --- reading results ---
+
+    def artifact(self):
+        return json.loads((self.workbench / "agents/status.json").read_text())
+
+    def buckets(self):
+        return {i.get("place") or i["pr"]: i["bucket"] for i in self.artifact()["items"]}
+
+    def item(self, place):
+        return next(i for i in self.artifact()["items"] if i.get("place") == place)
+
+    def result(self):
+        """The result.json the last landed run wrote."""
+        roster = Path(self.status("agent-status")["last_success"]["sources"][-1])
+        return json.loads((roster.parent / "result.json").read_text())
+
+    def calls(self, name):
+        path = Path(self.env[f"{name}_CALLS"])
+        return path.read_text().splitlines() if path.exists() else []
+
+    # --- tests ---
+
+    def test_every_session_lands_in_one_bucket_and_the_chief_is_left_out(self):
+        self.standard_roster()
+        result = self.cli("refresh", "agent-status")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "agent-status: material, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z; "
+                                        "agents/status.md, agents/status.json\n")
+        self.assertEqual(self.buckets(), {
+            "synthetic / ship": "needs_you",
+            "synthetic / ask": "needs_you",
+            "synthetic / worker": "check_on_worker",
+            "synthetic / orphan": "stalled",
+            "o/r#7": "drive",
+            "synthetic / tidy": "close_after_reply",
+            "synthetic / merged": "close",
+            "synthetic / orchestrate": "parked",
+            "synthetic / busy": "working",
+        })
+        ship = self.item("synthetic / ship")
+        self.assertEqual(ship["reasons"], ["finished a turn nobody has seen", "its last message asks for a decision"])
+        self.assertEqual(ship["said"], {"at": "2026-12-18T17:10:00Z", "excerpt": "Migration is ready. Should I ship it now?"})
+        self.assertEqual(ship["route"]["terminal"], "t1")
+        self.assertEqual(self.item("synthetic / ask")["reasons"], ["open question since Dec 18 12:45 PM: Which cache size?"])
+        worker = self.item("synthetic / worker")
+        self.assertEqual(worker["reasons"], ["stopped at Dec 18 12:15 PM and its last turn never reached its orchestrator, synthetic / orchestrate"])
+        self.assertEqual(worker["sources"][1], "https://github.com/o/r/pull/7")
+        self.assertEqual(self.item("synthetic / orphan")["reasons"], ["its orchestrator isn't running on any machine"])
+        self.assertIsNone(self.item("synthetic / busy")["said"])  # a working session's words are no news
+
+        markdown = (self.workbench / "agents/status.md").read_text()
+        self.assertIn("as it stood at Dec 18 1:00 PM", markdown)
+        self.assertIn("Machines: this machine read.", markdown)
+        self.assertIn("## Needs you\n\n- **synthetic / ask** (independent): open question since Dec 18 12:45 PM", markdown)
+        self.assertIn("- **o/r#7** (synthetic / worker): no human review yet.", markdown)
+        self.assertNotIn("chief", markdown)
+
+        self.assertEqual(self.subjects()[0], "agents: status at Dec 18 1:00 PM")
+        self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()), ["agents/status.json", "agents/status.md"])
+        entry = self.status("agent-status")
+        self.assertEqual(entry["latest_material"]["summary"],
+                         "2 need you, 1 worker to check, 1 stalled owner, 1 PR to drive (5 new)")
+        self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/7 https://github.com/o/r/pull/8"])
+        self.assertFalse((self.tmp / "pi-was-called").exists())
+
+    def test_an_unchanged_roster_rereads_no_transcript_and_lands_nothing(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        commits = self.subjects()
+        first = self.artifact()
+        # Same status and turn: a different transcript must not be read.
+        _, path, _ = self.transcript("aaaaaaaa", "Shipped it.")
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(result.stdout, "agent-status: quiet, covers 2026-12-18T18:00:00Z – 2026-12-18T18:10:00Z\n")
+        self.assertEqual(self.subjects(), commits)
+        self.assertEqual(self.artifact(), first)
+        self.assertEqual(len(self.calls("GHP")), 1)
+        log = (Path(self.status("agent-status")["last_success"]["sources"][-1]).parent / "output.log").read_text()
+        self.assertIn("reread 0 of 8 sessions, 0 PRs", log)
+
+        # Its turn moves: only it is read again, and what changed is material.
+        self.roster_sessions[0]["status"]["turn"] = 2
+        self.save_fixtures()
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertIn("agent-status: material", result.stdout)
+        ship = self.item("synthetic / ship")
+        self.assertEqual(ship["reasons"], ["finished a turn nobody has seen"])
+        self.assertEqual(ship["said"]["excerpt"], "Shipped it.")
+        self.assertEqual(ship["first_seen"], "2026-12-18T18:00:00Z")  # in this bucket since then
+        self.assertEqual(ship["changed"], "2026-12-18T18:20:00Z")  # but its news is new
+        ask = self.item("synthetic / ask")
+        self.assertEqual((ask["first_seen"], ask["changed"]), ("2026-12-18T18:00:00Z", "2026-12-18T18:00:00Z"))
+        self.assertIn("(here since Dec 18 1:00 PM, changed Dec 18 1:20 PM)", (self.workbench / "agents/status.md").read_text())
+        self.assertEqual(self.status("agent-status")["latest_material"]["summary"],
+                         "2 need you, 1 worker to check, 1 stalled owner, 1 PR to drive (1 new)")
+
+    def test_open_prs_are_read_again_after_thirty_minutes_and_finished_ones_are_not(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertEqual(len(self.calls("GHP")), 1)
+        self.prs["https://github.com/o/r/pull/7"] = pr(7, reviews=["reviewer"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:30:00Z")
+        self.assertEqual(self.calls("GHP")[1:], ["https://github.com/o/r/pull/7"])
+        self.assertNotIn("o/r#7", self.buckets())  # reviewed: nothing left to drive
+
+    def test_a_worker_is_flagged_only_once_it_has_waited_thirty_minutes(self):
+        self.standard_roster(worker_idle=20)
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.buckets()["synthetic / worker"], "parked")
+        self.assertEqual(self.item("synthetic / worker")["reasons"], ["idle on o/r#7; left to its orchestrator, synthetic / orchestrate"])
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:11:00Z")
+        self.assertIn("agent-status: material", result.stdout)
+        self.assertEqual(self.buckets()["synthetic / worker"], "check_on_worker")
+
+    def test_a_worker_whose_turn_reached_its_orchestrator_or_has_pending_checks_is_not_flagged(self):
+        self.standard_roster()
+        self.prs["https://github.com/o/r/pull/7"] = pr(7, pending=["build"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.buckets()["synthetic / worker"], "parked")
+
+    def test_an_idle_orchestrator_with_undelivered_worker_reports_is_stalled(self):
+        self.session("cccccccc", "Waiting.", role="orchestrator", orchestration="orch-1", idle_minutes=12, tab="orchestrate",
+                     pending_reports=2)
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / orchestrate")["reasons"], ["2 worker reports queued and not delivered since Dec 18 12:48 PM"])
+
+    def test_a_linked_run_waiting_for_approval_needs_you(self):
+        self.session("aaaaaaaa", "Deploy started: https://github.com/o/r/actions/runs/55", tab="deploy")
+        self.runs_fixture = {"o/r/55": {"url": "https://github.com/o/r/actions/runs/55", "status": "waiting", "conclusion": "",
+                                       "workflowName": "Deploy", "jobs": [{"name": "prod", "status": "waiting"}]}}
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / deploy")["reasons"], ["Deploy waits for approval (prod)"])
+        self.assertEqual(self.calls("GH"), ["run view 55 -R"])
+
+    def test_an_unreachable_machine_keeps_its_sessions_last_known_state(self):
+        self.session("aaaaaaaa", "Here.", tab="here")
+        self.session("bbbbbbbb", "Need a hand.", state="blocked", title="Allow write?", machine="vps", tab="remote")
+        vps = {"name": "vps", "id": "vps", "host": "vps-host", "local": False, "state": "connected", "why": None,
+               "since_ms": None, "sessions_known": True, "layout": "read"}
+        self.machines = [vps]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        remote = self.item("synthetic / remote (on vps)")
+        self.assertEqual((remote["bucket"], remote["reasons"]), ("needs_you", ["waiting on a dialog: Allow write?"]))
+        self.assertEqual(remote["unread"], "its transcript is on vps")
+
+        self.machines = [{**vps, "state": "unreachable", "why": "ssh: timed out", "since_ms": NOW_MS + 5 * MINUTE_MS,
+                          "sessions_known": False, "layout": None}]
+        self.save_fixtures()
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("agent-status: quiet", result.stdout)
+        remote = self.item("synthetic / remote (on vps)")
+        self.assertEqual((remote["bucket"], remote["last_known"]), ("needs_you", "vps has been unreachable since Dec 18 1:05 PM"))
+        self.assertFalse(self.artifact()["coverage"]["complete"])
+        markdown = (self.workbench / "agents/status.md").read_text()
+        self.assertIn("vps unreachable since Dec 18 1:05 PM: ssh: timed out, so its sessions are unknown", markdown)
+        self.assertIn("Last known state: vps has been unreachable since Dec 18 1:05 PM.", markdown)
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 needs you; sessions on vps unknown")
+        entry = self.status("agent-status")
+        self.assertEqual(entry["state"], "partial")
+        self.assertEqual(entry["gaps"], [{"source": "sessions on vps", "state": "failed", "error": "ssh: timed out",
+                                          "since": "2026-12-18T18:05:00Z", "through": "2026-12-18T18:00:00Z"}])
+        # Still down on the next run: still known only through the last run that read it.
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertEqual(self.status("agent-status")["gaps"][0]["through"], "2026-12-18T18:00:00Z")
+
+    def test_an_unread_roster_fails_and_the_last_artifact_ages_to_stale(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        before = self.artifact()
+        result = self.cli("refresh", "agent-status", ROSTER_FAIL="hc connect failed", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("agent-status: failed: exit 3: pi-roster exited 1: pi-roster: hc connect failed", result.stdout)
+        self.assertEqual(self.artifact(), before)
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("failing", "2026-12-18T18:00:00Z"))
+        later = json.loads(self.cli("status", "agent-status", "--json", WORKBENCH_INTEL_NOW="2026-12-18T18:31:00Z").stdout)
+        self.assertEqual(later["collectors"][0]["state"], "stale")
+
+    def test_no_core_here_means_unknown_sessions_not_none(self):
+        write(self.fixtures / "roster.json", json.dumps({
+            "version": 1, "generated_ms": NOW_MS, "complete": False, "sessions": [], "orchestrations": {}, "unconfirmed": [],
+            "machines": [{"name": None, "id": None, "host": None, "local": True, "state": "not_running",
+                          "why": "no herdr-core is running here", "since_ms": None, "sessions_known": False, "layout": None}]}))
+        result = self.cli("refresh", "agent-status")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("this machine's sessions are unknown (no herdr-core is running here)", result.stdout)
+        self.assertFalse((self.workbench / "agents").exists())
+
+    def test_a_transcript_is_read_only_from_its_tail(self):
+        # An early answer, then more than the widest tail of tool output with no assistant text.
+        session_id, path, _ = self.transcript("aaaaaaaa", "An early answer?")
+        filler = "x" * 100_000
+        with open(path, "a") as f:
+            for n in range(45):
+                f.write(json.dumps({"type": "message", "id": f"tool{n}", "parentId": "aaaaaaaa-m0" if n == 0 else f"tool{n - 1}",
+                                    "message": {"role": "toolResult", "content": [{"type": "text", "text": filler}]}}) + "\n")
+        self.session("bbbbbbbb", "Fine.", tab="big")
+        self.roster_sessions[0]["session"].update({"id": session_id, "file": str(path)})
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        big = self.item("synthetic / big")
+        self.assertEqual((big["bucket"], big["said"]), ("parked", None))
+        self.assertEqual(big["reasons"], ["idle; no assistant text in the last 4 MB of its transcript"])
+
+    def test_the_cache_is_disposable_and_never_keeps_a_failed_read(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        first = self.artifact()
+        cache = self.state / "collectors/agent-status/state/cache.json"
+        self.assertTrue(cache.is_file())
+        cache.unlink()
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertIn("agent-status: quiet", result.stdout)
+        self.assertEqual(self.artifact(), first)
+        self.assertEqual(len(self.calls("GHP")), 2)  # everything read again
+
+    def test_a_failed_read_is_retried_on_the_next_run(self):
+        row = self.session("aaaaaaaa", "Should I merge https://github.com/o/r/pull/9?", tab="ship")
+        path = Path(row["session"]["file"])
+        path.chmod(0)
+        self.save_fixtures()  # #9 isn't in GitHub's fixture yet: its read fails
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["idle; its transcript can't be read (Permission denied)"])
+
+        path.chmod(0o644)  # same status and turn, so only a failed read explains a reread
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
+        self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        # Read once its link is known (failing), then again on the next run, not 30 minutes later.
+        self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/9"] * 2)
+        self.assertEqual(self.item("synthetic / ship")["prs"], ["o/r#9"])
+
+    def test_a_worker_with_a_live_orchestrator_is_left_to_it(self):
+        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", tab="orchestrate")
+        common = {"role": "worker", "orchestration": "orch-1", "orchestrator": orchestrator["id"], "settled": True, "idle_minutes": 90}
+        self.session("dddddddd", "Which cache size should I use?", tab="asks", **common)
+        self.session("eeeeeeee", "Done. Want me to remove the worktree?", tab="tidy", **common)
+        self.session("ffffffff", "Done.", tab="done", **common)
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual({k: v for k, v in self.buckets().items() if k != "synthetic / orchestrate"},
+                         {"synthetic / asks": "parked", "synthetic / tidy": "parked", "synthetic / done": "parked"})
+        self.assertEqual(self.item("synthetic / asks")["reasons"],
+                         ["its last message asks its orchestrator, synthetic / orchestrate, which owns the answer"])
+        self.assertEqual(self.item("synthetic / tidy")["reasons"], ["its tidy-up offer is for its orchestrator, synthetic / orchestrate, to decide"])
+        self.assertEqual(self.item("synthetic / done")["reasons"], ["idle; left to its orchestrator, synthetic / orchestrate"])
+        # The same worker whose question never reached its orchestrator is still a missed escalation.
+        write(self.watch_dir / ".sessions" / f"{self.roster_sessions[1]['session']['id']}.json",
+              json.dumps({"latestWorkerSettlement": {"assistantEntryId": "an-older-entry"}}))
+        self.roster_sessions[1]["status"]["turn"] = 2
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(self.buckets()["synthetic / asks"], "check_on_worker")
+
+    def test_a_pr_that_was_never_read_is_unknown_not_quiet(self):
+        self.session("aaaaaaaa", "Opened https://github.com/o/r/pull/9.", tab="opened")
+        self.save_fixtures()  # #9 is missing from GitHub's fixture: its read fails
+        result = self.cli("refresh", "agent-status")
+        self.assertEqual(result.returncode, 0)  # a useful partial result lands
+        self.assertIn("agent-status: material", result.stdout)
+        self.assertIn("; gaps: GitHub PR o/r#9 not found", result.stdout)
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("partial", "2026-12-18T18:00:00Z"))
+        self.assertEqual([g["source"] for g in entry["gaps"]], ["GitHub PR o/r#9"])
+        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#9")
+        self.assertEqual(drive["reasons"], ["its state is unknown; it has never been read"])
+        self.assertEqual(drive["unknown"], ["o/r#9 state unknown: never read (not found; since Dec 18 1:00 PM)"])
+        opened = self.item("synthetic / opened")
+        self.assertEqual((opened["bucket"], opened["reasons"]), ("parked", ["idle on o/r#9"]))
+        self.assertEqual(opened["unknown"], drive["unknown"])
+        self.assertIn("Unknown: o/r#9 state unknown: never read", (self.workbench / "agents/status.md").read_text())
+        self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#9", "state": "failed", "error": "not found",
+                                                  "since": "2026-12-18T18:00:00Z", "through": None}])
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 PR to drive (1 new); unread: GitHub PR o/r#9")
+
+        self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")  # retried at once
+        self.assertNotIn("o/r#9", self.buckets())
+        self.assertNotIn("unknown", self.item("synthetic / opened"))
+        self.assertNotIn("gaps", self.result())
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
+
+    def test_a_failing_read_marks_the_last_good_state_as_old(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        del self.prs["https://github.com/o/r/pull/7"]
+        self.save_fixtures()
+        for minute in ("40", "50"):  # past the 30-minute refresh, then the next run
+            self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
+        self.assertEqual(self.calls("GHP")[1:], ["https://github.com/o/r/pull/7"] * 2)  # retried every run
+        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7")
+        self.assertEqual(drive["reasons"], ["no human review yet"])  # the last good read's claim, kept
+        note = "o/r#7 state as of its read at Dec 18 1:00 PM; reads failing since Dec 18 1:40 PM (not found)"
+        self.assertEqual(drive["unknown"], [note])
+        self.assertEqual(self.item("synthetic / worker")["unknown"], [note])
+        self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#7", "state": "failed", "error": "not found",
+                                                  "since": "2026-12-18T18:40:00Z", "through": "2026-12-18T18:00:00Z"}])
+        self.assertIn("unread: GitHub PR o/r#7", self.status("agent-status")["last_success"]["summary"])
+        line = self.cli("status", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:50:00Z").stdout
+        self.assertIn("agent-status: partial", line)
+        self.assertIn("gaps: GitHub PR o/r#7 not found; nothing is known from those sources after their own coverage", line)
+        # Back: the next run reads it, drops the note and the gap, and is fresh again.
+        self.prs["https://github.com/o/r/pull/7"] = pr(7)
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:55:00Z")
+        self.assertNotIn("unknown", next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7"))
+        self.assertEqual(self.status("agent-status")["state"], "fresh")
+
+    def test_conflicts_are_driven_only_on_someone_elses_pr(self):
+        self.prs = {"https://github.com/o/r/pull/7": pr(7, reviews=["reviewer"], mergeable="CONFLICTING", author="me"),
+                    "https://github.com/o/r/pull/8": pr(8, reviews=["reviewer"], mergeable="CONFLICTING", author="teammate")}
+        self.session("aaaaaaaa", "Rebasing.", state="working", tab="own", title="Resolve conflicts", prs=["o/r#7"])
+        self.session("bbbbbbbb", "Reviewing.", tab="theirs", prs=["o/r#8"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        drives = {i["pr"]: i["reasons"] for i in self.artifact()["items"] if i["bucket"] == "drive"}
+        self.assertEqual(drives, {"o/r#8": ["has merge conflicts on teammate's PR"]})
+        self.assertNotIn("gaps", self.result())
+        # Without the shared login, whose PR it is is unknown, so neither is claimed. ghp reports
+        # that as a null value, or as a stale value whose refresh failed.
+        for n, login in enumerate(("", "stale")):
+            self.cli("refresh", "agent-status", GHP_LOGIN=login, WORKBENCH_INTEL_NOW=f"2026-12-18T18:4{n}:00Z")
+            self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
+            self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
+            self.assertEqual(self.status("agent-status")["state"], "partial")
+        # The login is back: the teammate's conflict is driven again and the gap closes.
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:50:00Z")
+        self.assertEqual({i["pr"] for i in self.artifact()["items"] if i["bucket"] == "drive"}, {"o/r#8"})
+        self.assertEqual(self.status("agent-status")["state"], "fresh")
+
+    def test_a_forgotten_handoff_needs_you_with_where_it_goes_back(self):
+        self.prs = {"https://github.com/o/r/pull/7": pr(7)}
+        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", idle_minutes=40,
+                                    tab="orchestrate")
+        took = NOW_MS - 50 * MINUTE_MS
+        # A worker Eli took hands-on 50 minutes ago, idle 45 minutes, whose last turn never reached its orchestrator.
+        self.session("dddddddd", "Prototype is up. Which layout do you prefer?", role="worker", orchestration="orch-1",
+                     orchestrator=orchestrator["id"], idle_minutes=45, tab="prototype", prs=["o/r#7"], settled=False,
+                     hands_on={"since_ms": took, "from": "orchestrator"})
+        # A Chief assignment, finished and unseen.
+        self.session("aaaaaaaa", "Draft is ready.", state="done", unseen=True, tab="form",
+                     hands_on={"since_ms": took, "from": "chief-of-staff", "assignments": ["a-1"]})
+        # A hands-on worker whose orchestrator is gone, still working: no stalled-owner inference.
+        self.session("bbbbbbbb", "Trying it.", role="worker", orchestration="orch-gone", state="working", tab="detour",
+                     title="Try the idea", hands_on={"since_ms": took, "from": "orchestrator"})
+        self.session("eeeeeeee", "Done.", tab="plain", hands_on=None)  # null: no handoff
+        self.save_fixtures()
+        result = self.cli("refresh", "agent-status")
+        self.assertIn("agent-status: material", result.stdout)
+        prototype = self.item("synthetic / prototype")
+        self.assertEqual((prototype["bucket"], prototype["reasons"]), ("needs_you", [
+            "hands-on since Dec 18 12:10 PM; hand it back to its orchestrator, synthetic / orchestrate, when you're done",
+            "its last message asks for a decision"]))
+        form = self.item("synthetic / form")
+        self.assertEqual(form["reasons"], ["hands-on since Dec 18 12:10 PM; hand it back to the Chief of Staff when you're done (assignment a-1)",
+                                           "finished a turn nobody has seen"])
+        self.assertEqual(self.buckets()["synthetic / detour"], "working")
+        self.assertEqual(self.buckets()["synthetic / plain"], "close")
+        self.assertIn("o/r#7", self.buckets())  # its PR's own news is not hidden
+        # Unchanged: no second alert.
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertIn("agent-status: quiet", result.stdout)
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["latest_material"]["summary"]), ("fresh", "2 need you, 1 PR to drive (3 new)"))
+        # Handed back: the worker is its orchestrator's again, and its missed escalation shows.
+        del self.roster_sessions[1]["hands_on"]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertEqual(self.buckets()["synthetic / prototype"], "check_on_worker")
+
+    def test_an_exited_handoff_is_last_known_only(self):
+        live = self.session("aaaaaaaa", "Still here.", tab="live", hands_on={"since_ms": NOW_MS, "from": "chief-of-staff"})
+        handoff = {"since_ms": NOW_MS - 30 * MINUTE_MS, "from": "orchestrator"}
+        machine = {"name": None, "id": CORE, "local": True}
+        self.unconfirmed = [
+            {"id": f"{CORE}/t8", "terminal": "t8", "machine": machine, "session_file": "/s/old.jsonl", "reason": "exited", "hands_on": handoff},
+            {"id": f"{CORE}/t9", "terminal": "t9", "machine": machine, "session_file": live["session"]["file"], "reason": "exited",
+             "hands_on": handoff},  # the same session runs live in t1
+            {"id": f"{CORE}/t10", "terminal": "t10", "machine": machine, "session_file": "/s/other.jsonl", "reason": "exited"},
+        ]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        exited = self.item("terminal t8")
+        self.assertEqual((exited["bucket"], exited["reasons"], exited["route"]), ("needs_you", [
+            "hands-on since Dec 18 12:30 PM; hand it back to its orchestrator when you're done"], {"terminal": "t8"}))
+        self.assertEqual(exited["last_known"], "Pi has exited in that terminal; its labels still say hands-on")
+        self.assertEqual(sorted(self.buckets()), ["synthetic / live", "terminal t8"])
+        self.assertIn("Last known state: Pi has exited in that terminal", (self.workbench / "agents/status.md").read_text())
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "2 need you (2 new)")
+
+    def test_a_failed_reread_keeps_an_open_question_as_last_known(self):
+        row = self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", tab="ship")
+        self.session("bbbbbbbb", "Done. Want me to delete the backup branches?", tab="tidy")
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
+        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
+
+        # Both turns move, so both are read again, and neither transcript can be read.
+        paths = [Path(r["session"]["file"]) for r in self.roster_sessions]
+        for r, path in zip(self.roster_sessions, paths):
+            r["status"]["turn"] = 2
+            path.chmod(0)
+        self.save_fixtures()
+        for minute in ("10", "20"):  # a second failing run keeps the same last-known state
+            result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("agent-status: quiet", result.stdout)  # the same question, not news
+            self.assertEqual(self.item("synthetic / ship")["changed"], "2026-12-18T18:00:00Z")
+            ship = self.item("synthetic / ship")
+            self.assertEqual((ship["bucket"], ship["reasons"]), ("needs_you", ["its last message asks for a decision (last known)"]))
+            self.assertEqual(ship["said"]["excerpt"], "Migration is ready. Should I ship it now?")
+            self.assertEqual(ship["unknown"], ["its transcript can't be read since Dec 18 1:10 PM; what it last said is as of Dec 18 1:00 PM"])
+            tidy = self.item("synthetic / tidy")
+            self.assertEqual((tidy["bucket"], tidy["reasons"]), ("parked", ["idle; its transcript can't be read (Permission denied)"]))
+            entry = self.status("agent-status")
+            self.assertEqual(entry["state"], "partial")
+            gaps = {g["source"]: g for g in entry["gaps"]}
+            self.assertEqual(gaps["transcript of synthetic / ship"], {"source": "transcript of synthetic / ship", "state": "failed",
+                                                "error": "its transcript can't be read (Permission denied)",
+                                                "since": "2026-12-18T18:10:00Z", "through": "2026-12-18T18:00:00Z"})
+
+        # The cache is gone too: the last-known state comes from the artifact.
+        (self.state / "collectors/agent-status/state/cache.json").unlink()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:25:00Z")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision (last known)"])
+        self.assertEqual({g["source"]: g["through"] for g in self.status("agent-status")["gaps"]},
+                         {"transcript of synthetic / ship": "2026-12-18T18:00:00Z", "transcript of synthetic / tidy": "2026-12-18T18:00:00Z"})
+
+        # Readable again: what it says now replaces the last-known state, and the gaps close.
+        for path in paths:
+            path.chmod(0o644)
+        _, _, _ = self.transcript("aaaaaaaa", "Shipped it.")
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:30:00Z")
+        ship = self.item("synthetic / ship")
+        self.assertEqual((ship["bucket"], ship["said"]["excerpt"]), ("close", "Shipped it."))
+        self.assertNotIn("unknown", ship)
+        self.assertNotIn("last_read", ship)
+        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
+
+    def test_collectors_lists_agent_status(self):
+        self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

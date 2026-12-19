@@ -73,5 +73,5 @@ A session:
 ## For later tickets
 
 - **009 (mail):** use `id` or `session.key` with `machine.id` to name a peer, and `terminal` to reach it through hc. Check `sessions_known` before declaring a peer disconnected.
-- **012 (agent-status artifact):** call it on every tick in place of walking the layout. For triage that needs the last messages or PR state (agent-status `--signals`), read `session.file` and the PRs only for sessions whose `status` or `turn` changed since the last tick. Carry `complete` and each machine's `state` into the artifact, so a failed refresh doesn't read as an empty one.
-- The `agent-status` skill still reads only this machine through its own script. Moving it onto the roster is 012's choice, not a requirement here.
+- **012 (agent-status artifact):** the workbench-intel `agent-status` collector ([README](../../home/.agents/skills/workbench-intel/collectors/agent-status/README.md)) reads the roster on every run, and a session's transcript and PRs only when its `status` or `turn` changed. It carries `complete` and each machine's `state` into the artifact.
+- The `agent-status` skill's live gather still reads only this machine through its own script.
