@@ -45,7 +45,7 @@ if tool == "gh":
     elif args[:2] == ["pr", "view"]:
         out = fx["views"].get(args[2])
     elif args[0] == "api":
-        out = fx["api"].get(args[1], [])
+        out = fx["api"].get(args[1], {"status": "diverged"} if "/compare/" in args[1] else [])
 elif tool == "slackcli":
     if args[:2] == ["auth", "whoami"]:
         out = {"status": "ok", "user_id": "U0ELI0001"}
@@ -144,7 +144,8 @@ class DailyEvidenceTests(Harness):
         for call in self.calls():
             self.assertTrue(any(tuple(call[: len(read)]) == read for read in READS), f"not a read: {shlex.join(call)}")
             if call[:2] == ["gh", "api"]:
-                self.assertEqual(len(call), 3, "gh api takes only a GET path")
+                self.assertIn(call[3:], ([], ["--jq", "{status: .status}"]), "gh api takes only a GET path")
+                self.assertNotIn("-X", call)
         return result
 
     def calls(self):
@@ -302,11 +303,12 @@ class DailyEvidenceTests(Harness):
         self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
                                     "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
         self.fixtures["views"][PR] = {"body": "Adds it.\n\n- [x] tests\n- [ ] set WIDGET_TOKEN in prod\n",
-                                      "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z"}
-        deployments = f"repos/example-org/widgets/deployments?sha={MERGE_SHA}&per_page=30"
+                                      "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
         self.fixtures["api"] = {
-            deployments: [{"id": 1, "environment": "staging", "created_at": "2026-12-18T15:52:00Z"},
-                          {"id": 2, "environment": "production", "created_at": "2026-12-18T15:55:00Z"}],
+            "repos/example-org/widgets/deployments?per_page=100": [
+                {"id": 1, "sha": MERGE_SHA, "ref": "main", "environment": "staging", "created_at": "2026-12-18T15:52:00Z"}],
+            "repos/example-org/widgets/deployments?environment=production&per_page=30": [
+                {"id": 2, "sha": MERGE_SHA, "ref": "main", "environment": "production", "created_at": "2026-12-18T15:55:00Z"}],
             "repos/example-org/widgets/deployments/1/statuses?per_page=1": [{"state": "success"}],
             "repos/example-org/widgets/deployments/2/statuses?per_page=1": [{"state": "failure"}],
         }
@@ -324,6 +326,60 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production")
         self.assertNotIn("deploy to production", self.section("Needs attention"))
+
+    def test_a_scheduled_release_of_a_later_commit_counts_as_deploying_the_merge(self):
+        later, unrelated, older = "b" * 40, "c" * 40, "d" * 40
+        self.fixtures["open"] = []
+        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
+                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
+        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        api = "repos/example-org/widgets/"
+        self.fixtures["api"] = {
+            # Preview deploys of other branches crowd the recent list; production is read by name.
+            f"{api}deployments?per_page=100": [
+                {"id": 10, "sha": unrelated, "ref": "other-branch", "environment": "preview-41", "created_at": "2026-12-18T16:20:00Z"}],
+            f"{api}deployments?environment=production-scheduled&per_page=30": [
+                {"id": 11, "sha": older, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T14:00:00Z"},
+                {"id": 12, "sha": later, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:10:00Z"}],
+            f"{api}compare/{MERGE_SHA}...{later}": {"status": "ahead"},
+            f"{api}deployments/12/statuses?per_page=1": [{"state": "failure"}],
+        }
+        self.refresh("2026-12-18T16:30:00Z")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual(item["facts"]["environments"], {"production-scheduled": "failure"})
+        self.assertIn("Urgent: deploy to production-scheduled failed", self.section("Needs attention"))
+        compared = [c[2] for c in self.calls() if c[:2] == ["gh", "api"] and "/compare/" in c[2]]
+        self.assertNotIn(f"{api}compare/{MERGE_SHA}...{older}", compared)  # deployed before the merge
+
+        self.fixtures["merged"] = []
+        self.fixtures["api"][f"{api}deployments/12/statuses?per_page=1"] = [{"state": "success"}]
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production-scheduled")
+
+    def test_another_prs_deploy_built_on_the_merge_is_not_this_prs_deploy(self):
+        branch_ci, release = "e" * 40, "f" * 40
+        self.fixtures["open"] = []
+        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
+                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
+        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        api = "repos/example-org/widgets/"
+        self.fixtures["api"] = {
+            # A later PR's CI merge commit, on a newer main, so it descends from this merge too.
+            f"{api}deployments?per_page=100": [
+                {"id": 20, "sha": branch_ci, "ref": "later-feature", "environment": "development", "created_at": "2026-12-18T16:15:00Z"}],
+            f"{api}deployments?environment=production&per_page=30": [
+                {"id": 21, "sha": release, "ref": "main", "environment": "production", "created_at": "2026-12-18T16:10:00Z"}],
+            f"{api}compare/{MERGE_SHA}...{branch_ci}": {"status": "ahead"},
+            f"{api}compare/{MERGE_SHA}...{release}": {"status": "ahead"},
+            f"{api}deployments/20/statuses?per_page=1": [{"state": "failure"}],
+            f"{api}deployments/21/statuses?per_page=1": [{"state": "success"}],
+        }
+        self.refresh("2026-12-18T16:30:00Z")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual(item["facts"]["environments"], {"production": "success"})
+        self.assertEqual(item["resolution"], "reached production")
+        self.assertEqual(self.section("Needs attention"), "")
+        self.assertFalse(any("deployments/20/" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
 
     def test_a_merged_blocker_flags_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")
@@ -381,6 +437,70 @@ class DailyEvidenceTests(Harness):
         self.assertIn("gaps: github unexpected output (KeyError", result.stdout)
         self.assertIn(f"slack:{THREAD}", self.ledger()["items"])
         self.assertFalse(any(k.startswith("pr:") for k in self.ledger()["items"]))
+
+    def mentions(self, count, start=1797600000):
+        """`count` synthetic mention threads, one a minute, each in its own channel."""
+        found = []
+        for n in range(count):
+            ts = f"{start + 60 * n}.000100"
+            channel = f"C0MANY{n:04d}"
+            found.append({"ts": ts, "user": "U0ALEX001", "username": "alex", "channel": {"id": channel, "name": f"c{n}"},
+                          "text": f"<@U0ELI0001> ask {n}", "permalink": f"https://example.slack.com/archives/{channel}/p{ts.replace('.', '')}"})
+        return found
+
+    def test_more_mention_threads_than_one_run_reads_are_read_by_the_next(self):
+        self.fixtures["mentions"] = self.mentions(45)
+        self.refresh("2026-12-18T15:30:00Z")
+        slack = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack"]
+        self.assertEqual(len(slack), 40)
+        self.assertIn("slack:C0MANY0000:1797600000.000100", slack)  # the oldest are read first
+        source = self.ledger()["sources"]["slack"]
+        self.assertEqual(source["state"], "incomplete")
+        self.assertEqual(source["through"], "2026-12-18T14:00:00Z")  # the first unread mention
+        self.assertIn("read 40 of 45 new mention threads", self.section("Gaps"))
+        self.assertEqual(self.status(NAME)["state"], "partial")
+
+        self.fixtures["mentions"] = [m for m in self.fixtures["mentions"] if float(m["ts"]) >= 1797600000 + 60 * 25]
+        self.refresh("2026-12-18T16:00:00Z")
+        slack = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack"]
+        self.assertEqual(len(slack), 45)  # none lost
+        source = self.ledger()["sources"]["slack"]
+        self.assertEqual(source["through"], "2026-12-18T16:00:00Z")  # every mention read; only re-checks were short
+        self.assertNotIn("new mention threads", source["error"])
+        self.assertIn("5 open asks weren't re-checked", source["error"])
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "incomplete")  # 45 open asks, 40 a run
+        self.fixtures["mentions"] = []
+        for n in range(5):  # Eli answers five; once 40 are open, every one is re-checked each run
+            channel, ts = f"C0MANY{n:04d}", f"{1797600000 + 60 * n}.000100"
+            self.fixtures["threads"][f"{channel}:{ts}"] = [{"ts": "1797612000.000100", "user": "U0ELI0001", "text": "done"}]
+        self.refresh("2026-12-18T17:00:00Z")
+        self.refresh("2026-12-18T17:30:00Z")
+        resolved = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack" and v["state"] == "resolved"]
+        self.assertEqual(len(resolved), 5)
+        self.refresh("2026-12-18T18:00:00Z")
+        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "ok")
+
+    def test_open_asks_beyond_the_cap_are_rechecked_in_turn(self):
+        self.fixtures["mentions"] = self.mentions(40)
+        self.refresh("2026-12-18T15:30:00Z")
+        # 35 new threads from 15:30, all with an older floor than now, so the search keeps finding them.
+        self.fixtures["mentions"] = [{**m, "channel": {"id": "C0NEW" + m["channel"]["id"][6:], "name": "n"},
+                                      "permalink": m["permalink"].replace("C0MANY", "C0NEW")}
+                                     for m in self.mentions(35, start=1797607800)]
+        self.refresh("2026-12-18T16:30:00Z")
+        error = self.ledger()["sources"]["slack"]["error"]
+        self.assertIn("read 30 of 35 new mention threads", error)  # 10 of 40 kept for re-checks
+        self.assertIn("30 open asks weren't re-checked this run; they stay as last read", error)
+        checked = [v["facts"]["checked"] for k, v in self.ledger()["items"].items() if k.startswith("slack:")]
+        self.assertEqual(checked.count("2026-12-18T16:30:00Z"), 40)
+        self.refresh("2026-12-18T17:00:00Z")
+        self.refresh("2026-12-18T17:30:00Z")
+        items = {k: v for k, v in self.ledger()["items"].items() if k.startswith("slack:")}
+        self.assertEqual(len(items), 75)  # the 5 cut off by the cap were found from the cut
+        # Least recently checked first: no open ask goes more than two runs unchecked.
+        self.assertEqual([k for k, v in items.items() if v["facts"]["checked"] < "2026-12-18T17:00:00Z"], [])
+        self.assertIn("weren't re-checked", self.ledger()["sources"]["slack"]["error"])  # 75 open asks stay incomplete
 
     def test_no_readable_source_lands_nothing(self):
         self.fixtures["fail"] = {"gh": "gh: HTTP 401", "slackcli": "invalid_auth", "apple": "no Full Disk Access"}

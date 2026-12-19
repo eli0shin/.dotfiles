@@ -63,7 +63,12 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
 - `outcome` is `material` when the run produced something worth reading, and `quiet` otherwise. Only a `material` result replaces `latest_material`.
 - `coverage` is the window the run actually read. Exit nonzero when a source couldn't be read: an unread window must show as failing, never as quiet.
 - `artifacts` and `sources` are Workbench-relative paths, or absolute paths for private run files.
-- `gaps` (optional) lists the sources a run couldn't read when it read the rest, each as `{"source", "state", "error", "since", "through"}`: `state` is `failed` or `stale`, `since` is when that source stopped being readable, and `through` is the end of its last good read. Use it instead of failing the run when one source is down and the others are worth landing. A run with gaps shows as `partial`, and its gaps appear in `status` and in `refresh`'s line. A source in `gaps` must keep its earlier items as they were and read its missed window again once it's back.
+- `gaps` (optional) lists the sources a run didn't fully read when it read the rest, each as `{"source", "state", "error", "since", "through"}`. Use it instead of failing the run when one source is short and the others are worth landing. A run with gaps shows as `partial`, and its gaps appear in `status` and in `refresh`'s line.
+  - `state` is `failed` (couldn't be read), `stale` (read, but its data is old, such as Mail.app not syncing) or `incomplete` (read in part, such as a per-run cap on threads).
+  - `error` says why, in one line. `since` is when the source stopped being fully readable.
+  - `through` is how far the source is known: the end of its last good read for `failed` and `stale`, and for `incomplete` the time before which everything was read. Nothing after `through` is known from that source, even when the run's `coverage` goes further. An `incomplete` source whose only shortfall is re-checking items it already holds keeps `through` at the run's end.
+  - The collector keeps an unread source's earlier items as they were, and reads from that source's own `through` (not the run's coverage) once it can, so the missed part is read again and nothing is lost.
+  - A run in which no source was read fails instead; it doesn't land a result made only of gaps.
 
 Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_material`, `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
 
