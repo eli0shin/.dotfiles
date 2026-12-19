@@ -46,6 +46,8 @@ if tool == "gh":
         out = fx["views"].get(args[2])
     elif args[0] == "api":
         out = fx["api"].get(args[1], {"status": "diverged"} if "/compare/" in args[1] else [])
+        if out == "FAIL":  # one path the token can't read
+            print("gh: HTTP 403: Resource not accessible", file=sys.stderr); sys.exit(1)
 elif tool == "slackcli":
     if args[:2] == ["auth", "whoami"]:
         out = {"status": "ok", "user_id": "U0ELI0001"}
@@ -477,6 +479,37 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.deploy_events("2026-12-18T16:30:00Z") + self.deploy_events("2026-12-18T17:00:00Z"), [])
         self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "development failure")
 
+    def test_a_repo_whose_deployments_cant_be_read_is_its_own_gap_and_the_rest_of_github_lands(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        secret = "https://github.com/example-org/secret/pull/3"
+        self.fixtures["merged"] = [{"number": 3, "title": "Secret change", "url": secret,
+                                    "repository": {"nameWithOwner": "example-org/secret"}, "closedAt": "2026-12-18T15:40:00Z"}]
+        self.fixtures["views"][secret] = {"body": "", "mergeCommit": {"oid": "3" * 40}, "mergedAt": "2026-12-18T15:40:00Z", "baseRefName": "main"}
+        self.fixtures["api"]["repos/example-org/secret/deployments?per_page=100&page=1"] = "FAIL"
+        self.fixtures["views"][PR]["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        for now in ("2026-12-18T16:00:00Z", "2026-12-18T16:30:00Z"):
+            result = self.refresh(now)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("gaps: deployments of example-org/secret gh api repos/example-org/secret/deployments?per_page=100&page=1: exit 1",
+                          result.stdout)
+            sources = self.ledger()["sources"]
+            self.assertEqual(sources["github"]["state"], "ok")
+            self.assertEqual({k: sources["deployments of example-org/secret"][k] for k in ("state", "since", "through")},
+                             {"state": "failed", "since": "2026-12-18T16:00:00Z", "through": None})
+        # The rest of GitHub landed: the merge, its deploy item, and the open PR's failing checks.
+        self.assertEqual(self.item("pr:example-org/secret#3")["state"], "resolved")
+        self.assertEqual(self.item("deploy:example-org/secret#3")["phase"], "no deployments recorded")
+        self.assertIn("checks failing: test", self.item("pr:example-org/widgets#12")["phase"])
+        # Readable again, a day later: a deployment made during the outage is still seen, and the gap closes.
+        self.fixtures["merged"] = []
+        self.fixtures["api"]["repos/example-org/secret/deployments?per_page=100&page=1"] = [
+            {"id": 5, "sha": "3" * 40, "ref": "main", "environment": "production", "created_at": "2026-12-18T15:45:00Z"}]
+        self.fixtures["api"]["repos/example-org/secret/deployments/5/statuses?per_page=1"] = [{"state": "success"}]
+        self.refresh("2026-12-19T17:00:00Z")
+        self.assertEqual(self.item("deploy:example-org/secret#3")["phase"], "production success")
+        self.assertNotIn("deployments of example-org/secret", self.ledger()["sources"])
+        self.assertEqual(self.ledger()["deployments_read"]["example-org/secret"], "2026-12-19T17:00:00Z")
+
     def test_more_deployments_than_a_run_reads_is_a_gap_from_the_windows_start(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.merged_widget()
@@ -487,9 +520,12 @@ class DailyEvidenceTests(Harness):
                 {"id": page * 1000 + n, "sha": "9" * 40, "ref": f"b-{n}", "environment": "preview", "created_at": "2026-12-18T16:20:00Z"}
                 for n in range(100)]
         self.refresh("2026-12-18T16:30:00Z")
-        source = self.ledger()["sources"]["github"]
-        self.assertEqual((source["state"], source["through"]), ("incomplete", "2026-12-18T15:45:00Z"))
-        self.assertIn("example-org/widgets has more than 500 deployments since Dec 18 10:45 AM", source["error"])
+        sources = self.ledger()["sources"]
+        self.assertEqual(sources["github"]["state"], "ok")  # only that repo's deployments were short
+        source = sources["deployments of example-org/widgets"]
+        self.assertEqual((source["state"], source["through"]), ("incomplete", "2026-12-18T16:00:00Z"))
+        self.assertIn("more than 500 deployments since Dec 18 10:45 AM", source["error"])
+        self.assertEqual(self.ledger()["deployments_read"]["example-org/widgets"], "2026-12-18T16:00:00Z")  # read again from there
         self.assertEqual(self.status(NAME)["state"], "partial")
 
     def test_a_merged_blocker_is_recorded_on_the_waiting_action_item(self):

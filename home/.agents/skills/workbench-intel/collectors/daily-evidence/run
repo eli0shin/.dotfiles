@@ -164,6 +164,7 @@ class Run:
         self.pr_views: dict[str, dict] = {}
         self.deployment_lists: dict[str, list[dict]] = {}
         self.contains: dict[tuple, bool] = {}
+        self.deploy_reads: dict[str, str] = {}  # repo -> this run's end, for each repo whose deployments were read whole
 
     def window(self, source: str) -> datetime:
         """Where a source's search starts: its own last good read, so a failed read is retried, not skipped."""
@@ -282,8 +283,8 @@ def production(env: str) -> bool:
     return bool(re.search(r"prod", env, re.IGNORECASE))
 
 
-def deployment_list(run: Run, repo: str, since: datetime) -> list[dict]:
-    """The repo's deployments created since `since`: the deployment source's window, newest first."""
+def deployment_list(repo: str, since: datetime) -> tuple[list[dict], bool]:
+    """The repo's deployments created since `since`, newest first, and whether that was all of them."""
     if not REPO.match(str(repo or "")):
         raise SourceError(f"bad deployment lookup {str(repo)[:80]}")
     found = []
@@ -297,12 +298,8 @@ def deployment_list(run: Run, repo: str, since: datetime) -> list[dict]:
             else:
                 found.append(deployment)
         if older or len(batch) < 100:
-            return found
-    note = f"{repo} has more than {MAX_DEPLOYMENT_PAGES * 100} deployments since {eastern(since)}; the oldest of them weren't read"
-    prior = run.sources.get("github") or {}
-    run.sources["github"] = {"state": "incomplete", "through": iso(since),
-                             "error": "; ".join(x for x in (prior.get("error"), note) if x)}
-    return found
+            return found, True
+    return found, False
 
 
 def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
@@ -372,22 +369,52 @@ def collect_deployments(run: Run, merged: dict) -> None:
             "sha": (view.get("mergeCommit") or {}).get("oid") or "", "base": str(view.get("baseRefName") or ""),
             "unchecked": [snippet(line, 140) for line in UNCHECKED.findall(view.get("body") or "")][:8],
             "environments": {}}}
+    # Each repo's deployments are their own source, read from their own cursor, so one repo that
+    # can't be read is that repo's gap alone and is read again from where it stopped.
     window = run.window("github") - OVERLAP
+    cursors = run.ledger.get("deployments_read") or {}
+    before = run.ledger.get("sources") or {}
+
+    def short(source: str, state: str, error: str, through: str | None) -> None:
+        prior = before.get(source) or {}
+        since = prior.get("since") if prior.get("state") not in (None, "ok") else iso(run.now)
+        run.sources[source] = {"state": state, "error": error[:300], "since": since, "through": through}
+
     for repo in sorted({m["facts"]["repo"] for m in merges.values()}):
         mine = {k: m for k, m in merges.items() if m["facts"]["repo"] == repo}
-        # A merge first seen now may predate the window; its deployments since the merge are read too.
-        since = min([window] + [parse(m["facts"].get("merged_at")) or window for m in mine.values() if m.get("new")])
-        listed = deployment_list(run, repo, since)
-        for key, merge in mine.items():
-            facts = merge["facts"]
-            envs = observe(run, repo, facts, listed)
-            if not merge.get("new") and envs == facts.get("environments"):
-                continue
+        read = parse(cursors.get(repo))
+        # From its last whole read. A merge first seen now, or a repo never read whole, reads from the
+        # earliest merge, so deployments made before the window or during an outage are still seen.
+        unread = [m for m in mine.values() if m.get("new") or not read]
+        since = min([read - OVERLAP if read else window] + [parse(m["facts"].get("merged_at")) or window for m in unread])
+        source, mark = f"deployments of {repo}", len(run.updates)
+
+        def record(key: str, merge: dict, envs: dict) -> None:
             run.updates.append({
                 "key": key, "kind": "deploy", "title": merge["title"], "url": merge["url"], "state": "observed",
                 "phase": ", ".join(f"{env} {r['state']}" for env, r in sorted(envs.items())) or "no deployments recorded",
-                "activity": facts.get("merged_at"), "facts": {**facts, "environments": envs},
+                "activity": merge["facts"].get("merged_at"), "facts": {**merge["facts"], "environments": envs},
             })
+
+        try:
+            listed, whole = deployment_list(repo, since)
+            for key, merge in mine.items():
+                envs = observe(run, repo, merge["facts"], listed)
+                if merge.get("new") or envs != merge["facts"].get("environments"):
+                    record(key, merge, envs)
+        except SourceError as err:
+            # Its merges stay as last read, and a new one is still recorded, with nothing read yet.
+            del run.updates[mark:]
+            for key, merge in mine.items():
+                if merge.get("new"):
+                    record(key, merge, {})
+            short(source, "failed", str(err), cursors.get(repo))
+            continue
+        if whole:
+            run.deploy_reads[repo] = iso(run.now)
+        else:
+            short(source, "incomplete", f"more than {MAX_DEPLOYMENT_PAGES * 100} deployments since {eastern(since)}; "
+                  "the oldest of them weren't read", cursors.get(repo))
 
 
 def collect_github(run: Run) -> None:
@@ -972,6 +999,8 @@ def main() -> int:
     ledger["version"] = 1
     ledger["covers_through"] = iso(now)
     ledger["sources"] = run.sources
+    if run.sources["github"]["state"] == "ok":
+        ledger["deployments_read"] = {**ledger.get("deployments_read", {}), **run.deploy_reads}
 
     digest = out / f"{now.astimezone(EASTERN).date().isoformat()}.md"
     covers_from = iso(run.since)
