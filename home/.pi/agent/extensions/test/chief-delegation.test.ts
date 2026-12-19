@@ -694,6 +694,74 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
   }
 });
 
+test("an assigned session made an orchestrator afterwards writes to the Chief only on purpose, whatever the assignment recorded at dispatch", async () => {
+  const root = machineRoot("promoted");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t61", sessionId: "promo-peer", title: "Synthetic effort" })]);
+  const chief = chiefSession("chief-promoted", root, { roster });
+  const peer = peerSession("promo-peer", root);
+  const blocks = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<(session-message|assignment-notice)>[\s\S]*?<\/\1>/g) ?? []);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "promo-peer", title: "Synthetic effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    // As an ordinary session it reports the runs the Chief's mail started.
+    await peer.run("It needs a map.");
+    await chief.tick();
+    assert.equal(blocks().filter((block) => /Report: automatic/.test(block)).length, 1);
+    await chief.call(MESSAGE_TOOL, { session: "promo-peer", message: "Go ahead and orchestrate it.", assignment: "a1" });
+    await chief.tick();
+    await peer.tick();
+    await peer.run("Starting to orchestrate.");
+    await chief.tick();
+    const before = blocks().length;
+
+    // The session becomes an orchestrator through the usual role change.
+    setCoordinationRole("promo-peer", "orchestrator");
+    listing.sessions[0]!.role = "orchestrator";
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /your turns, their errors and your exit are not sent/);
+    await chief.call(MESSAGE_TOOL, { session: "promo-peer", message: "Thanks; carry on.", assignment: "a1" });
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+    assert.equal((await readAssignment(root, "a1"))?.reports, false, "the roster showed it an orchestrator");
+
+    // Its workers' traffic, a failed run and its exit send nothing.
+    await peer.emit("agent_start");
+    peer.branch.push({ type: "message", id: "u-promo-worker", message: { role: "user", content: [{ type: "text", text: "<worker-message>\nNot a user message.\n\nSynthetic ticket 01: PR opened.\n</worker-message>" }] } });
+    peer.branch.push({ type: "message", id: "a-promo-worker", message: { role: "assistant", content: [{ type: "text", text: "Reviewing the synthetic PR." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    assert.equal(blocks().length, before);
+
+    // What it sends on purpose arrives.
+    await peer.call(PEER_TOOL, { message: "Need a decision on the synthetic map.", expects_reply: true, assignment: "a1" });
+    await chief.tick();
+    assert.equal(blocks().length, before + 1);
+    assert.doesNotMatch(blocks().at(-1)!, /Report: automatic/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "help");
+
+    await peer.shutdown();
+    listing.sessions = [];
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
+    assert.equal(blocks().length, before + 1, "its exit is in the assignment's state, not a report or a notice");
+    assert.doesNotMatch(blocks().join("\n"), /Reviewing the synthetic PR|provider returned 529/);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-promoted", undefined);
+    setPrWatchHolds("promo-peer", undefined);
+    setCoordinationRole("promo-peer", undefined);
+  }
+});
+
 test("after compaction the Chief gets its open assignments back", async () => {
   const root = machineRoot("compaction");
   const { roster } = liveRoster([rosterSession({ terminal: "t6", sessionId: "compact-peer" })]);

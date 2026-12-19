@@ -919,13 +919,22 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
           absent.delete(assignment.id);
           continue;
         }
-        const live = listing.sessions.find((session) => session.session.key === assignment.owner.key);
+        const copies = listing.sessions.filter((session) => session.session.key === assignment.owner.key);
+        const live = copies[0];
         if (live) {
           absent.delete(assignment.id);
+          let changed = false;
           if (assignment.place.terminal !== live.terminal) {
             assignment.place = { ...assignment.place, terminal: live.terminal };
-            await writeAssignment(root, assignment);
+            changed = true;
           }
+          // Its session became an orchestrator since: it writes only on
+          // purpose, so its stopping is no longer a notice either.
+          if (assignment.reports && copies.some((session) => session.role === "orchestrator")) {
+            assignment.reports = false;
+            changed = true;
+          }
+          if (changed) await writeAssignment(root, assignment);
           continue;
         }
         const since = assignment.launchedAt ?? assignment.createdAt;
@@ -1751,12 +1760,19 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     // While the user directs it, its runs are their conversation. An
     // orchestrator writes to the Chief only on purpose.
-    if (!current || userHolds(current.id) || !current.reports) return;
+    if (!current || userHolds(current.id) || !reportsNow(current)) return;
     if (!(await claimReport(root, sessionId, entry.id))) return;
     // One report for a run of failures, such as a provider retrying.
     if (failed && !(await claimFailure(root, sessionId, current.id))) return;
     const clipped = text.length > MAX_REPORT_TEXT ? `${text.slice(0, MAX_REPORT_TEXT)}\n…(cut; the rest is in the session)` : text;
     await queueToChief(root, sessionId, { text: clipped, assignment: current.id, report: failed ? "failed" : "settled" });
+  }
+
+  // Whether this session reports an assignment on its own now: one recorded
+  // as reporting, while this session is not an orchestrator. A session made
+  // an orchestrator after the work reached it writes only on purpose too.
+  function reportsNow(item: AssignmentBrief): boolean {
+    return item.reports && coordinationRole(sessionId) !== "orchestrator";
   }
 
   // Its Pi is exiting while it owns assignments that report: the Chief hears
@@ -1765,7 +1781,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   async function reportStop(reason: string): Promise<void> {
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
     const root = rootOf();
-    for (const item of peerAssignments.filter((brief) => brief.reports)) {
+    for (const item of peerAssignments.filter(reportsNow)) {
       const direction = peerDirections[item.id];
       const held = direction?.director === "user"
         ? ` The user had been directing it here since ${directionTime(direction.since)} and had not handed it back.`
@@ -2087,7 +2103,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   pi.on("before_agent_start", (event) => {
     if (side !== "peer") return;
     event.systemPromptOptions.sections.chief_of_staff_link = LINKED_SESSION_GUIDANCE;
-    if (peerAssignments.length > 0) event.systemPromptOptions.sections.chief_of_staff_assignment = assignmentGuidance(peerAssignments, peerDirections);
+    if (peerAssignments.length > 0) event.systemPromptOptions.sections.chief_of_staff_assignment = assignmentGuidance(peerAssignments.map((item) => ({ ...item, reports: reportsNow(item) })), peerDirections);
   });
 
   pi.on("agent_start", (_event, ctx) => {
