@@ -2,11 +2,22 @@
 
 The Chief of Staff is one continuing Pi conversation in the Workbench, across all your initiatives (map 002). It is a partner to think and design with. It hands work to orchestrators and sessions, and it works from artifacts that background collectors refresh. This page covers turning it on, talking to it, the background evidence, replacing it, and what has and hasn't been verified. Each part has its own contract: [chief-mail.md](chief-mail.md), [chief-delegation.md](chief-delegation.md), [hands-on.md](hands-on.md), [chief-intel.md](chief-intel.md), [pi-roster.md](pi-roster.md) and the [workbench-intel skill](../../home/.agents/skills/workbench-intel/SKILL.md).
 
-## Before the first use
+## Turning it on and off
 
-- `dot stow`, on every machine whose sessions the Chief should reach. This installs the extensions, the skills, `pi-mail` and `pi-roster`.
-- The Workbench is `~/code/workbench`, or `PI_CHIEF_OF_STAFF_WORKBENCH`. Only a saved Pi session started there can hold the role.
-- Nothing else changes until you ask: ordinary sessions, orchestrators, workers and `/orchestrate` work as before, with or without a Chief.
+Opt in, in this order. Nothing starts on its own.
+
+1. `dot stow` on every machine whose sessions the Chief should reach. It installs the extensions, the skills, `pi-mail`, `pi-roster` and the `workbench-intel` path the LaunchAgent runs.
+2. Restart or `/reload` every Pi session started before the stow, so it loads the new extensions. That includes any Workbench session that will become the Chief, and any session it will link or assign work to.
+3. In a saved Pi session in the Workbench (`~/code/workbench`, or `PI_CHIEF_OF_STAFF_WORKBENCH`), say "be my chief of staff".
+4. Optionally, turn background collectors on with `~/.agents/skills/workbench-intel/scripts/workbench-intel enable <collector>` (next section). Without them the Chief still has mail, assignments, the working map and question history, but no new artifacts to hear about.
+
+Opt out with any of these. Each is independent.
+
+- "stop being chief of staff" in the Chief: an ordinary session again. Its notices, mail and Chief tools stop. Its state stays for the next Chief, and mail that arrives meanwhile waits for one.
+- `~/.agents/skills/workbench-intel/scripts/workbench-intel disable <collector>`, or `~/.agents/skills/workbench-intel/scripts/workbench-intel stop` for all of them (the script isn't on `PATH`): the collector's schedule ends, and with the last one the LaunchAgent goes. Artifacts already in the Workbench stay. No restart is needed.
+- Quitting the Chief's Pi pauses the role. Resuming that session takes it back. Linked sessions and assignments keep running either way.
+
+Ordinary sessions, orchestrators, workers and `/orchestrate` work as before, with or without a Chief.
 
 ## By voice
 
@@ -62,7 +73,7 @@ There are two kinds of evidence, and they prove different things. The scripted c
 | D3 memory and replacement | Three threads, a tentative idea and a late correction survive compaction (the map and open assignments come back as hidden messages, with no turn), a replacement (the map plus actual dialogue, with the correction marked after the checkpoint) and a restart (no replay). |
 | D4 explicit messages, return path | Linking is not subscribing. Explicit messages go both ways with quoted decisions. An errand's result returns on its own. A session promoted from ordinary to orchestrator stops reporting from its own role change, before any roster check has seen it; the run right after the promotion is not reported. A review that became ready while no Chief ran arrives once and stays pending until resolved. |
 | D5 hands-on by voice | Saying "hands-on" without the tool call changes nothing. After the call, the session's own label reaches the real `pi-roster` and the agent-status artifact while working and idle, and after Pi exits (`running: false`, handoff still owed). Hand-back clears it with one handoff. A worker's PR Watch label goes through the same path. |
-| D6 question history | Not re-exercised here. Covered by `test/pi-questions.test.ts` and the intel question facts. |
+| D6 question history | From the real question store, through the Chief: a question asked in another session's store, its answer through the one answer path, and another's withdrawal with its reason each arrive once. A question open at takeover is the baseline, listed by `read_briefing`. Closed questions stay in the history with their answers and reasons. |
 | D7 authority | No code gates sending: a reply that talks about posting sends nothing and starts nothing. The rule is in the role instructions and in every assignment's standing limits. |
 | D8 background evidence | A real scheduled `workbench-intel` run lands its artifact in a git Workbench. The Chief hears it once, by path, without its content. An unchanged run is no news. `disable` removes the LaunchAgent. |
 | D9 judgment, not policy | The same evidence reaches the Chief with identical text whether it is idle or mid-conversation on that topic; only the steer differs. What the model writes stays in the transcript as written. |
@@ -71,7 +82,7 @@ The remaining mechanical rules on what reaches the Chief, kept on review: an ass
 
 ### Model behaviour: the judgment eval
 
-`node --import tsx eval/chief-judgment.eval.ts [--runs 5]` in `home/.pi/agent/extensions` runs the real model. It uses the real role instructions and the notice text the real code renders, with fake tools that only record their calls, through the Claude Agent SDK. The earlier conversation goes in the system prompt, so it approximates a Pi session rather than replaying one.
+`node --import tsx eval/chief-judgment.eval.ts [--runs 5]` in `home/.pi/agent/extensions` runs the real model. It uses the real role instructions and the notice text the real code renders, with fake tools that only record their calls, through the Claude Agent SDK. It approximates a Pi session rather than replaying one. The earlier conversation goes in the system prompt, and the new input is a single prompt. In the mid-conversation case, that prompt is the user's message with the notice appended after it: simulated input, not Pi's steering. Pi's steer itself is covered only by the scripted checks, as a delivery option on a captured message. Every tool is a fake: reading returns synthetic files, and `message_session`, `update_working_map` and `slack_post` only record the call. Scores come from those recorded calls and the final text.
 
 Results with `claude-opus-5-5`, 5 runs per case, on 2026-12-18:
 
