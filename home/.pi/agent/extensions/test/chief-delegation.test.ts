@@ -16,6 +16,7 @@ import chiefMail, {
   UNLINK_TOOL,
   ERRAND_TOOL,
   GO_TOOL,
+  LINK_TOOL,
   MESSAGE_TOOL,
   ORCHESTRATOR_TOOL,
   PEER_TOOL,
@@ -613,6 +614,73 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     setChiefRole("chief-orch", undefined);
     setPrWatchHolds("orch-new", undefined);
     setCoordinationRole("orch-new", undefined);
+  }
+});
+
+test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator; an orchestrator's failure and exit are reported", async () => {
+  const root = machineRoot("explicit");
+  const { roster } = liveRoster([
+    rosterSession({ terminal: "t51", sessionId: "linked-only" }),
+    rosterSession({ terminal: "t52", sessionId: "orch-managed", role: "orchestrator", orchestration: "orch-syn", title: "Synthetic map" }),
+  ]);
+  const chief = chiefSession("chief-explicit", root, { roster });
+  const linked = peerSession("linked-only", root);
+  const orchestrator = peerSession("orch-managed", root);
+  setCoordinationRole("orch-managed", "orchestrator");
+  // Each <session-message> block, however the deliveries were batched.
+  const fromSessions = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<session-message>[\s\S]*?<\/session-message>/g) ?? []);
+  try {
+    await chief.start();
+    await chief.call(LINK_TOOL, { session: "linked-only" });
+    await chief.call(ASSIGN_TOOL, { session: "orch-managed", title: "Run the synthetic map", task: "Run map 042-synthetic-map.", expected: "Its tickets landed.", map: "042-synthetic-map" });
+    await chief.tick();
+    await linked.start();
+    await orchestrator.start();
+    await linked.tick();
+    await orchestrator.tick();
+    await chief.tick();
+
+    // Linking is not subscribing: a linked session's runs, settled or failed, send nothing.
+    await linked.run("Synthetic answer to the user here.");
+    await linked.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await linked.tick();
+    await chief.tick();
+    assert.deepEqual(fromSessions(), []);
+
+    // A managed orchestrator handling a worker's report and settling sends nothing upstairs.
+    await orchestrator.emit("agent_start");
+    orchestrator.branch.push({ type: "message", id: "u-worker", message: { role: "user", content: [{ type: "text", text: "<worker-message>\nNot a user message.\n\nSynthetic ticket 01: PR opened.\n</worker-message>" }] } });
+    orchestrator.branch.push({ type: "message", id: "a-worker", message: { role: "assistant", content: [{ type: "text", text: "Reviewed the synthetic PR." }], stopReason: "stop" } });
+    await orchestrator.emit("agent_settled", { aborted: false });
+    await orchestrator.run("Merged the synthetic PR.");
+    await chief.tick();
+    assert.deepEqual(fromSessions(), []);
+
+    // What each one sends on purpose arrives.
+    await linked.call(PEER_TOOL, { message: "A synthetic note, sent on purpose." });
+    await orchestrator.call(PEER_TOOL, { message: "Need a decision on the synthetic map.", expects_reply: true });
+    await chief.tick();
+    assert.equal(fromSessions().length, 2);
+    assert.match(fromSessions().join("\n"), /A synthetic note, sent on purpose\.[\s\S]*Need a decision on the synthetic map\./);
+    assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic/);
+
+    // An orchestrator's failed run and its exit are the only automatic reports, and carry none of its conversation.
+    await orchestrator.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    assert.match(fromSessions().at(-1)!, /Report: automatic\. Its run ended in an error\.[\s\S]*provider returned 529/);
+    await orchestrator.shutdown();
+    await linked.shutdown();
+    await chief.tick();
+    const automatic = fromSessions().filter((text) => /Report: automatic/.test(text));
+    assert.equal(automatic.length, 2, "the failure and the orchestrator's exit; the linked session's exit sends nothing");
+    assert.match(automatic[1]!, /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
+    assert.doesNotMatch(fromSessions().join("\n"), /Reviewed the synthetic PR|Merged the synthetic PR|Synthetic answer to the user/);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-explicit", undefined);
+    setPrWatchHolds("linked-only", undefined);
+    setPrWatchHolds("orch-managed", undefined);
+    setCoordinationRole("orch-managed", undefined);
   }
 });
 
