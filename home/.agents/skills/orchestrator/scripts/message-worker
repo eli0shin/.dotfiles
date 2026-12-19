@@ -110,6 +110,23 @@ if len(repos) > 1:
 # A respawned worker leaves the old session's snapshot behind. The live worker
 # publishes a new revision on each start and settle, so the newest one wins.
 worker_session_id = max(workers)[1]
+
+# While the user is hands-on with the worker, they direct it, not you.
+direction_path = os.path.join(directory, "direction", f"{encode(worker_session_id)}.json")
+try:
+    with open(direction_path, encoding="utf-8") as handle:
+        direction = json.load(handle)
+except FileNotFoundError:
+    direction = None
+except (OSError, ValueError) as error:
+    raise SystemExit(f"cannot read who directs worker {ticket}: {error}")
+if isinstance(direction, dict) and direction.get("director") == "user":
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(direction.get("since", 0) / 1000))
+    print(f"The user is hands-on with worker {ticket}, directing it since {since}, so nothing was sent. "
+          f"It comes back with its handoff; if the user says here that they are done with it, run hands-on --end {ticket}.",
+          file=sys.stderr)
+    raise SystemExit(3)
+
 inbox = os.path.join(directory, "inbox", encode(worker_session_id))
 os.makedirs(inbox, mode=0o700, exist_ok=True)
 message_id = f"{time.time_ns():020d}-{uuid.uuid4().hex}"

@@ -29,6 +29,20 @@ RUN_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/(\d+)"
 NOW = datetime.now(timezone.utc)
 # Set by the hc-session-label Pi extension: herdr-core has no agent session.
 HC_SESSION_LABEL = "dotfiles.pi_session"
+# Set while Eli directs that session's work in place of its orchestrator or
+# the Chief of Staff (docs/agents/hands-on.md in the dotfiles).
+HANDS_ON_LABEL = "dotfiles.pi_hands_on"
+
+
+def hands_on_label(raw):
+    """{since_ms, from, ...} while Eli is hands-on there, else None."""
+    try:
+        value = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("since_ms"), int) or not value.get("from"):
+        return None
+    return value
 
 
 def run_json(*args):
@@ -130,6 +144,7 @@ def layout_agents():
             "agent": term.get("agent") or (detail.get("status") or {}).get("app"),
             "status": status,
             "session_file": labels.get(HC_SESSION_LABEL),
+            "hands_on": hands_on_label(labels.get(HANDS_ON_LABEL)),
         })
     return agents
 
@@ -420,6 +435,7 @@ def print_signals(rows):
             "herdr_status": agent["status"],
             "this_session": r["this"],
             "session_file": agent["session_file"],
+            "hands_on": agent["hands_on"],
             "role": r["role"],
             "watch_mode": state.get("mode"),
             "idle_minutes": minutes_since(session.get("last_activity_at")),

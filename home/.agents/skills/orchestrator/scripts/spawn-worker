@@ -2,6 +2,8 @@
 
 set -o pipefail
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit
+
 usage() {
   echo "Usage: spawn-worker [--repo <path>] [--model <name>] <ticket-name> [--context <text>]" >&2
   echo "       spawn-worker [--repo <path>] [--model <name>] --branch <branch-name> [--task <text>]" >&2
@@ -132,6 +134,23 @@ else
   exit 2
 fi
 
+# A worker the user is hands-on with is theirs until they hand it back:
+# restarting it would take it from them.
+# One that owes its handoff after its Pi exited is resumed in its own
+# session, which sends it; a new session never would.
+resume_session=""
+if [[ $orchestration_harness == pi ]]; then
+  resume_session=$("$script_dir/hands-on" --check "$branch")
+  check_status=$?
+  if [[ $check_status -eq 4 && -n $resume_session ]]; then
+    :
+  elif [[ $check_status -ne 0 ]]; then
+    exit "$check_status"
+  else
+    resume_session=""
+  fi
+fi
+
 # Resolve the worker's model: the eligible model --model names, else the default.
 model_id=""
 if [[ $orchestration_harness == opencode ]]; then
@@ -216,7 +235,14 @@ if len(ids) > 1:
 print(ids[0] if ids else "")
 ' "$worker_identity") || exit
 
-if [[ -n $ticket ]]; then
+if [[ -n $resume_session ]]; then
+  # The worker's own session keeps its ticket and role. Its PR Watch asks it
+  # for the owed handoff, so this launch sends no message of its own.
+  prompt=""
+  if [[ -n $text ]]; then
+    echo "spawn-worker: resuming worker $branch in its own session to send its owed handoff; the context is not sent" >&2
+  fi
+elif [[ -n $ticket ]]; then
   printf -v prompt '%s \n\nTicket: %s\nWorker identity: %s\nPR base: %s' \
     '/skill:ticket-worker' "$ticket" "$worker_identity" "$landing_branch"
   if [[ -n $text ]]; then
@@ -239,7 +265,9 @@ if ! {
   else
     printf '%s\n' "unset ${role_variables[*]}"
     printf 'export PI_PARENT_ORCHESTRATION_SESSION_ID=%q\n' "$orchestration_session_id"
-    if [[ -n $model_id ]]; then
+    if [[ -n $resume_session ]]; then
+      printf 'exec pi --session %q%s\n' "$resume_session" "${model_id:+ --model $(printf %q "$model_id")}"
+    elif [[ -n $model_id ]]; then
       printf 'exec pi --model %q %q\n' "$model_id" "$prompt"
     else
       printf 'exec pi %q\n' "$prompt"

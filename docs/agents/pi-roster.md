@@ -30,7 +30,7 @@ pi-roster --timeout 5     # seconds to wait for each hc reply (default 10)
   ],
   "sessions": [ /* one per live Pi terminal, below */ ],
   "orchestrations": { "<orchestration id>": { "orchestrator": "<session id field>" | null, "candidates": ["…"], "workers": ["…"] } },
-  "unconfirmed": [ { "id", "terminal", "machine", "session_file", "reason" } ]
+  "unconfirmed": [ { "id", "terminal", "machine", "session_file", "hands_on", "reason" } ]
 }
 ```
 
@@ -51,16 +51,18 @@ A session:
 | `place` | `{ workspace, tab }`, Horde's names for display, or `null` when the terminal is in no tab or its machine's layout was unreadable. |
 | `route` | `{ terminal, space_id, tab_id, pane_id }`, the way back to the right tab. |
 | `prs`, `sha`, `paused`, `questions` | From the label: watched PRs (`owner/repo#N`), a SHA watch, paused delivery, and open `ask_user` questions (`{ id, question, asked_ms, store }`). |
+| `hands_on` | `{ since_ms, from, orchestration, assignments }` while the user directs work there in place of its agent (docs/agents/hands-on.md): since when, the agent the user took it from and it goes back to (`orchestrator` or `chief-of-staff`), the worker's orchestration, or the Chief's assignment IDs. `null` otherwise. From the `dotfiles.pi_hands_on` label. |
 | `warnings` | Why a field is missing or doubtful (sentences, listed below). |
 
 ## Rules for consumers
 
 - **Identity.** Key sessions by `id` or `session.key`. Tab titles, workspace names and `title` are display text: they change, repeat across machines, and are renamed by `auto-session-name`.
 - **Absence.** A machine with `sessions_known: false` (`connecting`, `needs_login`, `unreachable`) has unknown sessions, not zero sessions. When `complete` is false, a session missing from this roster may still be running. Keep the last known state and mark it stale instead of concluding it ended.
-- **Stale labels.** Pi's labels outlive it: `hc-pi-resume.fish` never clears `dotfiles.pi_session`. A terminal with Pi labels but no Pi status lands in `unconfirmed`, not `sessions`. Treat those as not running.
+- **Stale labels.** Pi's labels outlive it: `hc-pi-resume.fish` never clears `dotfiles.pi_session`. A terminal with Pi labels but no Pi status lands in `unconfirmed`, not `sessions`. Treat those as not running. An `unconfirmed` row with `hands_on` is evidence of a handoff the user may have forgotten, not of a live session.
 - **Warnings** a consumer may see:
   - `session unknown: …`: the Pi started before `hc-session-label` loaded. Role and status still hold; `/reload` in it fixes this.
   - `unreadable dotfiles.pi_pr_watch label`: the role is `unknown`.
+  - `unreadable dotfiles.pi_hands_on label`: `hands_on` is `null`.
   - `<role> label without an orchestration`
   - `its orchestrator is not running on any reachable machine`
   - `several terminals label this orchestration as orchestrator; one is on standby` (on each candidate), and `several terminals label its orchestration as orchestrator; one is on standby` (on its workers). A resumed copy of an orchestrator publishes the same label as the holder, and the label does not say which one holds the role. The roster links neither: `orchestrator` is `null`, the candidates have no `workers`, and `orchestrations[…].candidates` lists both.

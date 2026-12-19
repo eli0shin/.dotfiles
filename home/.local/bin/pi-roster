@@ -8,8 +8,10 @@ One `hc connect` session makes every read: this core's identity, one
 terminal list (every connected machine's terminals with their labels), and
 each connected machine's Horde layout. No transcript, PR, or per-terminal
 read. Pi's own terminal labels give the rest: `dotfiles.pi_session` (its
-session file, from hc-session-label.ts) and `dotfiles.pi_pr_watch` (role,
-orchestration, PRs, and open questions, from pr-watch.ts).
+session file, from hc-session-label.ts), `dotfiles.pi_pr_watch` (role,
+orchestration, PRs, and open questions, from pr-watch.ts) and
+`dotfiles.pi_hands_on` (work the user directs there in place of its agent,
+from hands-on/label.ts).
 
 When no core is running it reads nothing, because hc would start one.
 docs/agents/pi-roster.md documents the output.
@@ -29,6 +31,8 @@ VERSION = 1
 LAYOUT_DOC = "herdr-app"
 SESSION_LABEL = "dotfiles.pi_session"
 WATCH_LABEL = "dotfiles.pi_pr_watch"
+HANDS_ON_LABEL = "dotfiles.pi_hands_on"
+FROM_DIRECTORS = ("orchestrator", "chief-of-staff")
 SEEN_LABEL = "herdr.seen"
 COMPACTING = "Compacting context"
 # Pi names session files <timestamp>_<session id>.jsonl.
@@ -188,6 +192,28 @@ def watch_label(raw):
     return value, None
 
 
+def hands_on_label(raw):
+    """The work the user directs in that terminal, or None. A label that
+    can't be read is None with a warning."""
+    if not raw:
+        return None, None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        value = None
+    since = value.get("since_ms") if isinstance(value, dict) else None
+    if (not isinstance(value, dict) or not isinstance(since, int) or isinstance(since, bool)
+            or value.get("from") not in FROM_DIRECTORS):
+        return None, f"unreadable {HANDS_ON_LABEL} label"
+    orchestration = value.get("orchestration")
+    return {
+        "since_ms": since,
+        "from": value["from"],
+        "orchestration": orchestration if isinstance(orchestration, str) else None,
+        "assignments": [a for a in value.get("assignments") or [] if isinstance(a, str)],
+    }, None
+
+
 def session_entry(term, machine, place, this_terminal):
     address = term["address"]
     labels = term.get("labels") or {}
@@ -221,6 +247,9 @@ def session_entry(term, machine, place, this_terminal):
     elif not place:
         warnings.append("not shown in a Horde tab")
     questions = [q for q in watch.get("questions") or [] if isinstance(q, dict)]
+    hands_on, problem = hands_on_label(labels.get(HANDS_ON_LABEL))
+    if problem:
+        warnings.append(problem)
     return {
         "id": f"{machine['id']}/{local_address}",
         "session": {
@@ -258,6 +287,7 @@ def session_entry(term, machine, place, this_terminal):
         },
         "prs": [r for r in watch.get("refs") or [] if isinstance(r, str)],
         "sha": watch.get("sha") if isinstance(watch.get("sha"), str) else None,
+        "hands_on": hands_on,
         "paused": watch.get("paused") is True,
         "questions": [{k: q.get(k) for k in ("id", "question", "asked_ms", "store")} for q in questions],
         "warnings": warnings,
@@ -357,14 +387,17 @@ def roster(timeout):
         labels = term.get("labels") or {}
         if (term.get("status") or {}).get("app") == "pi":
             out["sessions"].append(session_entry(term, machine, placed.get(term["address"]), this_terminal))
-        elif labels.get(SESSION_LABEL) or labels.get(WATCH_LABEL):
-            # Pi's labels outlive it: the shell keeps them after Pi exits.
+        elif labels.get(SESSION_LABEL) or labels.get(WATCH_LABEL) or labels.get(HANDS_ON_LABEL):
+            # Pi's labels outlive it: the shell keeps them after Pi exits. A
+            # hands_on here is a handoff the user may have forgotten, not a
+            # live session.
             local_address = term["address"].split("/", 1)[-1]
             out["unconfirmed"].append({
                 "id": f"{machine['id']}/{local_address}",
                 "terminal": term["address"],
                 "machine": {"name": machine["name"], "id": machine["id"], "local": machine["local"]},
                 "session_file": labels.get(SESSION_LABEL) or None,
+                "hands_on": hands_on_label(labels.get(HANDS_ON_LABEL))[0],
                 "reason": "Pi labels, but no Pi status: Pi has exited, or runs without status reports",
             })
 

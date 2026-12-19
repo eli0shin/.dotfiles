@@ -37,6 +37,14 @@ printf '%s\n' "<message>" | ~/.agents/skills/orchestrator/scripts/message-worker
 
 Pass `--repo <path>` before the ticket name when workers in different repos share a branch name. The worker receives the message as steering once its in-progress tool calls finish, or as a new turn if it is idle. For feedback that is already on the PR, refer to the comment or review by ID or URL and add only the context the worker needs. Do not copy the feedback into a new PR comment.
 
+## Hands-on
+
+The user may take a worker over to direct it themselves, and later hand it back. Only their words change who directs it; a question about a worker is not a takeover.
+
+- When the user tells you they are taking a worker over, run `~/.agents/skills/orchestrator/scripts/hands-on <ticket-name>`, then tell them where its tab is. When they tell you they are done with it, run `hands-on --end <ticket-name>`. A worker the user takes over in its own session records it there; either way your prompt lists the workers the user directs.
+- Leave such a worker to the user until its handoff arrives as a `<worker-message>`. Its PR updates and reports wait, and arrive with the handoff. `message-worker` and `spawn-worker` refuse it. Merging its PR, merging a PR stacked above it, and cleaning it up are blocked. Merge the ready PRs beneath it as usual. Then carry on from the handoff.
+- If a worker you handed back with `hands-on --end` has stopped without sending its handoff, run `spawn-worker <ticket-name>`: it resumes that worker's own session, which sends the handoff.
+
 ## Judge worker reports
 
 A `<worker-message>` carries a worker's `ask_orchestrator` request, its reply to your message, or the final reply of every run it ends. A stop message may predate your reply to the worker's last request; check what you have already sent before resending. Be skeptical: check each claim, finding, and proposal against the map, the ticket, and the user's decisions, and answer from those sources whatever they already settle. Raise the rest to the user with `ask_user`: a decision only they can make, a declined review finding that passes the scope test in Act on the review, work the worker left undone. Never settle a user decision yourself, and never let one drop.

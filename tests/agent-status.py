@@ -38,7 +38,7 @@ case "$1 $2" in
   "get t3") printf '{"cwd":"/w","foreground":{"cwd":"/w/sub"},"turn":2,"labels":{"herdr.seen":"1","dotfiles.pi_session":"%s"}}\\n' "$SESSION" ;;
   "get t4") echo '{"cwd":"/w"}' ;;
   "get t6") echo '{"cwd":"/w","turn":4,"labels":{"herdr.seen":"4"}}' ;;
-  "get t7") printf '{"cwd":"%s"}\\n' "$CHECKOUT/sub" ;;
+  "get t7") printf '{"cwd":"%s","labels":{"dotfiles.pi_hands_on":%s}}\\n' "$CHECKOUT/sub" "$HANDS_ON" ;;
   *) exit 1 ;;
 esac
 """
@@ -65,6 +65,7 @@ class AgentStatusTests(unittest.TestCase):
         self.env = {
             "PATH": f"{root / 'bin'}:/usr/bin:/bin", "HOME": str(root), "CALLS": str(self.calls),
             "SESSION": str(self.session), "CHECKOUT": str(self.checkout), "HC_TERMINAL_ID": "t9",
+            "HANDS_ON": json.dumps(json.dumps({"since_ms": 1500, "from": "orchestrator"})),
         }
 
     def tearDown(self):
@@ -97,6 +98,11 @@ class AgentStatusTests(unittest.TestCase):
         self.assertNotIn("t4", [a["terminal"] for a in (unseen, seen, unnamed)])
         # An unnamed tab is called by its place; a done turn Eli has seen is idle.
         self.assertEqual((seen["tab"], seen["agent"], seen["herdr_status"]), ("2", "claude", "idle"))
+
+    def test_a_session_eli_is_hands_on_with_says_since_when_and_whom_it_returns_to(self):
+        unseen, _, unnamed = self.signals()
+        self.assertEqual(unnamed["hands_on"], {"since_ms": 1500, "from": "orchestrator"})
+        self.assertIsNone(unseen["hands_on"])
 
     def test_an_unnamed_space_is_named_after_its_first_terminals_checkout(self):
         unnamed = self.signals()[2]

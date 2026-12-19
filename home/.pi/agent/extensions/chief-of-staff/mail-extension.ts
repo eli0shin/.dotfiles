@@ -24,11 +24,13 @@ import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
 import { HARNESS_WRAPPER } from "../orchestrator.ts";
 import { pendingQuotaWait } from "../usage-limit-resume/state.ts";
+import { handsOnLabelPublisher, type HandsOnLabel } from "../hands-on/label.ts";
 import {
   addEvent,
   allAssignments,
   applyAbsence,
   applyDelivery,
+  applyDirectionMessage,
   applyOwnerMessage,
   assignmentText,
   brief,
@@ -51,6 +53,15 @@ import {
   type AssignmentEvent,
 } from "./assignments.ts";
 import { hcTransport, runCourier, type MailMachine, type MailTransport } from "./courier.ts";
+import {
+  heldByUser,
+  newer,
+  nextSince,
+  readDirections,
+  time as directionTime,
+  writeDirections,
+  type AssignmentDirection,
+} from "./direction.ts";
 import { hcLauncher, hordeFocus, type Focus, type LaunchMachine, type Launcher } from "./launch.ts";
 import {
   MAX_MAIL_TEXT,
@@ -74,6 +85,7 @@ import {
   readSessionAssignments,
   readSessionLink,
   sessionHolderPath,
+  sessionMailDirectory,
   sessionMailHistory,
   unlinkPeer,
   writeChiefMailState,
@@ -105,9 +117,14 @@ export const ASSIGNMENTS_TOOL = "list_assignments";
 export const RESOLVE_TOOL = "resolve_assignment";
 export const RESUME_TOOL = "resume_assignment";
 export const GO_TOOL = "go_to_assignment";
-export const ASSIGNMENT_TOOLS = [ERRAND_TOOL, ORCHESTRATOR_TOOL, ASSIGN_TOOL, ASSIGNMENTS_TOOL, RESOLVE_TOOL, RESUME_TOOL, GO_TOOL];
+// Who directs an assignment: the Chief records what the user says in its
+// conversation, the owner what the user says in its own (D5).
+export const SET_DIRECTION_TOOL = "set_assignment_direction";
+export const DIRECTION_TOOL = "assignment_direction";
+export const ASSIGNMENT_TOOLS = [ERRAND_TOOL, ORCHESTRATOR_TOOL, ASSIGN_TOOL, ASSIGNMENTS_TOOL, RESOLVE_TOOL, RESUME_TOOL, GO_TOOL, SET_DIRECTION_TOOL];
 const CHIEF_TOOLS = [LIST_TOOL, LINK_TOOL, UNLINK_TOOL, MESSAGE_TOOL, HISTORY_TOOL, ...ASSIGNMENT_TOOLS];
-const MAIL_TOOLS = [...CHIEF_TOOLS, PEER_TOOL];
+const PEER_TOOLS = [PEER_TOOL, DIRECTION_TOOL];
+const MAIL_TOOLS = [...CHIEF_TOOLS, ...PEER_TOOLS];
 const STATUS_KEY = "chief-mail";
 const TICK_MS = 5_000;
 // Another machine is asked this often, and on the next tick when the Chief
@@ -125,19 +142,45 @@ export const LINKED_SESSION_GUIDANCE = `This session is linked to the user's Chi
 
 // A linked session that owns assignments learns what they are, their limits
 // and how its results get back, on every turn until each is resolved.
-export function assignmentGuidance(assignments: AssignmentBrief[]): string {
+export function assignmentGuidance(assignments: AssignmentBrief[], directions: Record<string, AssignmentDirection> = {}): string {
   const items = assignments.map((item) => {
     const lines = [`### Assignment ${item.id}: ${item.title}`, `Expected result: ${item.expected}`];
     if (item.destination) lines.push(`Deliver it to: ${item.destination}`);
     lines.push("Limits:", ...item.limits.map((limit) => `- ${limit}`));
     if (item.authorized) lines.push("Authorized by the user; go ahead without asking again:", ...item.authorized.map((action) => `- ${action}`));
     if (item.handsOn) lines.push(HANDS_ON);
-    lines.push(item.reports
-      ? "Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own, so end it with the result or what blocks you. Turns the user starts by typing here stay between you and the user."
-      : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your routine turns are not sent.`);
+    const direction = directions[item.id];
+    if (direction?.director === "user") {
+      lines.push(`Direction: the user took this assignment over at ${directionTime(direction.since)}, ${direction.by === "session" ? "in this conversation" : "in the Chief's conversation"}, and directs it here; they decide. The Chief's messages about it wait and your runs on it are not reported. When the user hands it back ("report to the Chief of Staff again"), call ${DIRECTION_TOOL} with user_directs false and your handoff. A question, a pause or time passing does not hand it back.`);
+    } else if (direction?.handoffOwed) {
+      lines.push(handBackNotice(item.id, direction));
+    } else {
+      lines.push(item.reports
+        ? "Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own, so end it with the result or what blocks you. Turns the user starts by typing here stay between you and the user."
+        : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your routine turns are not sent.`);
+    }
     return lines.join("\n");
   });
-  return `This session owns work the user's Chief of Staff handed it. Its <chief-of-staff-message> blocks carry the task. The limits hold for everything you do on it and for anything you hand on to another agent. When you need a decision, ask the Chief with ${PEER_TOOL} and expects_reply; when the user is talking with you here, they decide.\n\n${items.join("\n\n")}`;
+  return `This session owns work the user's Chief of Staff handed it. Its <chief-of-staff-message> blocks carry the task. The limits hold for everything you do on it and for anything you hand on to another agent. When you need a decision, ask the Chief with ${PEER_TOOL} and expects_reply; when the user is talking with you here, they decide. When the user says here that they are taking an assignment over themselves ("hold on, let's go hands-on for a minute"), record it with ${DIRECTION_TOOL}; a question from them is not taking it over.\n\n${items.join("\n\n")}`;
+}
+
+// The user handed an assignment back in the Chief's conversation; the
+// session owes one handoff.
+export function handBackNotice(id: string, direction: AssignmentDirection): string {
+  return `Direction: the user handed assignment ${id} back to the Chief of Staff at ${directionTime(direction.since)}, in the Chief's conversation. Send your handoff now: call ${DIRECTION_TOOL} with user_directs false and one message saying what changed while the user directed it, what they decided (in their words), where it stands and what comes next. The Chief's messages about it wait until it is sent.`;
+}
+
+// What the session's conversation hears when the user changed who directs
+// one of its assignments in the Chief's conversation.
+export function directionNoticeBlock(id: string, direction: AssignmentDirection): string {
+  const text = direction.director === "user"
+    ? `The user took assignment ${id} over at ${directionTime(direction.since)}, in the Chief's conversation: they direct it now, here. The Chief's messages about it wait and your runs on it are not reported until the user hands it back. Then call ${DIRECTION_TOOL} with user_directs false and your handoff.`
+    : handBackNotice(id, direction).replace(/^Direction: /, "");
+  return `<chief-of-staff-message>\nNot a user message: the harness recorded who directs one of your assignments, as the user told the Chief of Staff.\n\nAssignment: ${id}\nReply requested: no.\n\n${text}\n</chief-of-staff-message>\n${directionMarker(id, direction.since)}`;
+}
+
+function directionMarker(id: string, since: number): string {
+  return `<!-- chief-direction:${id}/${since} -->`;
 }
 
 // The parts of a pi-roster session this file reads (docs/agents/pi-roster.md).
@@ -200,13 +243,14 @@ function marker(id: string): string {
 }
 
 const MARKER = /<!-- chief-mail:(\d{20}-[0-9a-f]{32}) -->/g;
+const DIRECTION_MARKER = /<!-- chief-direction:(a\d+\/\d+) -->/g;
 
 function noticeMarker(key: string): string {
   return `<!-- chief-assignment:${key} -->`;
 }
 
 const NOTICE_MARKER = /<!-- chief-assignment:(a\d+\/e\d+) -->/g;
-const ANY_MARKER = /<!-- chief-(?:mail|assignment):[^ ]+ -->/g;
+const ANY_MARKER = /<!-- chief-(?:mail|assignment|direction):[^ ]+ -->/g;
 const ASSIGNMENT_LINE = /^Assignment: (a\d+)\b/gm;
 
 function time(ms: number): string {
@@ -249,6 +293,13 @@ function assignmentLines(record: MailRecord, context: AssignmentContext): string
   else if (record.report === "failed") lines.push("Report: automatic. Its run ended in an error.");
   else if (record.report === "stopped") lines.push("Report: automatic. Its Pi exited.");
   if (context.late) lines.push(`Late: this arrived after ${context.late}.`);
+  if (record.director === "user") {
+    lines.push(`Direction: the user took it over in that session at ${time(record.createdAt)} and directs it there. Until they hand it back, ${MESSAGE_TOOL} about it is refused and its runs are not reported; it comes back with one handoff.`);
+  } else if (record.director === "chief-of-staff") {
+    lines.push("Direction: the user handed it back to you in that session. This message is its handoff: what changed while the user directed it, and where it stands.");
+  } else if (assignment.direction?.director === "user") {
+    lines.push(`Direction: the user directs it in that session, since ${time(assignment.direction.since)}.`);
+  }
   if (assignment.status === "review") {
     lines.push(`Hands-on: the user reviews it before it is final. It stays open until they have acted on it; ${GO_TOOL} gives the place to send them, and ${RESOLVE_TOOL} records the outcome.`);
   }
@@ -364,7 +415,14 @@ export function openAssignmentsSection(assignments: Assignment[], state: ChiefMa
   const open = assignments.filter((assignment) => isOpen(assignment.status));
   if (open.length === 0) return "";
   return openSection(`Open assignments (${ASSIGNMENTS_TOOL} shows each one; a delivered message does not resolve one)`,
-    open.map((assignment) => `- ${assignment.id} · ${kindWords(assignment.kind)} · "${assignment.title}" · ${assignment.status} · ${placeOf(assignment, state.links[assignment.owner.key])}\n  expected: ${firstLine(assignment.expected, 200)}`));
+    open.map((assignment) => `- ${assignment.id} · ${kindWords(assignment.kind)} · "${assignment.title}" · ${assignment.status}${directionWords(assignment)} · ${placeOf(assignment, state.links[assignment.owner.key])}\n  expected: ${firstLine(assignment.expected, 200)}`));
+}
+
+function directionWords(assignment: Assignment): string {
+  const direction = assignment.direction;
+  if (direction?.director === "user") return ` · the user directs it since ${time(direction.since)}`;
+  if (direction?.handoffOwed) return ` · handed back at ${time(direction.since)}, handoff not yet in`;
+  return "";
 }
 
 function historyLine(item: MailHistoryItem, state: ChiefMailState): string {
@@ -445,6 +503,15 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   let lastError: string | undefined;
   // A linked session's open assignments, as its machine last had them.
   let peerAssignments: AssignmentBrief[] = [];
+  // Who directs each of them, as this session's own record has it (D5).
+  let peerDirections: Record<string, AssignmentDirection> = {};
+  // The run that handed an assignment back sent its handoff; its reply is
+  // not reported as well.
+  let handedBackThisRun = false;
+  const handsOnLabel = handsOnLabelPublisher();
+  let labelTerminal: string | undefined;
+  // Set once this process has labelled the terminal, so it also clears it.
+  let labelled = false;
   // Where the branch stood when the current run started: a report is about
   // what the run wrote after it.
   let runStart = 0;
@@ -494,7 +561,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   }
 
   function syncTools(): void {
-    const visible = side === "chief" ? CHIEF_TOOLS : side === "peer" ? [PEER_TOOL] : [];
+    const visible = side === "chief" ? CHIEF_TOOLS : side === "peer" ? (peerAssignments.length > 0 ? PEER_TOOLS : [PEER_TOOL]) : [];
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !MAIL_TOOLS.includes(name)), ...visible];
     if (MAIL_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
@@ -547,7 +614,77 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     peerLink = linked;
     peerAssignments = await readSessionAssignments(root, sessionId);
+    await syncDirections(ctx);
     return "peer";
+  }
+
+  // Takes up what the user told the Chief about who directs this session's
+  // assignments, newer than this session's own record, and tells the
+  // conversation once (by its marker). Reading this session's record fails
+  // closed: the last known directions stand.
+  async function syncDirections(ctx: ExtensionContext): Promise<void> {
+    if (!sessionId) return;
+    const directory = sessionMailDirectory(rootOf(), sessionId);
+    let local: Record<string, AssignmentDirection>;
+    try {
+      local = await readDirections(directory);
+    } catch (error) {
+      lastError = `Could not read who directs this session's assignments: ${message(error)}`;
+      return;
+    }
+    const notices: Array<{ id: string; block: string }> = [];
+    let changed = false;
+    for (const item of peerAssignments) {
+      const fromChief = item.direction;
+      if (!fromChief || !newer(fromChief, local[item.id])) continue;
+      local[item.id] = { ...fromChief };
+      changed = true;
+      if (fromChief.by === "chief-of-staff" && heldByUser(fromChief)) {
+        notices.push({ id: `direction:${item.id}/${fromChief.since}`, block: directionNoticeBlock(item.id, fromChief) });
+      }
+    }
+    if (changed) await writeDirections(directory, local);
+    peerDirections = local;
+    if (notices.length === 0) return;
+    const seen = entryMarkers(ctx);
+    send(ctx, notices.filter((notice) => !seen.has(notice.id)), "chief-of-staff-message");
+  }
+
+  // The direction notices already in this session's branch.
+  function entryMarkers(ctx: ExtensionContext): Set<string> {
+    const found = new Set<string>();
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type !== "custom_message" || entry.customType !== MAIL_MESSAGE_TYPE) continue;
+      for (const match of entryText(entry.content).matchAll(DIRECTION_MARKER)) found.add(`direction:${match[1]}`);
+    }
+    return found;
+  }
+
+  // An assignment the user directs, or handed back without its handoff yet.
+  function userHolds(id: string | undefined): boolean {
+    return Boolean(id) && heldByUser(peerDirections[id!]) && peerAssignments.some((item) => item.id === id);
+  }
+
+  // The Chief's message waits: it is about an assignment the user holds, or
+  // names none and every assignment the session owns is held.
+  function heldFromChief(envelope: Envelope): boolean {
+    if (envelope.assignment) return userHolds(envelope.assignment);
+    return peerAssignments.length > 0 && peerAssignments.every((item) => userHolds(item.id));
+  }
+
+  function handsOnLabelOf(): HandsOnLabel | undefined {
+    const held = peerAssignments.filter((item) => peerDirections[item.id]?.director === "user");
+    if (side !== "peer" || held.length === 0) return undefined;
+    const since = Math.min(...held.map((item) => peerDirections[item.id]!.handsOnSince ?? peerDirections[item.id]!.since));
+    return { since_ms: since, from: "chief-of-staff", assignments: held.map((item) => item.id) };
+  }
+
+  function publishHandsOnLabel(): void {
+    if (disposed || !labelTerminal) return;
+    const label = handsOnLabelOf();
+    if (!label && !labelled && side !== "peer") return;
+    labelled = true;
+    void handsOnLabel.publish(labelTerminal, label);
   }
 
   // Messages of a link that ended: delivered if the transcript on disk has
@@ -614,7 +751,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
 
   // Sends the blocks not already on their way: steering a running turn,
   // starting one when idle, and waiting while Pi compacts.
-  function send(ctx: ExtensionContext, items: Array<{ id: string; block: string }>, label: string): void {
+  // A quiet send starts no turn: an idle session takes it in with its next one.
+  function send(ctx: ExtensionContext, items: Array<{ id: string; block: string }>, label: string, options: { quiet?: boolean } = {}): void {
     const fresh = items.filter((item) => !sent.has(item.id));
     if (fresh.length === 0) return;
     const running = agentRunning && !ctx.isIdle();
@@ -625,7 +763,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     try {
       pi.sendMessage(
         { customType: MAIL_MESSAGE_TYPE, content, display: true, details: { label, ids: fresh.map((item) => item.id) } },
-        running ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: true },
+        running ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: !options.quiet },
       );
     } catch (error) {
       lastError = message(error);
@@ -651,12 +789,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // Messages from sessions not yet in the Chief's conversation, each applied
   // to its assignment first (once, by message ID), so the block says where
   // the assignment stands now.
-  async function chiefMailItems(ctx: ExtensionContext, confirmed: Set<string>): Promise<{ items: Array<{ id: string; block: string }>; senders: string[] }> {
+  async function chiefMailItems(ctx: ExtensionContext, confirmed: Set<string>): Promise<{ items: Array<{ id: string; block: string; quiet?: true }>; senders: string[] }> {
     const root = rootOf();
     const state = await readChiefMailState(root);
     if (state.inbound.length === 0) return { items: [], senders: [] };
     let changed = false;
-    const items: Array<{ id: string; block: string }> = [];
+    let directed = false;
+    const items: Array<{ id: string; block: string; quiet?: true }> = [];
     const senders = new Set<string>();
     for (const id of [...state.inbound]) {
       if (confirmed.has(id)) {
@@ -676,12 +815,24 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const assignment = await assignmentOf(root, record, original);
       let context: AssignmentContext | undefined;
       if (assignment) {
-        if (applyOwnerMessage(assignment, record).changed) await writeAssignment(root, assignment);
+        if (record.director) {
+          // Who directs it changed in that session; its briefs carry the change.
+          if (applyDirectionMessage(assignment, record)) {
+            await writeAssignment(root, assignment);
+            directed = true;
+          }
+        } else if (applyOwnerMessage(assignment, record).changed) await writeAssignment(root, assignment);
         const late = assignment.events.find((event) => event.messageId === record.id)?.late;
         context = { assignment, ...(late ? { late } : {}) };
       }
       senders.add(link?.label.title ?? link?.label.ticket ?? link?.label.role ?? "session");
-      items.push({ id, block: chiefMessageBlock(record, link, original, context) });
+      // The user taking work over there is news for the Chief's next turn,
+      // not a reason to start one.
+      items.push({ id, block: chiefMessageBlock(record, link, original, context), ...(record.director === "user" ? { quiet: true as const } : {}) });
+    }
+    if (directed) {
+      await refreshBriefs(root, state);
+      changed = true;
     }
     if (changed) await writeChiefMailState(root, state);
     return { items, senders: [...senders] };
@@ -720,7 +871,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       ...(mail.items.length > 0 ? [`session-message · ${mail.senders.join(", ")}`] : []),
       ...(notices.length > 0 ? ["assignment-notice"] : []),
     ];
-    send(ctx, [...mail.items, ...notices], labels.join(" · "));
+    const quiet = mail.items.filter((item) => item.quiet);
+    const loud = mail.items.filter((item) => !item.quiet);
+    if (loud.length > 0 || notices.length > 0) send(ctx, [...loud, ...notices], labels.join(" · "));
+    if (quiet.length > 0) send(ctx, quiet, `session-message · ${mail.senders.join(", ")}`, { quiet: true });
   }
 
   // The Chief's messages carrying an assignment that reached its owner, or
@@ -813,6 +967,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       // /orchestrate as its first input, after this extension starts.
       const owned = envelope.assignment ? peerAssignments.find((item) => item.id === envelope.assignment) : undefined;
       if (owned?.kind === "orchestrator" && coordinationRole(sessionId) !== "orchestrator") continue;
+      // The user directs that work here: the Chief's message waits on this
+      // machine until they hand it back.
+      if (heldFromChief(envelope)) continue;
       if (envelope.replyTo) history ??= await sessionMailHistory(root, sessionId);
       const original = envelope.replyTo ? history?.find((item) => item.id === envelope.replyTo) : undefined;
       items.push({ id: envelope.id, block: peerMessageBlock(envelope, original) });
@@ -857,8 +1014,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         // not taken for unread; the Chief's side is a different mailbox.
         if (resolved === "chief" || side === "chief") sent.clear();
         side = resolved;
-        syncTools();
       }
+      // The direction tool comes and goes with the assignments.
+      syncTools();
+      publishHandsOnLabel();
       const ctx = currentCtx;
       if (!ctx) return;
       if (side === "chief") {
@@ -1040,6 +1199,26 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return assignment && assignment.owner.key === key && isOpen(assignment.status) ? assignment : undefined;
   }
 
+  function userDirectsWords(assignments: Assignment[]): string {
+    return assignments.map((assignment) => `The user directs ${assignment.id} ("${assignment.title}") in its session, since ${time(assignment.direction!.since)}`).join("; ");
+  }
+
+  // The user directs that work in its session: what the Chief would send
+  // about it competes with them. A message naming no assignment is about
+  // the session's work as a whole, held only when the user directs all of it.
+  async function refuseWhileUserDirects(root: string, key: string, assignment: Assignment | undefined): Promise<void> {
+    if (assignment) {
+      if (assignment.direction?.director === "user") {
+        throw new Error(`${userDirectsWords([assignment])}, so nothing was sent. It comes back to you with a handoff; until then, bring what you have to the user here.`);
+      }
+      return;
+    }
+    const owned = (await openAssignments(root)).filter((item) => item.owner.key === key);
+    if (owned.length > 0 && owned.every((item) => item.direction?.director === "user")) {
+      throw new Error(`${userDirectsWords(owned)}, so nothing was sent. It comes back to you with a handoff; until then, bring what you have to the user here.`);
+    }
+  }
+
   function requireChief(): void {
     if (side !== "chief" || chiefRole(sessionId) !== "held") throw new Error("Only the Chief of Staff holding its role sends and links session mail");
   }
@@ -1082,6 +1261,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const target = await resolveLinked(params.session.trim());
       const root = rootOf();
       const text = await serialized(async () => {
+        const held = (await openAssignments(root)).filter((assignment) => assignment.owner.key === target.key && assignment.direction?.director === "user");
+        if (held.length > 0) throw new Error(`${userDirectsWords(held)}, so the session stays linked until they hand it back.`);
         const state = await readChiefMailState(root);
         const link = await unlinkPeer(root, state, target.key);
         await writeChiefMailState(root, state);
@@ -1111,6 +1292,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         const seen = inBranch(ctx);
         const input = inputOf(params);
         const assignment = await followUpOf(root, target.key, params.assignment, input.replyTo);
+        await refuseWhileUserDirects(root, target.key, assignment);
         const { record, duplicateOf } = await queueToSession(root, state, target.key, { ...input, ...(assignment ? { assignment: assignment.id } : {}) }, Date.now(), (id) => seen.has(id));
         if (duplicateOf) {
           return `Message ${record.id} with the same words is still on its way to ${describePeer(target)} and has not reached it, so this one was not queued again. Once it is delivered, the same words send a new message.`;
@@ -1419,6 +1601,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const state = await readChiefMailState(root);
       const assignment = await readAssignment(root, params.assignment.trim());
       if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
+      if (assignment.direction?.director === "user") {
+        throw new Error(`${userDirectsWords([assignment])}, so it is not resolved behind them. When the user says they are done with it, ${SET_DIRECTION_TOOL} hands it back; resolve it after its handoff.`);
+      }
       resolveAssignment(assignment, params.outcome, params.note);
       await writeAssignment(root, assignment);
       await refreshBriefs(root, state);
@@ -1434,6 +1619,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
     if (!isOpen(assignment.status)) throw new Error(`${assignment.id} is ${assignment.status}`);
     if (!assignment.launched) throw new Error(`You did not start ${assignment.id}'s session; ask the user to resume it, or route the work again`);
+    if (assignment.direction?.director === "user") {
+      throw new Error(`${userDirectsWords([assignment])}, so starting its session is theirs. ${GO_TOOL} gives them the place; ${SET_DIRECTION_TOOL} hands it back when they say so.`);
+    }
     const listing = await roster();
     const machine = listing.machines.find((candidate) => candidate.id === assignment.owner.machineId);
     if (!machine?.sessions_known || machine.state !== "connected") {
@@ -1549,14 +1737,26 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const failed = entry.message.stopReason === "error";
     // A run that worked ends a run of failures, so the next one is reported.
     if (!failed) await clearFailures(root, sessionId);
-    if (userRun(runEntries)) return;
+    // The run that handed an assignment back sent its handoff instead.
+    const handedBack = handedBackThisRun;
+    handedBackThisRun = false;
+    if (handedBack || userRun(runEntries)) return;
     const visible = Array.isArray(entry.message.content)
       ? entry.message.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n").trim()
       : "";
     const text = failed ? (entry.message.errorMessage?.trim() || "Its run ended in an error.") : visible;
     if (!text) return;
     const current = currentAssignment(ctx);
-    if (!current || (!failed && !current.reports)) return;
+    // Handed back in the Chief's conversation, a run about that assignment
+    // that ends without sending the handoff sends its reply as the handoff.
+    // A run about another assignment reports as usual.
+    const owing = current && peerDirections[current.id]?.handoffOwed ? current : undefined;
+    if (owing && !failed && visible) {
+      if (await claimReport(root, sessionId, entry.id)) await handBack(owing, visible);
+      return;
+    }
+    // While the user directs it, its runs are their conversation.
+    if (!current || userHolds(current.id) || (!failed && !current.reports)) return;
     if (!(await claimReport(root, sessionId, entry.id))) return;
     // One report for a run of failures, such as a provider retrying.
     if (failed && !(await claimFailure(root, sessionId, current.id))) return;
@@ -1570,8 +1770,12 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
     const root = rootOf();
     for (const item of peerAssignments) {
+      const direction = peerDirections[item.id];
+      const held = direction?.director === "user"
+        ? ` The user had been directing it here since ${directionTime(direction.since)} and had not handed it back.`
+        : direction?.handoffOwed ? " Its handoff to you was still owed." : "";
       await queueToChief(root, sessionId, {
-        text: `This session's Pi exited (${reason}) while it owned assignment ${item.id}.`,
+        text: `This session's Pi exited (${reason}) while it owned assignment ${item.id}.${held}`,
         assignment: item.id,
         report: "stopped",
       }).catch(() => undefined);
@@ -1707,6 +1911,134 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     },
   });
 
+  // ---------------------------------------------------------------------------
+  // Direction (D5): the user takes an assignment over in its session, and
+  // hands it back with one handoff.
+
+  async function setChiefDirection(params: { assignment: string; user_directs: boolean }): Promise<string> {
+    const root = rootOf();
+    return serialized(async () => {
+      const state = await readChiefMailState(root);
+      const assignment = await readAssignment(root, params.assignment.trim());
+      if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
+      if (!isOpen(assignment.status)) throw new Error(`${assignment.id} is ${assignment.status}`);
+      const current = assignment.direction;
+      const now = Date.now();
+      const since = nextSince(current, now);
+      let text: string;
+      if (params.user_directs) {
+        if (current?.director === "user") return `The user already directs ${assignment.id}, since ${time(current.since)}.`;
+        assignment.direction = { director: "user", since, by: "chief-of-staff", handsOnSince: since };
+        addEvent(assignment, "hands-on", `The user took it over, in your conversation, at ${time(since)}.`, { at: now });
+        text = `The user directs ${assignment.id} ("${assignment.title}") now. Its session hears so once its machine is next reached: from then your messages about it wait there, and its runs on it are not reported. ${MESSAGE_TOOL} about it is refused until it comes back with one handoff. ${GO_TOOL} gives the user the place.`;
+      } else {
+        if (current?.director !== "user") throw new Error(`The user is not directing ${assignment.id}; you are. Nothing to hand back.`);
+        assignment.direction = { director: "chief-of-staff", since, by: "chief-of-staff", handsOnSince: current.handsOnSince ?? current.since, handoffOwed: true };
+        addEvent(assignment, "handed-back", `The user handed it back, in your conversation, at ${time(since)}; its session owes the handoff.`, { at: now });
+        text = `Handed ${assignment.id} back to you. Its session is asked for one handoff, which arrives as a <session-message>; your messages reach it again after that.`;
+      }
+      await writeAssignment(root, assignment);
+      await refreshBriefs(root, state);
+      await writeChiefMailState(root, state);
+      lastContact.delete(assignment.owner.machineId);
+      return text;
+    });
+  }
+
+  // Sends the handoff for an assignment handed back, then records it, so
+  // the Chief never goes back to the work before it has the handoff.
+  async function handBack(item: AssignmentBrief, handoff: string): Promise<string> {
+    const root = rootOf();
+    const directory = sessionMailDirectory(root, sessionId!);
+    const local = await readDirections(directory);
+    const current = local[item.id];
+    const handsOnSince = current?.handsOnSince ?? (current?.director === "user" ? current.since : undefined);
+    const heading = `The user handed assignment ${item.id} back to you${handsOnSince ? `; they had directed it here since ${directionTime(handsOnSince)}` : ""}.\n\nHandoff:\n`;
+    const body = handoff.trim();
+    const room = MAX_REPORT_TEXT - heading.length;
+    const text = heading + (body.length > room ? `${body.slice(0, room)}\n…(cut; the rest is in the session)` : body);
+    const envelope = await queueToChief(root, sessionId!, { text, assignment: item.id, director: "chief-of-staff" });
+    local[item.id] = {
+      director: "chief-of-staff",
+      // A hand-back the Chief recorded keeps its time and side.
+      since: current?.handoffOwed ? current.since : nextSince(current),
+      by: current?.handoffOwed ? current.by : "session",
+      ...(handsOnSince ? { handsOnSince } : {}),
+    };
+    await writeDirections(directory, local);
+    peerDirections = local;
+    return envelope.id;
+  }
+
+  async function setOwnDirection(ctx: ExtensionContext, params: { user_directs: boolean; assignment?: string; handoff?: string }): Promise<string> {
+    if (side !== "peer" || !sessionId) throw new Error("This session is not linked to the Chief of Staff");
+    const named = params.assignment?.trim();
+    if (named && !peerAssignments.some((item) => item.id === named)) {
+      throw new Error(`This session owns no open assignment ${named}${peerAssignments.length > 0 ? `; it owns ${peerAssignments.map((item) => item.id).join(", ")}` : ""}`);
+    }
+    const item = named ? peerAssignments.find((candidate) => candidate.id === named) : currentAssignment(ctx);
+    if (!item) throw new Error("This session owns no open assignment from the Chief of Staff; nothing to take over or hand back");
+    const root = rootOf();
+    const text = await serialized(async () => {
+      const directory = sessionMailDirectory(root, sessionId!);
+      const local = await readDirections(directory);
+      const current = local[item.id];
+      if (params.user_directs) {
+        if (current?.director === "user") return `The user already directs ${item.id}, since ${directionTime(current.since)}.`;
+        const since = nextSince(current);
+        // The Chief hears of it before it holds, so it never waits on a
+        // direction it was not told of.
+        await queueToChief(root, sessionId!, {
+          text: `The user took assignment ${item.id} over in this session at ${directionTime(since)}; they direct it here until they hand it back.`,
+          assignment: item.id,
+          director: "user",
+        });
+        local[item.id] = { director: "user", since, by: "session", handsOnSince: since };
+        await writeDirections(directory, local);
+        peerDirections = local;
+        return `The user directs ${item.id} now. The Chief's messages about it wait and your runs on it are not reported; your other assignments go on as before. When the user hands it back, call ${DIRECTION_TOOL} with user_directs false and your handoff.`;
+      }
+      if (!heldByUser(current)) throw new Error(`The user is not directing ${item.id}; the Chief of Staff does. Nothing to hand back.`);
+      if (!params.handoff?.trim()) throw new Error("Handing back needs the handoff: what changed while the user directed it, what they decided, where it stands and what comes next");
+      const id = await handBack(item, params.handoff);
+      handedBackThisRun = true;
+      return `Handed ${item.id} back to the Chief of Staff with handoff ${id}. Its messages about it reach you again.`;
+    });
+    publishHandsOnLabel();
+    void tick();
+    return text;
+  }
+
+  pi.registerTool({
+    name: SET_DIRECTION_TOOL,
+    label: "Assignment direction",
+    description: `Record who directs an assignment, when the user says so to you. user_directs true when the user takes it over themselves in its session ("I'll go hands-on with the form"): from then your messages about it wait, its runs are not reported, and you neither resolve nor unlink it. user_directs false when they hand it back to you ("take it back"): its session sends one handoff. A question about it is not taking it over; time passing never hands it back. Apart from hands_on, which holds a result for the user's review.`,
+    parameters: Type.Object({
+      assignment: Type.String({ description: "The assignment's id, such as a3." }),
+      user_directs: Type.Boolean({ description: "true: the user directs it from now. false: they hand it back to you." }),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await setChiefDirection(params));
+    },
+  });
+
+  pi.registerTool({
+    name: DIRECTION_TOOL,
+    label: "Assignment direction",
+    description: "Record who directs one of this session's Chief of Staff assignments, when the user says so in this conversation. user_directs true when the user takes it over here (\"hold on, let's go hands-on for a minute\"): until they hand it back, the Chief's messages about it wait and your runs on it are not reported; your other assignments go on. user_directs false, with handoff, when they hand it back (\"now go, report to the chief of staff again\"): the handoff is the one message the Chief gets about the hands-on stretch. A question or a quick instruction from the user is not taking it over, and the user going quiet never hands it back.",
+    parameters: Type.Object({
+      user_directs: Type.Boolean({ description: "true: the user directs the assignment from now. false: they hand it back to the Chief." }),
+      assignment: Type.Optional(Type.String({ description: "Which of your assignments (a3), when you own several; the current one otherwise." })),
+      handoff: Type.Optional(Type.String({ maxLength: MAX_REPORT_TEXT, description: "With user_directs false: what changed while the user directed it, what they decided (in their words), where it stands and what comes next." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      return textResult(await setOwnDirection(ctx, params));
+    },
+  });
+
   function onRoleChanged(changed: string): void {
     if (changed === sessionId) void tick();
   }
@@ -1717,6 +2049,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     sessionId = ctx.sessionManager.getSessionId();
     side = undefined;
     peerLink = undefined;
+    peerDirections = {};
+    handedBackThisRun = false;
+    labelled = false;
+    handsOnLabel.reset();
+    labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
     agentRunning = false;
     sent.clear();
     lastContact.clear();
@@ -1746,6 +2083,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     side = undefined;
     peerAssignments = [];
+    peerDirections = {};
   });
 
   pi.on("session_tree", () => syncTools());
@@ -1753,7 +2091,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   pi.on("before_agent_start", (event) => {
     if (side !== "peer") return;
     event.systemPromptOptions.sections.chief_of_staff_link = LINKED_SESSION_GUIDANCE;
-    if (peerAssignments.length > 0) event.systemPromptOptions.sections.chief_of_staff_assignment = assignmentGuidance(peerAssignments);
+    if (peerAssignments.length > 0) event.systemPromptOptions.sections.chief_of_staff_assignment = assignmentGuidance(peerAssignments, peerDirections);
   });
 
   pi.on("agent_start", (_event, ctx) => {

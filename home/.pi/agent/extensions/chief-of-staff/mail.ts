@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { REPORT_KINDS, isAssignmentBrief, isAssignmentId, type AssignmentBrief, type ReportKind } from "./assignments.ts";
+import type { Director } from "./direction.ts";
 import { chiefOfStaffRoot } from "./paths.ts";
 
 export const MAX_MAIL_TEXT = 16_000;
@@ -61,6 +62,10 @@ export type Envelope = {
   // a run's error, or its Pi exiting.
   assignment?: string;
   report?: ReportKind;
+  // From a session only: who directs the assignment from now. "user": the
+  // user took it over there. "chief-of-staff": they handed it back there,
+  // and its text is the handoff (direction.ts).
+  director?: Director;
 };
 
 export type SessionLink = {
@@ -184,7 +189,9 @@ export function isEnvelope(value: unknown): value is Envelope {
     (value.replyTo === undefined || isMailId(value.replyTo)) &&
     typeof value.expectsReply === "boolean" && Number.isSafeInteger(value.createdAt) &&
     (value.assignment === undefined || isAssignmentId(value.assignment)) &&
-    (value.report === undefined || (REPORT_KINDS as readonly unknown[]).includes(value.report))
+    (value.report === undefined || (REPORT_KINDS as readonly unknown[]).includes(value.report)) &&
+    (value.director === undefined || ((value.director === "user" || value.director === "chief-of-staff") &&
+      value.from === "session" && isAssignmentId(value.assignment)))
   );
 }
 
@@ -201,6 +208,7 @@ export type MailInput = {
   expectsReply?: boolean;
   assignment?: string;
   report?: ReportKind;
+  director?: Director;
 };
 
 // Checks a message before it is queued, with errors a model can act on.
@@ -219,6 +227,7 @@ export function envelopeFor(input: MailInput, from: Envelope["from"], linkId: st
   if (input.replyTo !== undefined && !isMailId(input.replyTo)) throw new Error(`${input.replyTo} is not a message ID`);
   if (input.assignment !== undefined && !isAssignmentId(input.assignment)) throw new Error(`${input.assignment} is not an assignment ID`);
   if (input.report !== undefined && (from !== "session" || !REPORT_KINDS.includes(input.report))) throw new Error("Only a session's own Pi writes reports");
+  if (input.director !== undefined && (from !== "session" || !input.assignment)) throw new Error("Only a session says who directs one of its assignments");
   return {
     version: 1,
     id: newMailId(),
@@ -231,6 +240,7 @@ export function envelopeFor(input: MailInput, from: Envelope["from"], linkId: st
     createdAt: now,
     ...(input.assignment ? { assignment: input.assignment } : {}),
     ...(input.report ? { report: input.report } : {}),
+    ...(input.director ? { director: input.director } : {}),
   };
 }
 

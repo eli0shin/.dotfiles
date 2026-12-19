@@ -63,6 +63,10 @@ Each message from the owner is applied to its assignment once, keyed by message 
 
 `go_to_assignment` says where the owner runs now (Horde workspace › tab, machine, terminal and folder, from the roster), its destination, and why the user would go there. With `focus: true`, and only when the user asks, it runs `horde do agent.focus --terminal <terminal>` for a session on this machine. It never peeks or moves focus otherwise. A remote session gets the place in words: Horde focus is verified for local terminals only.
 
+## The user taking one over
+
+The user can take an assignment over in its session and hand it back with one handoff. `set_assignment_direction` (the Chief) and `assignment_direction` (the owner) record what the user says in each conversation, apart from `hands_on`. While the user directs it, the Chief's messages about it wait, its runs aren't reported, and it is neither resolved nor unlinked. See docs/agents/hands-on.md.
+
 ## Reading it elsewhere
 
 `pi-mail assignments` prints every assignment as JSON, open ones first, for agent status (011/012). `readAssignment`, `openAssignments` and `allAssignments` in `assignments.ts` give the same records to other code.
