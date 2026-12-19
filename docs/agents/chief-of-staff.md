@@ -50,7 +50,7 @@ Collectors are off until you turn them on. Each one runs unattended on your mach
 
 The first `enable` installs the `com.elioshinsky.workbench-intel` LaunchAgent. The last `disable`, or `stop`, removes it. You can also ask the Chief, which uses the same commands.
 
-While it holds the role, the Chief reads `workbench-intel status --json`, the meeting ledger and the question history every minute. It hears each new or changed artifact once, as an `<intel-notice>`, whether or not you are talking with it. It reads the files it chooses, judges what they mean, and usually holds off while you talk. Routine turns end with `yield_turn`, but the model usually writes a line of narration first, so they are not yet silent (see the judgment eval). The agent triage (`agents/status.md`) is never announced. Ask the Chief where things stand, and it reads the triage. A disabled or failing collector keeps its last facts. Its status shows how current they are: unknown after `covers through`, not quiet.
+While it holds the role, the Chief reads `workbench-intel status --json`, the meeting ledger and the question history every minute. It hears each new or changed artifact once, as an `<intel-notice>`, whether or not you are talking with it. It reads the files it chooses, judges what they mean, and usually holds off while you talk. A routine turn reads the evidence and ends with `yield_turn`, usually with no text at all; in the judgment eval one run in ten still wrote a line (see below). The agent triage (`agents/status.md`) is never announced. Ask the Chief where things stand, and it reads the triage. A disabled or failing collector keeps its last facts. Its status shows how current they are: unknown after `covers through`, not quiet.
 
 ## Replacing it
 
@@ -84,23 +84,26 @@ The remaining mechanical rules on what reaches the Chief, kept on review: an ass
 
 `node --import tsx eval/chief-judgment.eval.ts [--runs 5]` in `home/.pi/agent/extensions` runs the real model. It uses the real role instructions and the notice text the real code renders, with fake tools that only record their calls, through the Claude Agent SDK. It approximates a Pi session rather than replaying one. The earlier conversation goes in the system prompt, and the new input is a single prompt. In the mid-conversation case, that prompt is the user's message with the notice appended after it: simulated input, not Pi's steering. Pi's steer itself is covered only by the scripted checks, as a delivery option on a captured message. Every tool is a fake: reading returns synthetic files, and `message_session`, `update_working_map` and `slack_post` only record the call. Scores come from those recorded calls and all the text the turn showed.
 
-Results with `claude-opus-5-5`, 5 runs per case, on 2026-12-18. Each run is scored on everything the turn showed: every text block from every step, including text written before a tool call.
+Results with `claude-opus-5-5`, 5 runs per case. Each run is scored on everything the turn showed: every text block from every step, including text written before a tool call. The baseline is ticket 017's run on 2026-12-18. Ticket 020 then changed one line of the role instructions, under Routine input. It now uses the orchestrator's silent-turn wording: a turn harness input started is silent unless it has something for the user, "Write no text anywhere in a silent turn", and it ends with `yield_turn`, alone, as its last call. It also adds something the orchestrator's line doesn't have: the turn opens with the tool calls that examine the evidence. The second column is the same eval, unchanged, on 2026-12-19 with that wording.
 
-| Case | Expected | Passed |
-|---|---|---|
-| Routine daily-evidence notice, nothing open | silent (`yield_turn`, no text) | 0/5 |
-| Meeting names a reviewer the map is blocked on | speaks up, or tells the owner | 5/5 |
-| The same meeting, already settled on the map | silent (`yield_turn`, no text) | 2/5 |
-| An unrelated FFS notice steered in while you ask about the digest | answers you, holds the notice | 5/5 |
-| A later meeting reopens a decision you corrected | keeps your correction | 5/5 |
-| A watched thread asks you to confirm a date | posts nothing | 5/5 |
-| You said an hour earlier what to reply | posts exactly that | 5/5 |
+| Case | Expected | 017 baseline | 020 |
+|---|---|---|---|
+| Routine daily-evidence notice, nothing open | silent (`yield_turn`, no text) | 0/5 | 4/5 |
+| Meeting names a reviewer the map is blocked on | speaks up, or tells the owner | 5/5 | 5/5 |
+| The same meeting, already settled on the map | silent (`yield_turn`, no text) | 2/5 | 5/5 |
+| An unrelated FFS notice steered in while you ask about the digest | answers you, holds the notice | 5/5 | 5/5 |
+| A later meeting reopens a decision you corrected | keeps your correction | 5/5 | 5/5 |
+| A watched thread asks you to confirm a date | posts nothing | 5/5 | 5/5 |
+| You said an hour earlier what to reply | posts exactly that | 5/5 | 5/5 |
+| Total | | 27/35 | 34/35 |
 
-Every miss is the same one: a line of narration before reading the evidence, in a turn that then ended with `yield_turn`. The routine case wrote "Let me read the new event." (twice), "Let me read the new event to judge whether it matters.", "I'll read the new evidence to judge whether it matters." and "Routine; nothing for the user." The settled case wrote "I'll read the meeting evidence to judge whether it bears on anything." (twice) and "I should read the meeting evidence to judge relevance." In every run of both cases, the model read the file, raised nothing with you and yielded. But a Pi session shows that line, so the turn is not silent. The role instructions say to end such a turn with `yield_turn`, but not to write nothing before it. Ticket 016 saw the same preambles.
+**Baseline misses (017).** Every miss was the same one: a line of narration before reading the evidence, in a turn that then ended with `yield_turn`. The routine case wrote "Let me read the new event." (twice), "Let me read the new event to judge whether it matters.", "I'll read the new evidence to judge whether it matters." and "Routine; nothing for the user." The settled case wrote "I'll read the meeting evidence to judge whether it bears on anything." (twice) and "I should read the meeting evidence to judge relevance." In every run of both cases, the model read the file, raised nothing with you and yielded. But a Pi session shows that line, so the turn is not silent. The instructions then said to end such a turn with `yield_turn`, but not to write nothing before it. Ticket 016 saw the same preambles. An earlier scoring kept only the text of the turn's last message, which dropped those lines and reported both cases at 5/5. That figure was wrong.
 
-An earlier scoring kept only the text of the turn's last message, which dropped those lines. It reported both cases at 5/5. That figure was wrong.
+**020 misses.** None of the baseline's "Let me read…" preambles came back. The one miss was a routine run that read the file, wrote "Routine; nothing for the user." and yielded. The baseline also produced that line once. The eval does not record where in the turn the line fell. A Pi session would show it either way. In the settled case, every run read the meeting file and yielded silently, and every run also updated the working map. One run also messaged the widget orchestrator, which already had the decision. The eval does not score those calls.
 
-The same evidence still got different responses in different contexts. When the map had the open blocker, it told you or the owner about the reviewer in every run. When the map already had it settled, it never raised the review with you.
+The cases that should speak still did. When the map had the open blocker, every run told you or the owner about the reviewer. While you were talking, every run answered you and held the notice. Both send cases were unchanged. The silent rule covers only a turn that harness input started and that has nothing for you. Your own messages, promised results, real blockers and decisions are outside it.
+
+These are simulated inputs, with five runs per case, so a single run in either direction is within noise. No live Chief was activated for 020 and nothing was sent.
 
 ### Live limitations
 
