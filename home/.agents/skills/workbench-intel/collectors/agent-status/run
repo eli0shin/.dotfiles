@@ -11,6 +11,11 @@ are rewritten only when the triage changes. A new or changed attention item
 (Needs you, Check on worker, Stalled owner, Drive) is material.
 
 It contacts no session and acts on none: discovery and evidence only.
+
+The cache in $WORKBENCH_INTEL_COLLECTOR_STATE only saves reads. It is
+disposable: without it a run reads everything again and writes the same
+artifact. Coverage comes from the runner, and a failed read is retried on
+the next run.
 """
 
 from __future__ import annotations
@@ -220,7 +225,7 @@ def transcript_evidence(path: str, agent_status) -> dict:
         try:
             entries, cut = read_tail(path, size)
         except OSError as error:
-            return {"unread": f"its transcript can't be read ({error.strerror})"}
+            return {"unread": f"its transcript can't be read ({error.strerror})", "failed": True}
         found = walk(entries, agent_status.message_text)
         if found.get("assistant") or not cut:
             break
@@ -563,7 +568,8 @@ def main() -> int:
     for s in sessions:
         fingerprint = [s["session"].get("file"), s["status"].get("state"), s["status"].get("turn"), s["status"].get("since_ms")]
         old = cache["sessions"].get(s["id"]) or {}
-        if old.get("fingerprint") == fingerprint and isinstance(old.get("evidence"), dict):
+        # A failed read is never reused: it is retried on the next run.
+        if old.get("fingerprint") == fingerprint and isinstance(old.get("evidence"), dict) and not old["evidence"].get("failed"):
             evidence[s["id"]] = old["evidence"]
         else:
             changed.add(s["id"])
@@ -572,7 +578,7 @@ def main() -> int:
 
     # PRs: a changed session's, and any still-open one older than PR_REFRESH.
     def due(entry: dict | None, session_changed: bool, finished) -> bool:
-        if not entry or session_changed:
+        if not entry or session_changed or (entry.get("value") or {}).get("error"):
             return True
         fetched = parse(entry.get("fetched"))
         return not finished(entry.get("value") or {}) and (not fetched or now - fetched >= PR_REFRESH)

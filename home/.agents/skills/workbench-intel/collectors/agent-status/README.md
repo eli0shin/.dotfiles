@@ -21,6 +21,6 @@ Keeps the Workbench's agent triage current all day in `agents/`: every live Pi s
 - A worker's or orchestrator's pr-watch state file, only when its bucket depends on it.
 - Other machines' transcripts and state files aren't read; those items say so.
 
-The per-session cache lives in `$WORKBENCH_INTEL_COLLECTOR_STATE/cache.json`, and each run's roster is saved in its run directory. A run fails, and coverage stops, when `pi-roster` fails or this machine's sessions are unknown.
+The per-session cache in `$WORKBENCH_INTEL_COLLECTOR_STATE/cache.json` only saves reads, and is disposable: deleting it costs one full reread and changes nothing in the artifact. It holds no coverage, and a failed transcript, PR or run read is retried on the next run. Each run's roster is saved in its run directory. A run fails, and coverage stops, when `pi-roster` fails or this machine's sessions are unknown.
 
 Tests: `python3 tests/workbench-intel.py AgentStatusTests`, with a stub `pi-roster`, `ghp` and `gh`.

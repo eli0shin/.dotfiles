@@ -1577,6 +1577,36 @@ class AgentStatusTests(Harness):
         self.assertEqual((big["bucket"], big["said"]), ("parked", None))
         self.assertEqual(big["reasons"], ["idle; no assistant text in the last 4 MB of its transcript"])
 
+    def test_the_cache_is_disposable_and_never_keeps_a_failed_read(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        first = self.artifact()
+        cache = self.state / "collectors/agent-status/state/cache.json"
+        self.assertTrue(cache.is_file())
+        cache.unlink()
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertIn("agent-status: quiet", result.stdout)
+        self.assertEqual(self.artifact(), first)
+        self.assertEqual(len(self.calls("GHP")), 2)  # everything read again
+
+    def test_a_failed_read_is_retried_on_the_next_run(self):
+        row = self.session("aaaaaaaa", "Should I merge https://github.com/o/r/pull/9?", tab="ship")
+        path = Path(row["session"]["file"])
+        path.chmod(0)
+        self.save_fixtures()  # #9 isn't in GitHub's fixture yet: its read fails
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["idle; its transcript can't be read (Permission denied)"])
+
+        path.chmod(0o644)  # same status and turn, so only a failed read explains a reread
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
+        self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        # Read once its link is known (failing), then again on the next run, not 30 minutes later.
+        self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/9"] * 2)
+        self.assertEqual(self.item("synthetic / ship")["prs"], ["o/r#9"])
+
     def test_collectors_lists_agent_status(self):
         self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)
 
