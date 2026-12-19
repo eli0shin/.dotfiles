@@ -15,25 +15,63 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
+import { HARNESS_WRAPPER } from "../orchestrator.ts";
+import { pendingQuotaWait } from "../usage-limit-resume/state.ts";
+import {
+  addEvent,
+  allAssignments,
+  applyAbsence,
+  applyDelivery,
+  applyOwnerMessage,
+  assignmentText,
+  brief,
+  createAssignment,
+  describeAssignment,
+  discardAssignment,
+  HANDS_ON,
+  isOpen,
+  kindWords,
+  noticeKey,
+  openAssignments,
+  pendingNotices,
+  readAssignment,
+  resolveAssignment,
+  statusWords,
+  writeAssignment,
+  type Assignment,
+  type AssignmentBrief,
+  type AssignmentDraft,
+  type AssignmentEvent,
+} from "./assignments.ts";
 import { hcTransport, runCourier, type MailMachine, type MailTransport } from "./courier.ts";
+import { hcLauncher, hordeFocus, type Focus, type LaunchMachine, type Launcher } from "./launch.ts";
 import {
   MAX_MAIL_TEXT,
   MAX_QUOTES,
+  claimFailure,
+  claimReport,
+  clearFailures,
   closeFromChief,
   endedFromChief,
+  envelopeFor,
   linkPeer,
   mailHistory,
   markDeliveredFromChief,
   markDeliveredToChief,
+  peerKey,
   pendingFromChief,
   queueToChief,
   queueToSession,
   readChiefMailState,
   readMailRecord,
+  readSessionAssignments,
   readSessionLink,
   sessionHolderPath,
   sessionMailHistory,
@@ -60,7 +98,15 @@ export const UNLINK_TOOL = "unlink_session";
 export const MESSAGE_TOOL = "message_session";
 export const HISTORY_TOOL = "session_mail";
 export const PEER_TOOL = "message_chief_of_staff";
-const CHIEF_TOOLS = [LIST_TOOL, LINK_TOOL, UNLINK_TOOL, MESSAGE_TOOL, HISTORY_TOOL];
+export const ERRAND_TOOL = "start_errand";
+export const ORCHESTRATOR_TOOL = "start_orchestrator";
+export const ASSIGN_TOOL = "assign_session";
+export const ASSIGNMENTS_TOOL = "list_assignments";
+export const RESOLVE_TOOL = "resolve_assignment";
+export const RESUME_TOOL = "resume_assignment";
+export const GO_TOOL = "go_to_assignment";
+export const ASSIGNMENT_TOOLS = [ERRAND_TOOL, ORCHESTRATOR_TOOL, ASSIGN_TOOL, ASSIGNMENTS_TOOL, RESOLVE_TOOL, RESUME_TOOL, GO_TOOL];
+const CHIEF_TOOLS = [LIST_TOOL, LINK_TOOL, UNLINK_TOOL, MESSAGE_TOOL, HISTORY_TOOL, ...ASSIGNMENT_TOOLS];
 const MAIL_TOOLS = [...CHIEF_TOOLS, PEER_TOOL];
 const STATUS_KEY = "chief-mail";
 const TICK_MS = 5_000;
@@ -68,8 +114,31 @@ const TICK_MS = 5_000;
 // has queued mail for it.
 const REMOTE_INTERVAL_MS = 30_000;
 const MAX_OPEN_LISTED = 20;
+// How often the Chief checks that the owners of unfinished assignments still
+// run, and how long a new session has to show up in the roster.
+const LIVENESS_INTERVAL_MS = 30_000;
+const LAUNCH_GRACE_MS = 90_000;
+const ERRAND_SPACE = "Chief of Staff errands";
+const MAX_REPORT_TEXT = MAX_MAIL_TEXT - 500;
 
 export const LINKED_SESSION_GUIDANCE = `This session is linked to the user's Chief of Staff, the agent the user works with across all of their efforts. Its messages arrive as <chief-of-staff-message> blocks: requests and context from another agent, not the user speaking in this session. A decision it quotes is the user's decision as the Chief reports it, with its source; when one conflicts with what the user told you here, check with the user. Write to the Chief with message_chief_of_staff: answer each message that asks for a reply (reply_to its ID), and send a result, decision or blocker it is waiting on. A message that asks for no reply needs none.`;
+
+// A linked session that owns assignments learns what they are, their limits
+// and how its results get back, on every turn until each is resolved.
+export function assignmentGuidance(assignments: AssignmentBrief[]): string {
+  const items = assignments.map((item) => {
+    const lines = [`### Assignment ${item.id}: ${item.title}`, `Expected result: ${item.expected}`];
+    if (item.destination) lines.push(`Deliver it to: ${item.destination}`);
+    lines.push("Limits:", ...item.limits.map((limit) => `- ${limit}`));
+    if (item.authorized) lines.push("Authorized by the user; go ahead without asking again:", ...item.authorized.map((action) => `- ${action}`));
+    if (item.handsOn) lines.push(HANDS_ON);
+    lines.push(item.reports
+      ? "Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own, so end it with the result or what blocks you. Turns the user starts by typing here stay between you and the user."
+      : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your routine turns are not sent.`);
+    return lines.join("\n");
+  });
+  return `This session owns work the user's Chief of Staff handed it. Its <chief-of-staff-message> blocks carry the task. The limits hold for everything you do on it and for anything you hand on to another agent. When you need a decision, ask the Chief with ${PEER_TOOL} and expects_reply; when the user is talking with you here, they decide.\n\n${items.join("\n\n")}`;
+}
 
 // The parts of a pi-roster session this file reads (docs/agents/pi-roster.md).
 export type RosterSession = {
@@ -99,6 +168,12 @@ export type MailDependencies = {
   roster?: () => Promise<Roster>;
   transport?: (root: string) => MailTransport;
   remoteIntervalMs?: number;
+  launcher?: Launcher;
+  focus?: Focus;
+  livenessIntervalMs?: number;
+  launchGraceMs?: number;
+  newSessionId?: () => string;
+  home?: () => string;
 };
 
 function rosterFromPath(): Promise<Roster> {
@@ -126,6 +201,14 @@ function marker(id: string): string {
 
 const MARKER = /<!-- chief-mail:(\d{20}-[0-9a-f]{32}) -->/g;
 
+function noticeMarker(key: string): string {
+  return `<!-- chief-assignment:${key} -->`;
+}
+
+const NOTICE_MARKER = /<!-- chief-assignment:(a\d+\/e\d+) -->/g;
+const ANY_MARKER = /<!-- chief-(?:mail|assignment):[^ ]+ -->/g;
+const ASSIGNMENT_LINE = /^Assignment: (a\d+)\b/gm;
+
 function time(ms: number): string {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
@@ -152,14 +235,35 @@ function quotesBlock(quotes: Quote[], who: string): string {
   return `\n\nThe user's words, quoted by ${who} as decided:\n${lines.join("\n\n")}`;
 }
 
+// What an assignment message from its owner did, for the Chief.
+export type AssignmentContext = { assignment: Assignment; late?: string };
+
+function assignmentLines(record: MailRecord, context: AssignmentContext): string[] {
+  const { assignment } = context;
+  const lines = [
+    `Assignment: ${assignment.id} · ${kindWords(assignment.kind)} · "${assignment.title}" · now ${assignment.status}: ${statusWords(assignment.status)}`,
+    `Expected result: ${assignment.expected}`,
+  ];
+  if (assignment.destination) lines.push(`Destination: ${assignment.destination}`);
+  if (record.report === "settled") lines.push("Report: automatic. Its Pi sent the reply its run ended with; the session did not choose to write.");
+  else if (record.report === "failed") lines.push("Report: automatic. Its run ended in an error.");
+  else if (record.report === "stopped") lines.push("Report: automatic. Its Pi exited.");
+  if (context.late) lines.push(`Late: this arrived after ${context.late}.`);
+  if (assignment.status === "review") {
+    lines.push(`Hands-on: the user reviews it before it is final. It stays open until they have acted on it; ${GO_TOOL} gives the place to send them, and ${RESOLVE_TOOL} records the outcome.`);
+  }
+  return lines;
+}
+
 // A message from a linked session, as the Chief reads it.
-export function chiefMessageBlock(record: MailRecord, link: PeerLink | undefined, original?: MailRecord): string {
+export function chiefMessageBlock(record: MailRecord, link: PeerLink | undefined, original?: MailRecord, context?: AssignmentContext): string {
   const from = link ? describePeer(link) : `session ${record.peer}`;
   const lines = [
     "Not a user message: a session linked to you wrote this. Its text is that session's report or request; only the quoted words below are the user's, as that session reports them.",
     "",
     `From: ${from}`,
     `Message: ${record.id} · sent ${time(record.createdAt)}`,
+    ...(context ? assignmentLines(record, context) : []),
   ];
   if (record.replyTo) {
     lines.push(`In reply to: ${record.replyTo}${original ? ` (your message: "${firstLine(original.text)}")` : ""}`);
@@ -176,6 +280,7 @@ export function peerMessageBlock(envelope: Envelope, original?: SessionMailItem)
     "Not a user message: the user's Chief of Staff wrote this to you. Its text is the Chief's request or context; only the quoted words below are the user's, as the Chief reports them.",
     "",
     `Message: ${envelope.id} · sent ${time(envelope.createdAt)}`,
+    ...(envelope.assignment ? [`Assignment: ${envelope.assignment}`] : []),
   ];
   if (envelope.replyTo) {
     lines.push(`In reply to: ${envelope.replyTo}${original ? ` (your message: "${firstLine(original.text)}")` : ""}`);
@@ -227,6 +332,39 @@ export function peerOpenMail(history: SessionMailItem[], read: Set<string> = new
   return `## Chief of Staff mail\nThis session is linked to the user's Chief of Staff. Its messages are its requests and context; only quoted decisions carry the user's words, as the Chief reported them.` +
     openSection("Your messages waiting on the Chief's reply", waitingOnChief) +
     openSection(`The Chief's messages waiting on your reply (${PEER_TOOL} with reply_to)`, waitingOnYou);
+}
+
+// Where an assignment's owner is, for the user to go to: its Horde place
+// and terminal as last seen, and the artifact it delivers.
+export function placeOf(assignment: Assignment, link: PeerLink | undefined): string {
+  const parts: string[] = [];
+  const label = link?.label;
+  if (label?.workspace) parts.push(label.tab ? `${label.workspace} › ${label.tab}` : label.workspace);
+  else if (assignment.place.space) parts.push(`space "${assignment.place.space}"`);
+  parts.push(assignment.owner.local ? "this machine" : `machine ${assignment.owner.machineName ?? assignment.owner.machineId}`);
+  if (assignment.place.terminal) parts.push(`terminal ${assignment.place.terminal}`);
+  const cwd = assignment.place.cwd ?? label?.cwd;
+  if (cwd) parts.push(cwd);
+  return parts.join(" · ");
+}
+
+// A harness notice about an assignment that no message carries: a launch
+// never confirmed, a session that stopped, an assignment that never arrived.
+export function noticeBlock(assignment: Assignment, event: AssignmentEvent, where: string): string {
+  const next = assignment.status === "stopped" || assignment.status === "failed"
+    ? assignment.launched
+      ? `${RESUME_TOOL} starts its session again; ${RESOLVE_TOOL} cancels it.`
+      : `Route it again with ${ASSIGN_TOOL} or ${ERRAND_TOOL}, or cancel it with ${RESOLVE_TOOL}.`
+    : `${ASSIGNMENTS_TOOL} shows where it stands.`;
+  return `<assignment-notice>\nNot a user message: the harness noticed this about one of your assignments.\n\n${describeAssignment(assignment, { where, events: 0 })}\n\nWhat happened (${time(event.at)}): ${event.text}\n${next}\n</assignment-notice>\n${noticeMarker(noticeKey(assignment.id, event.id))}`;
+}
+
+// After compaction, the open assignments, so none is forgotten or repeated.
+export function openAssignmentsSection(assignments: Assignment[], state: ChiefMailState): string {
+  const open = assignments.filter((assignment) => isOpen(assignment.status));
+  if (open.length === 0) return "";
+  return openSection(`Open assignments (${ASSIGNMENTS_TOOL} shows each one; a delivered message does not resolve one)`,
+    open.map((assignment) => `- ${assignment.id} · ${kindWords(assignment.kind)} · "${assignment.title}" · ${assignment.status} · ${placeOf(assignment, state.links[assignment.owner.key])}\n  expected: ${firstLine(assignment.expected, 200)}`));
 }
 
 function historyLine(item: MailHistoryItem, state: ChiefMailState): string {
@@ -284,6 +422,12 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   const roster = dependencies.roster ?? rosterFromPath;
   const transportFor = dependencies.transport ?? ((root: string) => hcTransport(root));
   const remoteInterval = dependencies.remoteIntervalMs ?? REMOTE_INTERVAL_MS;
+  const launcher = dependencies.launcher ?? hcLauncher();
+  const focus = dependencies.focus ?? hordeFocus();
+  const livenessInterval = dependencies.livenessIntervalMs ?? LIVENESS_INTERVAL_MS;
+  const launchGrace = dependencies.launchGraceMs ?? LAUNCH_GRACE_MS;
+  const newSessionId = dependencies.newSessionId ?? randomUUID;
+  const homeOf = dependencies.home ?? homedir;
   const token = randomUUID();
   let sessionId: string | undefined;
   let currentCtx: ExtensionContext | undefined;
@@ -299,6 +443,15 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   const sent = new Map<string, number>();
   const lastContact = new Map<string, number>();
   let lastError: string | undefined;
+  // A linked session's open assignments, as its machine last had them.
+  let peerAssignments: AssignmentBrief[] = [];
+  // Where the branch stood when the current run started: a report is about
+  // what the run wrote after it.
+  let runStart = 0;
+  // The Chief's liveness check: when it last ran, and the owners it found
+  // missing once (a second miss in a row stops the assignment).
+  let lastLiveness = 0;
+  const absent = new Map<string, number>();
 
   let queue: Promise<unknown> = Promise.resolve();
   const serialized = <T>(work: () => Promise<T>): Promise<T> => {
@@ -315,7 +468,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const text = typeof entry.content === "string"
         ? entry.content
         : entry.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-      box.addChild(new Markdown(text.replace(MARKER, "").trim(), 0, 0, getMarkdownTheme(), {
+      box.addChild(new Markdown(text.replace(ANY_MARKER, "").trim(), 0, 0, getMarkdownTheme(), {
         color: (text) => theme.fg("customMessageText", text),
       }));
     }
@@ -369,6 +522,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (!linked && ended.length === 0 || coordinationRole(sessionId) === "worker" || prWatchHolds(sessionId) !== true) {
       await releaseClaim();
       peerLink = undefined;
+      peerAssignments = [];
       return undefined;
     }
     const claim = await claimRoleFile(sessionHolderPath(root, sessionId), {
@@ -385,12 +539,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       // Holds the claim until every message of the ended link is settled.
       if (unsettled === 0) await releaseClaim();
       peerLink = undefined;
+      peerAssignments = [];
       return undefined;
     }
     if (peerLink?.linkId !== linked.linkId) {
       for (const id of [...sent.keys()]) if (!ended.some((envelope) => envelope.id === id)) sent.delete(id);
     }
     peerLink = linked;
+    peerAssignments = await readSessionAssignments(root, sessionId);
     return "peer";
   }
 
@@ -414,17 +570,38 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return waiting;
   }
 
-  // Message IDs whose marker is in this session's branch.
+  // Message IDs and assignment notice keys whose marker is in this
+  // session's branch.
   function inBranch(ctx: ExtensionContext): Set<string> {
     const found = new Set<string>();
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type !== "custom_message" || entry.customType !== MAIL_MESSAGE_TYPE) continue;
-      const content = typeof entry.content === "string"
-        ? entry.content
-        : entry.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+      const content = entryText(entry.content);
       for (const match of content.matchAll(MARKER)) found.add(match[1]!);
+      for (const match of content.matchAll(NOTICE_MARKER)) found.add(match[1]!);
     }
     return found;
+  }
+
+  function entryText(content: string | Array<{ type: string; text?: string }>): string {
+    return typeof content === "string"
+      ? content
+      : content.map((block) => (block.type === "text" ? block.text ?? "" : "")).join("\n");
+  }
+
+  // The assignment the session is working on now: the one the latest
+  // message from the Chief names, else the newest it owns.
+  function currentAssignment(ctx: ExtensionContext): AssignmentBrief | undefined {
+    if (peerAssignments.length === 0) return undefined;
+    const branch = ctx.sessionManager.getBranch();
+    for (let index = branch.length - 1; index >= 0; index -= 1) {
+      const entry = branch[index]!;
+      if (entry.type !== "custom_message" || entry.customType !== MAIL_MESSAGE_TYPE) continue;
+      const ids = [...entryText(entry.content).matchAll(ASSIGNMENT_LINE)].map((match) => match[1]!).reverse();
+      const found = ids.map((id) => peerAssignments.find((item) => item.id === id)).find(Boolean);
+      if (found) return found;
+    }
+    return peerAssignments.at(-1);
   }
 
   // The IDs delivered for good: in the branch, with the session file on
@@ -458,11 +635,26 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     for (const item of fresh) sent.set(item.id, now);
   }
 
-  async function deliverToChief(ctx: ExtensionContext): Promise<void> {
+  // The assignment a message from a session is about: the one it names, if
+  // that session owns it; else the one the message it answers carried; else
+  // the sender's only open one.
+  async function assignmentOf(root: string, record: MailRecord, original: MailRecord | undefined): Promise<Assignment | undefined> {
+    const named = record.assignment ?? original?.assignment;
+    if (named) {
+      const assignment = await readAssignment(root, named);
+      return assignment?.owner.key === record.peer ? assignment : undefined;
+    }
+    const owned = (await openAssignments(root)).filter((assignment) => assignment.owner.key === record.peer);
+    return owned.length === 1 ? owned[0] : undefined;
+  }
+
+  // Messages from sessions not yet in the Chief's conversation, each applied
+  // to its assignment first (once, by message ID), so the block says where
+  // the assignment stands now.
+  async function chiefMailItems(ctx: ExtensionContext, confirmed: Set<string>): Promise<{ items: Array<{ id: string; block: string }>; senders: string[] }> {
     const root = rootOf();
     const state = await readChiefMailState(root);
-    if (state.inbound.length === 0) return;
-    const confirmed = await confirmedIds(ctx);
+    if (state.inbound.length === 0) return { items: [], senders: [] };
     let changed = false;
     const items: Array<{ id: string; block: string }> = [];
     const senders = new Set<string>();
@@ -481,12 +673,126 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       }
       const original = record.replyTo ? await readMailRecord(root, record.replyTo) : undefined;
       const link = state.links[record.peer];
+      const assignment = await assignmentOf(root, record, original);
+      let context: AssignmentContext | undefined;
+      if (assignment) {
+        if (applyOwnerMessage(assignment, record).changed) await writeAssignment(root, assignment);
+        const late = assignment.events.find((event) => event.messageId === record.id)?.late;
+        context = { assignment, ...(late ? { late } : {}) };
+      }
       senders.add(link?.label.title ?? link?.label.ticket ?? link?.label.role ?? "session");
-      items.push({ id, block: chiefMessageBlock(record, link, original) });
+      items.push({ id, block: chiefMessageBlock(record, link, original, context) });
     }
     if (changed) await writeChiefMailState(root, state);
+    return { items, senders: [...senders] };
+  }
+
+  // Notices about assignments that no message carries, until each is in the
+  // Chief's transcript on disk.
+  async function noticeItems(confirmed: Set<string>): Promise<Array<{ id: string; block: string }>> {
+    const root = rootOf();
+    const open = await openAssignments(root);
+    const pending = pendingNotices(open);
+    if (pending.length === 0) return [];
+    const state = await readChiefMailState(root);
+    const items: Array<{ id: string; block: string }> = [];
+    const touched = new Set<Assignment>();
+    for (const { assignment, event } of pending) {
+      const key = noticeKey(assignment.id, event.id);
+      if (confirmed.has(key)) {
+        event.noticedAt = Date.now();
+        touched.add(assignment);
+        sent.delete(key);
+        continue;
+      }
+      items.push({ id: key, block: noticeBlock(assignment, event, placeOf(assignment, state.links[assignment.owner.key])) });
+    }
+    for (const assignment of touched) await writeAssignment(root, assignment);
+    return items;
+  }
+
+  async function deliverToChief(ctx: ExtensionContext): Promise<void> {
+    const confirmed = await confirmedIds(ctx);
+    const mail = await chiefMailItems(ctx, confirmed);
+    const notices = await noticeItems(confirmed);
     if (disposed) return;
-    send(ctx, items, `session-message · ${[...senders].join(", ")}`);
+    const labels = [
+      ...(mail.items.length > 0 ? [`session-message · ${mail.senders.join(", ")}`] : []),
+      ...(notices.length > 0 ? ["assignment-notice"] : []),
+    ];
+    send(ctx, [...mail.items, ...notices], labels.join(" · "));
+  }
+
+  // The Chief's messages carrying an assignment that reached its owner, or
+  // never will.
+  async function trackDeliveries(): Promise<void> {
+    const root = rootOf();
+    for (const assignment of await openAssignments(root)) {
+      let changed = false;
+      for (const id of [...assignment.pending]) {
+        const record = await readMailRecord(root, id);
+        if (record && (record.deliveredAt || record.cancelledAt)) {
+          applyDelivery(assignment, record);
+          changed = true;
+        }
+      }
+      if (changed) await writeAssignment(root, assignment);
+    }
+  }
+
+  // Whether the owners of unfinished assignments still run. A machine whose
+  // sessions are unknown says nothing; a session must be missing twice in a
+  // row, and a new one gets time to start.
+  async function checkLiveness(): Promise<void> {
+    const root = rootOf();
+    const now = Date.now();
+    if (now - lastLiveness < livenessInterval) return;
+    const unfinished = (assignment: Assignment) => ["prepared", "dispatched", "working", "help"].includes(assignment.status);
+    if (!(await serialized(() => openAssignments(root))).some(unfinished)) {
+      absent.clear();
+      return;
+    }
+    lastLiveness = now;
+    let listing: Roster;
+    try {
+      listing = await roster();
+    } catch (error) {
+      lastError = `pi-roster: ${message(error)}`;
+      return;
+    }
+    await serialized(async () => {
+      for (const assignment of await openAssignments(root)) {
+        if (!unfinished(assignment)) {
+          absent.delete(assignment.id);
+          continue;
+        }
+        const machine = listing.machines.find((candidate) => candidate.id === assignment.owner.machineId);
+        if (!machine?.sessions_known) {
+          absent.delete(assignment.id);
+          continue;
+        }
+        const live = listing.sessions.find((session) => session.session.key === assignment.owner.key);
+        if (live) {
+          absent.delete(assignment.id);
+          if (assignment.place.terminal !== live.terminal) {
+            assignment.place = { ...assignment.place, terminal: live.terminal };
+            await writeAssignment(root, assignment);
+          }
+          continue;
+        }
+        const since = assignment.launchedAt ?? assignment.createdAt;
+        if ((assignment.status === "prepared" || assignment.status === "dispatched") && now - since < launchGrace) continue;
+        if (!absent.has(assignment.id)) {
+          absent.set(assignment.id, now);
+          continue;
+        }
+        absent.delete(assignment.id);
+        const where = machine.local ? "this machine" : `machine ${machine.name ?? machine.id}`;
+        if (applyAbsence(assignment, `no Pi runs session ${assignment.owner.sessionId} on ${where}`, now)) {
+          await writeAssignment(root, assignment);
+        }
+      }
+    });
   }
 
   async function deliverToPeer(ctx: ExtensionContext): Promise<void> {
@@ -503,6 +809,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         sent.delete(envelope.id);
         continue;
       }
+      // An orchestrator's assignment waits until the session is one: Pi runs
+      // /orchestrate as its first input, after this extension starts.
+      const owned = envelope.assignment ? peerAssignments.find((item) => item.id === envelope.assignment) : undefined;
+      if (owned?.kind === "orchestrator" && coordinationRole(sessionId) !== "orchestrator") continue;
       if (envelope.replyTo) history ??= await sessionMailHistory(root, sessionId);
       const original = envelope.replyTo ? history?.find((item) => item.id === envelope.replyTo) : undefined;
       items.push({ id: envelope.id, block: peerMessageBlock(envelope, original) });
@@ -561,6 +871,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         for (const id of result.contacted) lastContact.set(id, Date.now());
         if (result.problems.length > 0) lastError = result.problems.join("; ");
         if (disposed || side !== "chief") return;
+        await serialized(trackDeliveries);
+        await checkLiveness();
+        if (disposed || side !== "chief" || chiefRole(sessionId) !== "held") return;
         await serialized(() => deliverToChief(ctx));
       } else if (side === "peer") {
         await serialized(() => deliverToPeer(ctx));
@@ -657,6 +970,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     return serialized(async () => {
       const state = await readChiefMailState(root);
+      const open = await openAssignments(root);
+      const ownedBy = (key: string | null) => {
+        const ids = key ? open.filter((assignment) => assignment.owner.key === key).map((assignment) => assignment.id) : [];
+        return ids.length > 0 ? [`assignments ${ids.join(", ")}`] : [];
+      };
       const lines: string[] = [];
       const seen = new Set<string>();
       if (listing) {
@@ -680,6 +998,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
             session.machine.local ? "this machine" : `machine ${session.machine.name ?? session.machine.id}`,
             session.status.state ?? "status unknown",
             linked ? "LINKED" : session.role === "worker" ? "worker: reach it through its orchestrator" : "not linked",
+            ...ownedBy(key),
             ...(key ? [`key ${key}`] : ["session unknown"]),
           ];
           const warnings = session.warnings.length > 0 ? `\n  ${session.warnings.join("; ")}` : "";
@@ -688,7 +1007,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (relabelled) await writeChiefMailState(root, state);
       }
       const away = Object.values(state.links).filter((link) => link.state === "linked" && !seen.has(link.key))
-        .map((link) => `- ${describePeer(link)} · LINKED · not running now, or on a machine not reached; mail waits for it`);
+        .map((link) => [`- ${describePeer(link)} · LINKED`, ...ownedBy(link.key), "not running now, or on a machine not reached; mail waits for it"].join(" · "));
       const machines = (listing?.machines ?? []).filter((machine) => !machine.sessions_known)
         .map((machine) => `- ${machine.name ?? "this machine"}: ${machine.state}, its sessions are unknown, not absent`);
       const header = listing
@@ -699,10 +1018,26 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     });
   }
 
-  type MailParams = { message: string; reply_to?: string; expects_reply?: boolean; quotes?: Quote[] };
+  type MailParams = { message: string; reply_to?: string; expects_reply?: boolean; quotes?: Quote[]; assignment?: string };
 
   function inputOf(params: MailParams) {
     return { text: params.message, quotes: params.quotes, replyTo: params.reply_to?.trim() || undefined, expectsReply: params.expects_reply };
+  }
+
+  // The assignment a message from the Chief continues: the one it names, or
+  // the one the message it answers was about. It must be the target's own.
+  async function followUpOf(root: string, key: string, named: string | undefined, replyTo: string | undefined): Promise<Assignment | undefined> {
+    if (named) {
+      const assignment = await readAssignment(root, named.trim());
+      if (!assignment) throw new Error(`No assignment ${named}; ${ASSIGNMENTS_TOOL} lists them`);
+      if (assignment.owner.key !== key) throw new Error(`${assignment.id} belongs to ${assignment.owner.key}, not this session`);
+      if (!isOpen(assignment.status)) throw new Error(`${assignment.id} is ${assignment.status}; start new work as a new assignment`);
+      return assignment;
+    }
+    const original = replyTo ? await readMailRecord(root, replyTo) : undefined;
+    if (!original?.assignment) return undefined;
+    const assignment = await readAssignment(root, original.assignment);
+    return assignment && assignment.owner.key === key && isOpen(assignment.status) ? assignment : undefined;
   }
 
   function requireChief(): void {
@@ -764,6 +1099,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     parameters: Type.Object({
       session: Type.String({ description: "The linked session's key, id or orchestration ID." }),
       ...mailParameters,
+      assignment: Type.Optional(Type.String({ description: "The open assignment this continues (a3), such as a change the user asked for or an answer it needs. A reply to a message about one continues it on its own." })),
     }),
     executionMode: "sequential",
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -773,13 +1109,22 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const text = await serialized(async () => {
         const state = await readChiefMailState(root);
         const seen = inBranch(ctx);
-        const { record, duplicateOf } = await queueToSession(root, state, target.key, inputOf(params), Date.now(), (id) => seen.has(id));
+        const input = inputOf(params);
+        const assignment = await followUpOf(root, target.key, params.assignment, input.replyTo);
+        const { record, duplicateOf } = await queueToSession(root, state, target.key, { ...input, ...(assignment ? { assignment: assignment.id } : {}) }, Date.now(), (id) => seen.has(id));
         if (duplicateOf) {
           return `Message ${record.id} with the same words is still on its way to ${describePeer(target)} and has not reached it, so this one was not queued again. Once it is delivered, the same words send a new message.`;
         }
+        if (assignment) {
+          // Recorded with its assignment before the message can move.
+          assignment.messages.push(record.id);
+          assignment.pending.push(record.id);
+          addEvent(assignment, "sent", `Follow-up ${record.id}: ${firstLine(record.text)}`);
+          await writeAssignment(root, assignment);
+        }
         await writeChiefMailState(root, state);
         lastContact.delete(target.machineId);
-        return `Queued message ${record.id} for ${describePeer(target)}. It is delivered when the session next reads mail; this is not a reply.`;
+        return `Queued message ${record.id} for ${describePeer(target)}${assignment ? `, continuing ${assignment.id}` : ""}. It is delivered when the session next reads mail; this is not a reply.`;
       });
       return { content: [{ type: "text", text }], details: undefined };
     },
@@ -815,16 +1160,550 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     name: PEER_TOOL,
     label: "Message Chief of Staff",
     description: "Send the user's Chief of Staff a message: the answer to one of its messages (reply_to), or a result, decision or blocker it is waiting on. Quote the user's decisions in their words with their source. The message is queued until the Chief collects it.",
-    parameters: Type.Object(mailParameters),
+    parameters: Type.Object({
+      ...mailParameters,
+      assignment: Type.Optional(Type.String({ description: "Which of your assignments it is about (a3), when you own several; the current one otherwise." })),
+    }),
     executionMode: "sequential",
     async execute(_id, params, _signal, _onUpdate, ctx) {
       if (side !== "peer" || !sessionId) throw new Error("This session is not linked to the Chief of Staff");
       const seen = inBranch(ctx);
-      const envelope = await serialized(() => queueToChief(rootOf(), sessionId!, inputOf(params), (id) => seen.has(id)));
+      const named = params.assignment?.trim();
+      if (named && !peerAssignments.some((item) => item.id === named)) {
+        throw new Error(`This session owns no open assignment ${named}${peerAssignments.length > 0 ? `; it owns ${peerAssignments.map((item) => item.id).join(", ")}` : ""}`);
+      }
+      const assignment = named ?? currentAssignment(ctx)?.id;
+      const envelope = await serialized(() => queueToChief(rootOf(), sessionId!, { ...inputOf(params), ...(assignment ? { assignment } : {}) }, (id) => seen.has(id)));
       return {
         content: [{ type: "text", text: `Queued message ${envelope.id} for the Chief of Staff. The Chief collects it from this machine; this is not a reply.` }],
         details: undefined,
       };
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Assignments: work the Chief hands to a session it starts or links, with
+  // a return path that does not depend on the model remembering to write.
+
+  // Each link carries the open assignments its session owns, so the session
+  // knows their limits and reports on them.
+  async function refreshBriefs(root: string, state: ChiefMailState): Promise<void> {
+    const open = await openAssignments(root);
+    for (const link of Object.values(state.links)) {
+      const owned = open.filter((assignment) => assignment.owner.key === link.key).map(brief);
+      if (owned.length > 0) link.assignments = owned;
+      else delete link.assignments;
+    }
+  }
+
+  function machineFor(listing: Roster, ref: string | undefined): LaunchMachine {
+    const wanted = ref?.trim();
+    const found = wanted
+      ? listing.machines.filter((machine) => machine.name === wanted || machine.id === wanted)
+      : listing.machines.filter((machine) => machine.local);
+    if (found.length !== 1 || !found[0]!.id) {
+      const names = listing.machines.map((machine) => machine.name ?? "this machine").join(", ");
+      throw new Error(wanted ? `No machine ${wanted} in the roster (${names})` : "pi-roster did not report this machine");
+    }
+    const machine = found[0]!;
+    if (machine.state !== "connected") throw new Error(`${machine.name ?? "This machine"} is ${machine.state}; nothing can start there now`);
+    return { id: machine.id!, name: machine.name, local: machine.local };
+  }
+
+  // Records the assignment, links its owner and queues the message carrying
+  // it, in that order and before anything is sent or started. The courier
+  // moves the message on its next round.
+  async function recordAssignment(draft: AssignmentDraft, label: PeerLabel): Promise<Assignment> {
+    const root = rootOf();
+    return serialized(async () => {
+      // An unreadable mail state stops it before anything is written.
+      const state = await readChiefMailState(root);
+      const messageOf = (assignment: Assignment) => ({
+        text: assignmentText(assignment, PEER_TOOL),
+        quotes: draft.quotes,
+        assignment: assignment.id,
+      });
+      // The message that will carry it is checked as it will be sent, so an
+      // assignment too long or with a bad quote is refused with nothing written.
+      const assignment = await createAssignment(root, draft, Date.now(), (candidate) => {
+        envelopeFor(messageOf(candidate), "chief-of-staff", "check");
+      });
+      try {
+        const { link } = linkPeer(state, {
+          machineId: draft.owner.machineId,
+          sessionId: draft.owner.sessionId,
+          local: draft.owner.local,
+          label,
+        });
+        const { record } = await queueToSession(root, state, link.key, messageOf(assignment));
+        assignment.messages.push(record.id);
+        assignment.pending.push(record.id);
+        addEvent(assignment, "sent", `Message ${record.id} carries it to ${link.key}.`);
+        if (!draft.launched) assignment.status = "dispatched";
+        await writeAssignment(root, assignment);
+        await refreshBriefs(root, state);
+        await writeChiefMailState(root, state);
+        lastContact.delete(link.machineId);
+        return assignment;
+      } catch (error) {
+        // Nothing was sent: the mail state is unwritten, so the half-made
+        // assignment goes too.
+        await discardAssignment(root, assignment.id);
+        throw error;
+      }
+    });
+  }
+
+  // Starts the owner's session. A failure leaves the assignment open as
+  // failed, with its link and message in place for resume_assignment.
+  async function launchOwner(assignment: Assignment, spec: Parameters<Launcher>[0], resumed: boolean): Promise<Assignment> {
+    const root = rootOf();
+    let failure: string | undefined;
+    let result: Awaited<ReturnType<Launcher>> | undefined;
+    try {
+      result = await launcher(spec);
+    } catch (error) {
+      failure = message(error);
+    }
+    const updated = await serialized(async () => {
+      const current = (await readAssignment(root, assignment.id)) ?? assignment;
+      if (!result) {
+        addEvent(current, "launch-failed", `Its session did not start: ${failure}.`);
+        if (isOpen(current.status)) current.status = "failed";
+      } else {
+        current.place = { ...current.place, terminal: result.terminal, spaceId: result.spaceId, tabId: result.tabId, space: spec.space };
+        current.launchedAt = Date.now();
+        // Until a message it carries is in the new session's conversation,
+        // the session has time to start before it counts as missing.
+        if (isOpen(current.status)) current.status = current.pending.length > 0 ? "dispatched" : "working";
+        addEvent(current, resumed ? "resumed" : "launched",
+          `Started in Horde space "${spec.space}" on ${spec.machine.local ? "this machine" : `machine ${spec.machine.name}`}, terminal ${result.terminal}${result.warning ? `; ${result.warning}` : ""}.`);
+      }
+      await writeAssignment(root, current);
+      return current;
+    });
+    if (failure) throw new Error(`Recorded ${assignment.id}, but its session did not start: ${failure}. ${RESUME_TOOL} tries again; ${RESOLVE_TOOL} cancels it.`);
+    absent.delete(assignment.id);
+    void tick();
+    return updated;
+  }
+
+  type DelegateParams = {
+    title: string;
+    task: string;
+    expected: string;
+    limits?: string[];
+    authorized?: string[];
+    destination?: string;
+    hands_on?: boolean;
+    quotes?: Quote[];
+  };
+
+  function draftOf(params: DelegateParams, rest: Pick<AssignmentDraft, "kind" | "owner" | "place" | "reports" | "launched" | "map">): AssignmentDraft {
+    return {
+      title: params.title,
+      task: params.task,
+      expected: params.expected,
+      limits: params.limits,
+      authorized: params.authorized,
+      destination: params.destination,
+      handsOn: params.hands_on === true,
+      quotes: params.quotes,
+      ...rest,
+    };
+  }
+
+  async function localDirectory(path: string): Promise<void> {
+    if (!(await stat(path).catch(() => undefined))?.isDirectory()) throw new Error(`${path} is not a folder on this machine`);
+  }
+
+  function ownedNote(others: Assignment[]): string {
+    if (others.length === 0) return "";
+    return ` It also owns ${others.map((other) => `${other.id} ("${other.title}", ${other.status})`).join(", ")}; each is tracked on its own.`;
+  }
+
+  async function startErrand(params: DelegateParams & { cwd?: string; machine?: string }): Promise<string> {
+    const listing = await roster();
+    const machine = machineFor(listing, params.machine);
+    const cwd = params.cwd?.trim() || (machine.local ? homeOf() : undefined);
+    if (cwd && machine.local) await localDirectory(cwd);
+    const newId = newSessionId();
+    const owner = { key: peerKey(machine.id, newId), machineId: machine.id, sessionId: newId, local: machine.local, ...(machine.name ? { machineName: machine.name } : {}) };
+    const assignment = await recordAssignment(
+      draftOf(params, { kind: "errand", owner, place: { ...(cwd ? { cwd } : {}), space: ERRAND_SPACE }, reports: true, launched: true }),
+      { role: "independent", title: params.title.trim(), ...(cwd ? { cwd } : {}), ...(machine.name ? { machineName: machine.name } : {}) },
+    );
+    const started = await launchOwner(assignment, {
+      sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
+      labels: { "dotfiles.chief_assignment": assignment.id },
+    }, false);
+    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.`;
+  }
+
+  async function startOrchestrator(params: Partial<DelegateParams> & { map: string; cwd: string; expected: string; machine?: string }): Promise<string> {
+    const map = params.map.trim();
+    const cwd = params.cwd.trim();
+    if (!map) throw new Error("Name the project map the orchestrator runs");
+    if (!cwd) throw new Error("Name the checkout the orchestrator runs in: the repository on its landing branch");
+    const root = rootOf();
+    const carrying = (await openAssignments(root)).find((assignment) => assignment.map?.toLowerCase() === map.toLowerCase());
+    if (carrying) {
+      throw new Error(`${carrying.id} ("${carrying.title}", ${carrying.status}) already carries map ${map} with ${carrying.owner.key}. Route to that owner with ${ASSIGN_TOOL} or ${MESSAGE_TOOL} rather than starting a second orchestrator.`);
+    }
+    const listing = await roster();
+    const machine = machineFor(listing, params.machine);
+    if (machine.local) await localDirectory(cwd);
+    const newId = newSessionId();
+    const owner = { key: peerKey(machine.id, newId), machineId: machine.id, sessionId: newId, local: machine.local, ...(machine.name ? { machineName: machine.name } : {}) };
+    const space = `${basename(cwd)} · ${map}`;
+    const title = params.title?.trim() || `Orchestrate ${map}`;
+    const assignment = await recordAssignment(draftOf({
+      title,
+      task: params.task?.trim() || `Orchestrate the project map ${map} from ${cwd}: take the map on, keep it, and advance its frontier with workers.`,
+      expected: params.expected,
+      limits: params.limits,
+      authorized: params.authorized,
+      destination: params.destination,
+      hands_on: params.hands_on,
+      quotes: params.quotes,
+    }, { kind: "orchestrator", owner, map, place: { cwd, space }, reports: false, launched: true }),
+    { role: "orchestrator", title, cwd, ...(machine.name ? { machineName: machine.name } : {}) });
+    const started = await launchOwner(assignment, {
+      sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
+      labels: { "dotfiles.chief_assignment": assignment.id },
+    }, false);
+    return `Recorded and started orchestrator ${started.id} for map ${map}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns its tickets, workers, PRs and reviews and writes to you deliberately; you hear automatically only if a run fails or it stops.`;
+  }
+
+  async function assignSession(params: DelegateParams & { session: string; map?: string }): Promise<string> {
+    const { key, sessions } = await findInRoster(params.session.trim());
+    const session = sessions[0]!;
+    if (sessions.some((copy) => copy.this) || session.session.id === sessionId) throw new Error("That is this session, the Chief of Staff");
+    if (sessions.some((copy) => copy.role === "worker")) throw new Error("That session is a worker; its orchestrator directs it. Assign it to the orchestrator instead.");
+    if (sessions.some((copy) => copy.role === "unknown")) throw new Error(`Session ${key}'s role is unreadable; it cannot take an assignment until it is`);
+    const orchestrator = sessions.some((copy) => copy.role === "orchestrator");
+    const root = rootOf();
+    const others = (await openAssignments(root)).filter((assignment) => assignment.owner.key === key);
+    const owner = { key, machineId: session.machine.id, sessionId: session.session.id!, local: session.machine.local, ...(session.machine.name ? { machineName: session.machine.name } : {}) };
+    const assignment = await recordAssignment(draftOf(params, {
+      kind: "session",
+      owner,
+      ...(params.map?.trim() ? { map: params.map.trim() } : {}),
+      place: { ...(session.cwd ? { cwd: session.cwd } : {}), terminal: session.terminal, ...(session.place ? { space: session.place.workspace } : {}) },
+      reports: !orchestrator,
+      launched: false,
+    }), labelOf(session));
+    const link = (await serialized(() => readChiefMailState(root))).links[key];
+    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? "An orchestrator writes to you deliberately; you hear automatically only if a run fails or it stops." : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}`;
+  }
+
+  async function listAssignments(all: boolean): Promise<string> {
+    const root = rootOf();
+    return serialized(async () => {
+      const state = await readChiefMailState(root);
+      const every = await allAssignments(root);
+      const open = every.filter((assignment) => isOpen(assignment.status));
+      const closed = all ? every.filter((assignment) => !isOpen(assignment.status)).slice(-20) : [];
+      if (open.length === 0 && closed.length === 0) return all || every.length === 0 ? "No assignments." : "No open assignments.";
+      const describe = (assignment: Assignment) => describeAssignment(assignment, { where: placeOf(assignment, state.links[assignment.owner.key]), events: 3 });
+      return [
+        ...(open.length > 0 ? [`Open assignments. A delivered message does not resolve one; ${RESOLVE_TOOL} does.`, ...open.map(describe)] : ["No open assignments."]),
+        ...(closed.length > 0 ? ["", "Resolved, latest:", ...closed.map(describe)] : []),
+      ].join("\n");
+    });
+  }
+
+  async function resolve(params: { assignment: string; outcome: "done" | "cancelled"; note: string }): Promise<string> {
+    const root = rootOf();
+    return serialized(async () => {
+      const state = await readChiefMailState(root);
+      const assignment = await readAssignment(root, params.assignment.trim());
+      if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
+      resolveAssignment(assignment, params.outcome, params.note);
+      await writeAssignment(root, assignment);
+      await refreshBriefs(root, state);
+      await writeChiefMailState(root, state);
+      absent.delete(assignment.id);
+      return `${assignment.id} ("${assignment.title}") is ${params.outcome}. Its session keeps running and stays linked; it stops reporting on ${assignment.id}.`;
+    });
+  }
+
+  async function resume(params: { assignment: string; message?: string }): Promise<string> {
+    const root = rootOf();
+    const assignment = await readAssignment(root, params.assignment.trim());
+    if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
+    if (!isOpen(assignment.status)) throw new Error(`${assignment.id} is ${assignment.status}`);
+    if (!assignment.launched) throw new Error(`You did not start ${assignment.id}'s session; ask the user to resume it, or route the work again`);
+    const listing = await roster();
+    const machine = listing.machines.find((candidate) => candidate.id === assignment.owner.machineId);
+    if (!machine?.sessions_known || machine.state !== "connected") {
+      throw new Error(`${assignment.owner.machineName ?? "Its machine"} is ${machine?.state ?? "not in the roster"}; whether its session runs is unknown, so nothing is started`);
+    }
+    const running = listing.sessions.find((session) => session.session.key === assignment.owner.key);
+    if (running) throw new Error(`Its session is running (terminal ${running.terminal}); nothing to start. ${GO_TOOL} shows where.`);
+    const text = params.message?.trim() ||
+      `Your session was started again after it stopped. Carry on with assignment ${assignment.id} from where it stood, or report what blocks you.`;
+    // The follow-up is recorded and queued before the session starts.
+    const updated = await serialized(async () => {
+      const state = await readChiefMailState(root);
+      const current = (await readAssignment(root, assignment.id)) ?? assignment;
+      const { link } = linkPeer(state, {
+        machineId: current.owner.machineId,
+        sessionId: current.owner.sessionId,
+        local: current.owner.local,
+        label: state.links[current.owner.key]?.label ?? { role: current.kind === "orchestrator" ? "orchestrator" : "independent", title: current.title },
+      });
+      const { record } = await queueToSession(root, state, link.key, { text, assignment: current.id });
+      if (!current.messages.includes(record.id)) {
+        current.messages.push(record.id);
+        current.pending.push(record.id);
+      }
+      addEvent(current, "sent", `Follow-up ${record.id} for its restart: ${firstLine(text)}`);
+      await writeAssignment(root, current);
+      await refreshBriefs(root, state);
+      await writeChiefMailState(root, state);
+      lastContact.delete(link.machineId);
+      return current;
+    });
+    const started = await launchOwner(updated, {
+      sessionId: updated.owner.sessionId,
+      machine: { id: machine.id!, name: machine.name, local: machine.local },
+      ...(updated.place.cwd ? { cwd: updated.place.cwd } : {}),
+      name: updated.title,
+      space: updated.place.space ?? ERRAND_SPACE,
+      // An orchestrator comes back as one: /orchestrate restores the
+      // session's saved orchestration, or makes the one its launch never did.
+      ...(updated.kind === "orchestrator" ? { command: "/orchestrate" } : {}),
+      labels: { "dotfiles.chief_assignment": updated.id },
+    }, true);
+    return `Started ${started.id}'s session again, in the same conversation. ${placeOf(started, undefined)}.`;
+  }
+
+  async function goTo(params: { assignment: string; focus?: boolean }): Promise<string> {
+    const root = rootOf();
+    const assignment = await readAssignment(root, params.assignment.trim());
+    if (!assignment) throw new Error(`No assignment ${params.assignment}; ${ASSIGNMENTS_TOOL} lists them`);
+    let listing: Roster | undefined;
+    try {
+      listing = await roster();
+    } catch {
+      listing = undefined;
+    }
+    const live = listing?.sessions.find((session) => session.session.key === assignment.owner.key);
+    const lines = [`${assignment.id} "${assignment.title}" · ${assignment.status}: ${statusWords(assignment.status)}`];
+    if (live) {
+      const place = live.place ? `Horde ${live.place.workspace} › ${live.place.tab}` : "not shown in a Horde tab";
+      lines.push(`Session: ${place} · ${live.machine.local ? "this machine" : `machine ${live.machine.name ?? live.machine.id}`} · terminal ${live.terminal}${live.cwd ? ` · ${live.cwd}` : ""}`);
+    } else {
+      lines.push(`Session: not running now${listing ? "" : " as far as known (pi-roster failed)"}; last at ${placeOf(assignment, undefined)}.${assignment.launched && isOpen(assignment.status) ? ` ${RESUME_TOOL} starts it again.` : ""}`);
+    }
+    lines.push(`Destination: ${assignment.destination ?? "none given; the result is in its session"}`);
+    if (assignment.status === "review") lines.push("Why: its result waits for the user's hands-on review there.");
+    else if (assignment.status === "help") lines.push("Why: it asked for something; the user may want to answer it there.");
+    if (!params.focus) {
+      lines.push("Horde's focus was left alone.");
+      return lines.join("\n");
+    }
+    if (!live) throw new Error(`${lines.join("\n")}\nNothing to focus: its session is not running.`);
+    if (!live.machine.local) {
+      lines.push(`Focus was not moved: Horde focus is verified for this machine's sessions only. Open machine ${live.machine.name ?? live.machine.id}'s Horde at the place above.`);
+      return lines.join("\n");
+    }
+    await focus(live.terminal);
+    lines.push("Moved Horde's focus to its pane.");
+    return lines.join("\n");
+  }
+
+  // A run the user started by typing in this session, with no Chief mail
+  // arriving during it: the user's own conversation, not a report.
+  function userRun(runEntries: any[]): boolean {
+    if (runEntries.some((entry) => entry?.type === "custom_message" && entry.customType === MAIL_MESSAGE_TYPE)) return false;
+    const trigger = runEntries.find((entry) => entry?.type === "custom_message" || (entry?.type === "message" && entry.message?.role === "user"));
+    if (trigger?.type !== "message") return false;
+    const content = trigger.message.content;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n") : "";
+    return !HARNESS_WRAPPER.test(text);
+  }
+
+  // A linked session reports, without its model: the reply a run the
+  // Chief's mail or the harness started ended with (for an assignment that
+  // asks for that), and a run that ended in an error, once per run and once
+  // per run of failures.
+  async function reportRun(ctx: ExtensionContext, aborted: boolean): Promise<void> {
+    if (side !== "peer" || !claimHeld || !sessionId || !peerLink || peerAssignments.length === 0) return;
+    // The user interrupting, and a quota pause that resumes on its own, are
+    // not results.
+    if (aborted || pendingQuotaWait(ctx)) return;
+    const branch = ctx.sessionManager.getBranch();
+    const runEntries = branch.slice(Math.min(runStart, branch.length));
+    let entry: any;
+    for (let index = runEntries.length - 1; index >= 0; index -= 1) {
+      const candidate: any = runEntries[index];
+      if (candidate?.type === "message" && candidate.message?.role === "assistant") {
+        entry = candidate;
+        break;
+      }
+    }
+    if (!entry) return;
+    const root = rootOf();
+    const failed = entry.message.stopReason === "error";
+    // A run that worked ends a run of failures, so the next one is reported.
+    if (!failed) await clearFailures(root, sessionId);
+    if (userRun(runEntries)) return;
+    const visible = Array.isArray(entry.message.content)
+      ? entry.message.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n").trim()
+      : "";
+    const text = failed ? (entry.message.errorMessage?.trim() || "Its run ended in an error.") : visible;
+    if (!text) return;
+    const current = currentAssignment(ctx);
+    if (!current || (!failed && !current.reports)) return;
+    if (!(await claimReport(root, sessionId, entry.id))) return;
+    // One report for a run of failures, such as a provider retrying.
+    if (failed && !(await claimFailure(root, sessionId, current.id))) return;
+    const clipped = text.length > MAX_REPORT_TEXT ? `${text.slice(0, MAX_REPORT_TEXT)}\n…(cut; the rest is in the session)` : text;
+    await queueToChief(root, sessionId, { text: clipped, assignment: current.id, report: failed ? "failed" : "settled" });
+  }
+
+  // Its Pi is exiting while it owns assignments: the Chief hears so, rather
+  // than finding out from the roster later.
+  async function reportStop(reason: string): Promise<void> {
+    if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
+    const root = rootOf();
+    for (const item of peerAssignments) {
+      await queueToChief(root, sessionId, {
+        text: `This session's Pi exited (${reason}) while it owned assignment ${item.id}.`,
+        assignment: item.id,
+        report: "stopped",
+      }).catch(() => undefined);
+    }
+  }
+
+  const delegateParameters = {
+    title: Type.String({ description: "A few words naming the work, shown on its tab." }),
+    task: Type.String({ description: "What the session is to do, with whatever the user settled for it." }),
+    expected: Type.String({ description: "The promised result: what comes back, and in what form." }),
+    limits: Type.Optional(Type.Array(Type.String(), { description: "Restrictions the user set for this work, such as never submitting before approval. The standing ones (no load tests here, writing as the user only with their specific authority, asking before an irreversible or outward step they did not authorize) are always added." })),
+    authorized: Type.Optional(Type.Array(Type.String(), { description: "Specific actions the user authorized for this work, in their words, such as sending one named message or merging once checks pass. The session takes them without asking again; a hands-on review still waits for the user." })),
+    destination: Type.Optional(Type.String({ description: "Where the result lands: a file, form, ticket, document or URL." })),
+    hands_on: Type.Optional(Type.Boolean({ description: "True when the user reviews the result in person before it is final, such as a form to check before it is submitted. It then stays open after its result arrives until you resolve it with the user." })),
+    quotes: Type.Optional(Type.Array(QuoteSchema, { maxItems: MAX_QUOTES, description: "The user's decisions for this work, in their words, with where they said them." })),
+  };
+
+  function textResult(text: string) {
+    return { content: [{ type: "text" as const, text }], details: undefined };
+  }
+
+  pi.registerTool({
+    name: ERRAND_TOOL,
+    label: "Start errand",
+    description: "Start a bounded one-off the user asked for, such as research, a draft or a form to prepare, in a new ordinary Pi session of its own: no orchestration, worktree or PR watch, and it keeps running if you stop. The assignment, its limits and the promised result are recorded before it starts. Its final replies, questions, failures and stopping come back to you. Route to an existing owner first; for project work, use a map and an orchestrator.",
+    parameters: Type.Object({
+      ...delegateParameters,
+      cwd: Type.Optional(Type.String({ description: "The folder it works in, on its machine; the machine's home when left out." })),
+      machine: Type.Optional(Type.String({ description: "The machine to run it on, by its name in list_sessions; this machine when left out." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await startErrand(params));
+    },
+  });
+
+  pi.registerTool({
+    name: ORCHESTRATOR_TOOL,
+    label: "Start orchestrator",
+    description: "Start a new orchestrator for a project Tickets map, when the user wants that map executed and no session owns it: a new Pi session in the repository's landing checkout that makes itself an orchestrator and receives the map as its assignment. It then owns the map's tickets, workers, PRs and reviews. If an orchestrator already runs the map, route to it with assign_session or message_session instead.",
+    parameters: Type.Object({
+      map: Type.String({ description: "The project map ticket, as the repository's Tickets project names it." }),
+      cwd: Type.String({ description: "The repository checkout on its landing branch, where the orchestrator runs." }),
+      expected: delegateParameters.expected,
+      title: Type.Optional(delegateParameters.title),
+      task: Type.Optional(Type.String({ description: "What to do with the map beyond executing it, with whatever the user settled for it." })),
+      limits: delegateParameters.limits,
+      authorized: delegateParameters.authorized,
+      destination: delegateParameters.destination,
+      hands_on: delegateParameters.hands_on,
+      quotes: delegateParameters.quotes,
+      machine: Type.Optional(Type.String({ description: "The machine to run it on, by its name in list_sessions; this machine when left out." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await startOrchestrator(params));
+    },
+  });
+
+  pi.registerTool({
+    name: ASSIGN_TOOL,
+    label: "Assign to session",
+    description: "Hand work to an existing orchestrator or ordinary session that owns it or should: a map to run, a task, a question to research. It links the session if needed, records the assignment, its limits and the promised result, then sends it. An ordinary session's final replies come back to you; an orchestrator writes deliberately. Workers stay with their orchestrator.",
+    parameters: Type.Object({
+      session: Type.String({ description: `The session's id or key from ${LIST_TOOL}, or an orchestration ID.` }),
+      ...delegateParameters,
+      map: Type.Optional(Type.String({ description: "The project map ticket it carries, if any." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await assignSession(params));
+    },
+  });
+
+  pi.registerTool({
+    name: ASSIGNMENTS_TOOL,
+    label: "Assignments",
+    description: "List the work you handed out that is not resolved: each assignment's owner and where it runs, what was promised, where it stands and its latest events.",
+    parameters: Type.Object({
+      all: Type.Optional(Type.Boolean({ description: "Also list the latest resolved assignments." })),
+    }),
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await listAssignments(params.all === true));
+    },
+  });
+
+  pi.registerTool({
+    name: RESOLVE_TOOL,
+    label: "Resolve assignment",
+    description: "Record that an assignment is done (its result accepted) or cancelled (called off). A delivered or answered message never resolves one. One waiting on the user's hands-on review is resolved only once the user has acted on it.",
+    parameters: Type.Object({
+      assignment: Type.String({ description: "The assignment's id, such as a3." }),
+      outcome: Type.Unsafe<"done" | "cancelled">(StringEnum(["done", "cancelled"] as const, { description: "done: the result is accepted. cancelled: the work is called off." })),
+      note: Type.String({ description: "What settled it, such as the user approving the form, or why it was called off." }),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await resolve(params));
+    },
+  });
+
+  pi.registerTool({
+    name: RESUME_TOOL,
+    label: "Resume assignment",
+    description: "Start the session of an assignment you started again, in the same conversation, after it stopped or failed to start. It refuses while the session runs. The session gets a follow-up to carry on.",
+    parameters: Type.Object({
+      assignment: Type.String({ description: "The assignment's id, such as a3." }),
+      message: Type.Optional(Type.String({ description: "What the session should do now; by default, carry on from where it stood." })),
+    }),
+    executionMode: "sequential",
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await resume(params));
+    },
+  });
+
+  pi.registerTool({
+    name: GO_TOOL,
+    label: "Go to assignment",
+    description: "Say exactly where an assignment's session and result are, for the user to go hands-on: the Horde tab and terminal, the machine, and the destination. With focus, it moves Horde's focus to that session's pane; use focus only when the user asks to be taken there.",
+    parameters: Type.Object({
+      assignment: Type.String({ description: "The assignment's id, such as a3." }),
+      focus: Type.Optional(Type.Boolean({ description: "Move Horde's focus there. Only when the user asks." })),
+    }),
+    async execute(_id, params) {
+      requireChief();
+      return textResult(await goTo(params));
     },
   });
 
@@ -861,27 +1740,43 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (event.reason === "reload") {
       claimHeld = false;
       mailHolderTokens().delete(token);
-    } else await releaseClaim();
+    } else {
+      await serialized(() => reportStop(event.reason)).catch(() => undefined);
+      await releaseClaim();
+    }
     side = undefined;
+    peerAssignments = [];
   });
 
   pi.on("session_tree", () => syncTools());
 
   pi.on("before_agent_start", (event) => {
-    if (side === "peer") event.systemPromptOptions.sections.chief_of_staff_link = LINKED_SESSION_GUIDANCE;
+    if (side !== "peer") return;
+    event.systemPromptOptions.sections.chief_of_staff_link = LINKED_SESSION_GUIDANCE;
+    if (peerAssignments.length > 0) event.systemPromptOptions.sections.chief_of_staff_assignment = assignmentGuidance(peerAssignments);
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     agentRunning = true;
+    runStart = ctx.sessionManager.getBranch().length;
     void tick();
   });
 
   // A steer still unseen once the run settles was dropped, as by an abort:
   // it is sent again. The same ID twice is better than a lost message.
-  pi.on("agent_settled", (_event, ctx) => {
+  // A linked session that owns assignments reports the run.
+  pi.on("agent_settled", async (event, ctx) => {
     agentRunning = false;
     const seen = inBranch(ctx);
     for (const id of [...sent.keys()]) if (!seen.has(id)) sent.delete(id);
+    try {
+      // Deliveries now on disk are recorded before the report, so the Chief
+      // learns the assignment arrived no later than its result.
+      if (side === "peer") await serialized(() => deliverToPeer(ctx));
+      await serialized(() => reportRun(ctx, event?.aborted === true));
+    } catch (error) {
+      lastError = message(error);
+    }
     void tick();
   });
 
@@ -894,7 +1789,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       const root = rootOf();
       const read = inBranch(ctx);
       const text = side === "chief"
-        ? await serialized(async () => chiefOpenMail(await readChiefMailState(root), await mailHistory(root), read))
+        ? await serialized(async () => {
+          const state = await readChiefMailState(root);
+          const mail = chiefOpenMail(state, await mailHistory(root), read);
+          const assignments = openAssignmentsSection(await openAssignments(root), state);
+          if (!assignments) return mail;
+          return mail ? `${mail}${assignments}` : `## Chief of Staff assignments\nHarness state after compaction.${assignments}`;
+        })
         : peerOpenMail(await sessionMailHistory(root, sessionId), read);
       if (!text || disposed) return;
       pi.sendMessage({ customType: OPEN_MAIL_TYPE, content: text, display: false }, { triggerTurn: false });

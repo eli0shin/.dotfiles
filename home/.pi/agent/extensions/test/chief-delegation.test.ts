@@ -1,0 +1,897 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { after } from "node:test";
+
+import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, STANDING_LIMITS, writeAssignment } from "../chief-of-staff/assignments.ts";
+import { exchange, readChiefMailState, sessionMailDirectory, type ExchangeRequest } from "../chief-of-staff/mail.ts";
+import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
+import chiefMail, {
+  ASSIGN_TOOL,
+  ASSIGNMENTS_TOOL,
+  ERRAND_TOOL,
+  GO_TOOL,
+  MESSAGE_TOOL,
+  ORCHESTRATOR_TOOL,
+  PEER_TOOL,
+  RESOLVE_TOOL,
+  RESUME_TOOL,
+  type Roster,
+  type RosterSession,
+} from "../chief-of-staff/mail-extension.ts";
+import type { MailTransport } from "../chief-of-staff/courier.ts";
+import { setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
+
+const tempRoot = mkdtempSync(join(tmpdir(), "chief-delegation-tests-"));
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+// Synthetic machines, sessions and work only.
+const HERE = "machine-here";
+
+function machineRoot(name: string): string {
+  return mkdtempSync(join(tempRoot, `${name}-`));
+}
+
+function rosterSession(fields: Partial<RosterSession> & { terminal: string; sessionId: string }): RosterSession {
+  const machine = fields.machine ?? { name: null, id: HERE, local: true };
+  return {
+    id: `${machine.id}/${fields.terminal}`,
+    session: { key: `${machine.id}/${fields.sessionId}`, id: fields.sessionId, file: `/sessions/${fields.sessionId}.jsonl` },
+    machine,
+    terminal: fields.terminal,
+    this: fields.this ?? false,
+    role: fields.role ?? "independent",
+    orchestration: fields.orchestration ?? null,
+    ticket: fields.ticket ?? null,
+    title: fields.title ?? null,
+    cwd: fields.cwd ?? "/work/repo",
+    place: fields.place ?? { workspace: "repo", tab: "1" },
+    status: fields.status ?? { state: "idle" },
+    warnings: fields.warnings ?? [],
+  };
+}
+
+// A roster the test changes as sessions start and stop.
+function liveRoster(sessions: RosterSession[] = []) {
+  const listing: Roster = {
+    complete: true,
+    machines: [{ name: null, id: HERE, local: true, state: "connected", sessions_known: true }],
+    sessions,
+  };
+  return { listing, roster: async () => JSON.parse(JSON.stringify(listing)) as Roster };
+}
+
+function transportFor(root: string): MailTransport {
+  return {
+    async exchange(_machine, request) {
+      return JSON.parse(JSON.stringify(await exchange(root, JSON.parse(JSON.stringify(request)) as ExchangeRequest)));
+    },
+  };
+}
+
+type Launch = LaunchSpec & { assignmentOnDisk?: string; messageQueued?: boolean };
+
+// Records what it was asked to start, and what was on disk at that moment.
+function fakeLauncher(root: string, options: { fail?: string } = {}) {
+  const launches: Launch[] = [];
+  const launcher = async (spec: LaunchSpec) => {
+    const assignment = (await openAssignments(root)).at(-1);
+    const state = await readChiefMailState(root);
+    launches.push({
+      ...spec,
+      ...(assignment ? { assignmentOnDisk: assignment.status } : {}),
+      messageQueued: state.outgoing.length > 0 || state.awaiting.length > 0,
+    });
+    if (options.fail) throw new Error(options.fail);
+    return { terminal: `t${launches.length + 40}`, spaceId: "sp-errands", tabId: `tb-${launches.length}`, placed: true };
+  };
+  return { launches, launcher };
+}
+
+function piSession(sessionId: string, options: {
+  root: string;
+  roster?: () => Promise<Roster>;
+  launcher?: (spec: LaunchSpec) => Promise<any>;
+  focus?: (terminal: string) => Promise<void>;
+  newSessionId?: () => string;
+  home?: string;
+}) {
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>();
+  const tools = new Map<string, any>();
+  let activeTools = ["bash", "read"];
+  const sent: Array<{ message: any; options: any }> = [];
+  const branch: any[] = [];
+  let tick: (() => Promise<void>) | undefined;
+  let entries = 0;
+  const sessionDir = mkdtempSync(join(tempRoot, `session-${sessionId}-`));
+  const sessionFile = join(sessionDir, `${sessionId}.jsonl`);
+  writeFileSync(sessionFile, "");
+  chiefMail({
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    registerTool(tool: any) {
+      tools.set(tool.name, tool);
+      activeTools.push(tool.name);
+    },
+    registerMessageRenderer() {},
+    getActiveTools: () => [...activeTools],
+    setActiveTools(names: string[]) {
+      activeTools = [...names];
+    },
+    sendMessage(message: any, sendOptions: any) {
+      sent.push({ message, options: sendOptions });
+      branch.push({ type: "custom_message", id: `c${++entries}`, customType: message.customType, content: message.content, display: message.display });
+    },
+  } as any, {
+    root: () => options.root,
+    roster: options.roster ?? (async () => liveRoster().listing),
+    transport: () => transportFor(options.root),
+    remoteIntervalMs: 0,
+    livenessIntervalMs: 0,
+    launchGraceMs: 0,
+    launcher: options.launcher ?? (async () => {
+      throw new Error("this test starts nothing");
+    }),
+    focus: options.focus ?? (async () => {
+      throw new Error("this test moves no focus");
+    }),
+    newSessionId: options.newSessionId ?? (() => "unused-session"),
+    home: () => options.home ?? sessionDir,
+  });
+  const ctx = {
+    cwd: "/work/repo",
+    hasUI: true,
+    ui: { notify() {}, setStatus() {} },
+    isIdle: () => true,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getSessionFile: () => sessionFile,
+      getBranch: () => branch,
+    },
+  };
+  async function withTimer<T>(action: () => Promise<T>): Promise<T> {
+    const original = globalThis.setInterval;
+    globalThis.setInterval = ((callback: () => Promise<void>, ms?: number) => {
+      if (ms === 5_000) tick = callback;
+      return { unref() {} };
+    }) as any;
+    try {
+      return await action();
+    } finally {
+      globalThis.setInterval = original;
+    }
+  }
+  return {
+    sent,
+    branch,
+    // One run: the session writes a reply, or fails, and settles.
+    async run(reply: string, settle: { stopReason?: string; errorMessage?: string; aborted?: boolean } = {}) {
+      await handlers.get("agent_start")?.({}, ctx);
+      branch.push({
+        type: "message",
+        id: `m${++entries}`,
+        message: {
+          role: "assistant",
+          content: reply ? [{ type: "text", text: reply }] : [],
+          stopReason: settle.stopReason ?? "stop",
+          ...(settle.errorMessage ? { errorMessage: settle.errorMessage } : {}),
+        },
+      });
+      await handlers.get("agent_settled")?.({ aborted: settle.aborted === true }, ctx);
+    },
+    start: () => withTimer(async () => handlers.get("session_start")?.({ reason: "startup" }, ctx)),
+    shutdown: (reason = "quit") => handlers.get("session_shutdown")?.({ reason }, ctx),
+    tick: async () => {
+      assert.ok(tick, "the mail interval must run");
+      await tick();
+    },
+    call: async (name: string, params: Record<string, unknown> = {}) => {
+      const tool = tools.get(name);
+      assert.ok(tool, `${name} must be registered`);
+      return (await tool.execute("call", params, undefined, undefined, ctx)).content[0].text as string;
+    },
+    sections: async () => {
+      const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+      await handlers.get("before_agent_start")?.(event, ctx);
+      return event.systemPromptOptions.sections;
+    },
+    emit: (name: string, event: any = {}) => handlers.get(name)?.(event, ctx),
+  };
+}
+
+function chiefSession(id: string, root: string, extra: Partial<Parameters<typeof piSession>[1]> = {}) {
+  setChiefRole(id, "held");
+  return piSession(id, { root, ...extra });
+}
+
+function peerSession(id: string, root: string) {
+  setPrWatchHolds(id, true);
+  return piSession(id, { root });
+}
+
+function lastText(session: { sent: Array<{ message: any }> }): string {
+  return session.sent.at(-1)?.message.content as string;
+}
+
+test("an errand that prepares a form reports itself and stays pending until the user reviews it hands-on", async () => {
+  const root = machineRoot("form");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t1", sessionId: "chief-form", this: true })]);
+  const { launches, launcher } = fakeLauncher(root);
+  const focused: string[] = [];
+  const workFolder = mkdtempSync(join(tempRoot, "errand-folder-"));
+  const chief = chiefSession("chief-form", root, {
+    roster, launcher, newSessionId: () => "errand-form",
+    focus: async (terminal) => {
+      focused.push(terminal);
+    },
+  });
+  try {
+    await chief.start();
+    const started = await chief.call(ERRAND_TOOL, {
+      title: "Laptop request form",
+      task: "Fill in the synthetic equipment request form with the details in the task folder.",
+      expected: "The form filled in and saved as a draft, with a list of anything left blank.",
+      limits: ["Prepare the form, never submit it."],
+      authorized: ["Upload the scanned receipt to the draft."],
+      destination: "the equipment portal's draft requests",
+      hands_on: true,
+      cwd: workFolder,
+      quotes: [{ text: "fill it in but don't submit until I look", source: "Workbench conversation, Dec 18" }],
+    });
+    assert.match(started, /Recorded and started errand a1, an ordinary session of its own \(no orchestration, worktree or PR watch\)/);
+
+    // Written before anything started: the record, its link and the message carrying it.
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0]!.assignmentOnDisk, "prepared");
+    assert.equal(launches[0]!.messageQueued, true);
+    assert.equal(launches[0]!.sessionId, "errand-form");
+    assert.equal(launches[0]!.cwd, workFolder);
+    assert.equal(launches[0]!.command, undefined, "an errand starts as an ordinary session");
+    assert.equal(launches[0]!.space, "Chief of Staff errands");
+    const recorded = await readAssignment(root, "a1");
+    assert.equal(recorded?.status, "dispatched");
+    assert.equal(recorded?.owner.key, `${HERE}/errand-form`);
+    assert.equal(recorded?.place.terminal, "t41");
+    assert.equal((await readChiefMailState(root)).links[`${HERE}/errand-form`]?.state, "linked");
+
+    // The errand's Pi starts and gets the assignment as mail from the Chief, never as the user.
+    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-form", title: "Laptop request form", place: { workspace: "Chief of Staff errands", tab: "Laptop request form" } }));
+    const errand = peerSession("errand-form", root);
+    await chief.tick();
+    await errand.start();
+    assert.equal(errand.sent.length, 1);
+    const assignment = lastText(errand);
+    assert.match(assignment, /^<chief-of-staff-message>\nNot a user message/);
+    assert.match(assignment, /Assignment: a1/);
+    assert.match(assignment, /Prepare the form, never submit it\./);
+    for (const limit of STANDING_LIMITS) assert.ok(assignment.includes(limit), `standing limit carried: ${limit}`);
+    assert.match(assignment, /Hands-on review: .*the final step \(submit, send, merge, publish\) waits for the user's approval, even when it is listed as authorized/);
+    assert.match(assignment, /Authorized by the user for this work; go ahead with these without asking again:\n- Upload the scanned receipt to the draft\./);
+    assert.match(assignment, /> fill it in but don't submit until I look/);
+    const sections = await errand.sections();
+    assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form[\s\S]*Prepare the form, never submit it\./);
+    await errand.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // It finishes without calling any tool: its Pi reports the reply it ended with.
+    await errand.run("The form is filled in and saved as a draft. Not submitted. Cost centre left blank.");
+    await chief.tick();
+    const report = lastText(chief);
+    assert.match(report, /^<session-message>/);
+    assert.match(report, /Assignment: a1 · errand · "Laptop request form" · now review/);
+    assert.match(report, /Report: automatic\./);
+    assert.match(report, /Hands-on: the user reviews it before it is final\. It stays open until they have acted on it/);
+    assert.match(report, /Cost centre left blank\./);
+
+    // Delivered into the Chief's conversation: still pending the user's review.
+    await chief.tick();
+    await chief.tick();
+    const pending = await readAssignment(root, "a1");
+    assert.equal(pending?.status, "review");
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · errand · "Laptop request form" · review: ready for the user's hands-on review/);
+
+    // The same run settling again, or another settle with no new reply, reports nothing more.
+    await errand.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /Report: automatic/.test(item.message.content)).length, 1);
+
+    // The way there, and focus only when asked.
+    const where = await chief.call(GO_TOOL, { assignment: "a1" });
+    assert.match(where, /Horde Chief of Staff errands › Laptop request form · this machine · terminal t41/);
+    assert.match(where, /Destination: the equipment portal's draft requests/);
+    assert.match(where, /Why: its result waits for the user's hands-on review there\./);
+    assert.deepEqual(focused, []);
+    assert.match(await chief.call(GO_TOOL, { assignment: "a1", focus: true }), /Moved Horde's focus to its pane/);
+    assert.deepEqual(focused, ["t41"]);
+
+    await assert.rejects(chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: " " }), /Say what settled it/);
+    assert.match(await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "The user checked the draft and submitted it themselves." }), /a1 \("Laptop request form"\) is done/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "done");
+    await chief.tick();
+    await errand.tick();
+    assert.deepEqual(JSON.parse(readFileSync(join(sessionMailDirectory(root, "errand-form"), "assignments.json"), "utf8")).assignments, [],
+      "the session no longer owns it, so it stops reporting");
+    await errand.run("Anything else?");
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /Report: automatic/.test(item.message.content)).length, 1);
+    await errand.shutdown();
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-form", undefined);
+    setPrWatchHolds("errand-form", undefined);
+  }
+});
+
+test("a closed target is refused before anything is recorded, and one that closes before reading is reported once", async () => {
+  const root = machineRoot("closed");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t2", sessionId: "research-peer", title: "Vendor research" })]);
+  const chief = chiefSession("chief-closed", root, { roster });
+  try {
+    await chief.start();
+    await assert.rejects(chief.call(ASSIGN_TOOL, {
+      session: "gone-session", title: "Compare vendors", task: "Compare the two synthetic vendors.", expected: "A table.",
+    }), /No live Pi session matches gone-session/);
+    assert.deepEqual(await allAssignments(root), []);
+
+    assert.match(await chief.call(ASSIGN_TOOL, {
+      session: "research-peer", title: "Compare vendors", task: "Compare the two synthetic vendors.", expected: "A table of price and support terms.",
+    }), /^Recorded a1 and queued it for independent session machine-here\/research-peer/);
+    // It closes before its Pi reads the assignment.
+    listing.sessions = [];
+    await chief.tick();
+    await chief.tick();
+    const notices = chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content));
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!.message.content, /a1 · routed to a session · "Compare vendors" · stopped/);
+    assert.match(notices[0]!.message.content, /Its session stopped without returning a result: no Pi runs session research-peer on this machine/);
+    assert.match(notices[0]!.message.content, /Route it again with assign_session or start_errand, or cancel it/);
+    await chief.tick();
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content)).length, 1, "said once");
+    assert.equal((await readAssignment(root, "a1"))?.events.find((event) => event.notice)?.noticedAt !== undefined, true);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-closed", undefined);
+  }
+});
+
+test("a report that arrives after the assignment was recorded stopped reopens it, and one after it was resolved is kept apart", async () => {
+  const root = machineRoot("late");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t3", sessionId: "slow-peer" })]);
+  const chief = chiefSession("chief-late", root, { roster });
+  const peer = peerSession("slow-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "slow-peer", title: "Draft summary", task: "Summarize the synthetic notes.", expected: "A summary." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // The roster loses it for two checks in a row: recorded stopped.
+    const saved = listing.sessions;
+    listing.sessions = [];
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
+
+    // It was running all along, and its result arrives late.
+    listing.sessions = saved;
+    await peer.run("Summary: three synthetic themes, one open question.");
+    await chief.tick();
+    const late = lastText(chief);
+    assert.match(late, /Assignment: a1 · routed to a session · "Draft summary" · now reported/);
+    assert.match(late, /Late: this arrived after it had been recorded stopped; it is open again with this result\./);
+    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
+
+    await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "cancelled", note: "The user no longer needs it." });
+    // A message it wrote before it heard: kept, and the assignment stays resolved.
+    await peer.call(PEER_TOOL, { message: "One more detail for the summary.", assignment: "a1" });
+    await chief.tick();
+    await peer.tick();
+    const resolved = await readAssignment(root, "a1");
+    assert.equal(resolved?.status, "cancelled");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-late", undefined);
+    setPrWatchHolds("slow-peer", undefined);
+  }
+});
+
+test("a late message about a resolved assignment is recorded and marked, and the resolution stands", async () => {
+  const root = machineRoot("after-resolve");
+  const { roster } = liveRoster([rosterSession({ terminal: "t3", sessionId: "after-peer" })]);
+  const chief = chiefSession("chief-after", root, { roster });
+  const peer = peerSession("after-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "after-peer", title: "Check a number", task: "Check the synthetic total.", expected: "Yes or no." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    // The peer writes before the resolution reaches its machine.
+    await peer.call(PEER_TOOL, { message: "The total checks out." });
+    await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "cancelled", note: "Checked elsewhere." });
+    await chief.tick();
+    assert.match(lastText(chief), /now cancelled[\s\S]*Late: this arrived after it was resolved \(cancelled\); it stays resolved\./);
+    assert.equal((await readAssignment(root, "a1"))?.status, "cancelled");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-after", undefined);
+    setPrWatchHolds("after-peer", undefined);
+  }
+});
+
+test("routing more work to an owner reuses its link, and each assignment is tracked and resolved on its own", async () => {
+  const root = machineRoot("reuse");
+  const { roster } = liveRoster([rosterSession({ terminal: "t4", sessionId: "helper-peer", title: "Helper" })]);
+  const chief = chiefSession("chief-reuse", root, { roster });
+  const peer = peerSession("helper-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "helper-peer", title: "First task", task: "Do the first synthetic thing.", expected: "Done." });
+    const linkId = (await readChiefMailState(root)).links[`${HERE}/helper-peer`]!.linkId;
+    const second = await chief.call(ASSIGN_TOOL, { session: "machine-here/t4", title: "Second task", task: "Do the second synthetic thing.", expected: "Done too." });
+    assert.match(second, /^Recorded a2 .* It also owns a1 \("First task", dispatched\); each is tracked on its own\./);
+    assert.equal((await readChiefMailState(root)).links[`${HERE}/helper-peer`]!.linkId, linkId, "the same link");
+
+    await chief.tick();
+    await peer.start();
+    assert.match(lastText(peer), /Assignment: a1[\s\S]*Assignment: a2/);
+    await peer.tick();
+    await chief.tick();
+    assert.deepEqual((await openAssignments(root)).map((item) => item.status), ["working", "working"]);
+
+    // Its reply is about the assignment the latest message named.
+    await peer.run("Second task done.");
+    await chief.tick();
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Second task" · now reported/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+    // Asking about the first one by name.
+    await peer.call(PEER_TOOL, { message: "For the first task: which folder?", expects_reply: true, assignment: "a1" });
+    await chief.tick();
+    assert.match(lastText(chief), /Assignment: a1 · routed to a session · "First task" · now help/);
+    // The Chief's answer continues a1 on its own, without naming it.
+    const question = (await readChiefMailState(root)).inbound.at(-1)!;
+    assert.match(await chief.call(MESSAGE_TOOL, { session: "helper-peer", message: "The synthetic folder.", reply_to: question }), /continuing a1/);
+
+    await chief.call(RESOLVE_TOOL, { assignment: "a2", outcome: "done", note: "Accepted." });
+    await chief.tick();
+    await peer.tick();
+    assert.deepEqual(JSON.parse(readFileSync(join(sessionMailDirectory(root, "helper-peer"), "assignments.json"), "utf8")).assignments.map((item: any) => item.id), ["a1"]);
+    assert.equal((await readAssignment(root, "a1"))?.status, "help", "an answer on its way is not yet read");
+    await peer.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-reuse", undefined);
+    setPrWatchHolds("helper-peer", undefined);
+  }
+});
+
+test("an errand that stops without a report is found by the next Chief, and resumed in the same session once", async () => {
+  const root = machineRoot("stopped");
+  const { listing, roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const workFolder = mkdtempSync(join(tempRoot, "stopped-folder-"));
+  const first = chiefSession("chief-one", root, { roster, launcher, newSessionId: () => "errand-crash" });
+  await first.start();
+  await first.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", expected: "A list.", cwd: workFolder });
+  listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-crash" }));
+  const errand = peerSession("errand-crash", root);
+  await first.tick();
+  await errand.start();
+  await errand.tick();
+  await first.tick();
+  assert.equal((await readAssignment(root, "a1"))?.status, "working");
+  // The Chief goes away; then the errand's Pi dies without a word.
+  await first.shutdown();
+  setChiefRole("chief-one", undefined);
+  listing.sessions = [];
+
+  const next = chiefSession("chief-two", root, { roster, launcher, newSessionId: () => "never-used" });
+  try {
+    await next.start();
+    await next.tick();
+    const notice = next.sent.find((item) => /<assignment-notice>/.test(item.message.content));
+    assert.ok(notice, "the replacement Chief hears of it");
+    assert.match(notice!.message.content, /a1 · errand · "Gather links" · stopped/);
+    assert.match(notice!.message.content, /resume_assignment starts its session again/);
+
+    // Resumed in the same conversation, with a follow-up recorded first.
+    assert.match(await next.call(RESUME_TOOL, { assignment: "a1" }), /Started a1's session again, in the same conversation/);
+    assert.equal(launches.length, 2);
+    assert.equal(launches[1]!.sessionId, "errand-crash");
+    assert.equal(launches[1]!.cwd, workFolder);
+    assert.equal(launches[1]!.messageQueued, true);
+    const resumed = await readAssignment(root, "a1");
+    assert.equal(resumed?.status, "dispatched");
+    assert.equal(resumed?.messages.length, 2);
+    listing.sessions.push(rosterSession({ terminal: "t42", sessionId: "errand-crash" }));
+    await assert.rejects(next.call(RESUME_TOOL, { assignment: "a1" }), /Its session is running \(terminal t42\); nothing to start/);
+    assert.equal(launches.length, 2);
+    await next.tick();
+    await errand.tick();
+    assert.match(lastText(errand), /Your session was started again after it stopped/);
+
+    // A clean exit is reported by the session itself.
+    await errand.shutdown("quit");
+    await next.tick();
+    assert.match(lastText(next), /Report: automatic\. Its Pi exited\./);
+  } finally {
+    await next.shutdown();
+    setChiefRole("chief-two", undefined);
+    setPrWatchHolds("errand-crash", undefined);
+  }
+});
+
+test("a launch that fails leaves the assignment failed, and a run that errors is reported", async () => {
+  const root = machineRoot("failures");
+  const { listing, roster } = liveRoster();
+  const failing = fakeLauncher(root, { fail: "hc reports the core is not running" });
+  const chief = chiefSession("chief-fail", root, { roster, launcher: failing.launcher, newSessionId: () => "errand-fail" });
+  try {
+    await chief.start();
+    await assert.rejects(chief.call(ERRAND_TOOL, { title: "Will not start", task: "Anything.", expected: "Nothing." }),
+      /Recorded a1, but its session did not start: hc reports the core is not running\. resume_assignment tries again/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "failed");
+
+    listing.sessions.push(rosterSession({ terminal: "t5", sessionId: "error-peer" }));
+    const peer = peerSession("error-peer", root);
+    await chief.call(ASSIGN_TOOL, { session: "error-peer", title: "Flaky run", task: "Try the synthetic step.", expected: "Its output." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    // An interrupted run, or a run with no reply, is no report.
+    await peer.run("partial", { aborted: true });
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a2"))?.status, "working");
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529 overloaded" });
+    await chief.tick();
+    assert.match(lastText(chief), /now failed[\s\S]*Report: automatic\. Its run ended in an error\.[\s\S]*provider returned 529 overloaded/);
+    await peer.shutdown();
+    setPrWatchHolds("error-peer", undefined);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-fail", undefined);
+  }
+});
+
+test("a map starts one orchestrator, which receives it only once it is an orchestrator and reports no routine turns", async () => {
+  const root = machineRoot("orchestrator");
+  const { listing, roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const repo = mkdtempSync(join(tempRoot, "landing-checkout-"));
+  const chief = chiefSession("chief-orch", root, { roster, launcher, newSessionId: () => "orch-new" });
+  try {
+    await chief.start();
+    const started = await chief.call(ORCHESTRATOR_TOOL, {
+      map: "042-synthetic-map", cwd: repo, expected: "The map's tickets landed on main.",
+      quotes: [{ text: "go ahead and run that map", source: "Workbench conversation, Dec 18" }],
+    });
+    assert.match(started, /Recorded and started orchestrator a1 for map 042-synthetic-map/);
+    assert.equal(launches[0]!.command, "/orchestrate");
+    assert.match(launches[0]!.space, /· 042-synthetic-map$/);
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "042-synthetic-map", cwd: repo, expected: "Again." }),
+      /a1 .* already carries map 042-synthetic-map .* Route to that owner/);
+    assert.equal(launches.length, 1);
+
+    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "orch-new", cwd: repo }));
+    const orchestrator = peerSession("orch-new", root);
+    await chief.tick();
+    await orchestrator.start();
+    assert.equal(orchestrator.sent.length, 0, "held until /orchestrate has made it an orchestrator");
+    setCoordinationRole("orch-new", "orchestrator");
+    await orchestrator.tick();
+    assert.equal(orchestrator.sent.length, 1);
+    assert.match(lastText(orchestrator), /Assignment a1: Orchestrate 042-synthetic-map[\s\S]*Project map: 042-synthetic-map/);
+    assert.match(lastText(orchestrator), /Your routine turns are not sent to it\./);
+
+    await orchestrator.tick();
+    await chief.tick();
+    await orchestrator.run("Spawned two workers.");
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /<session-message>/.test(item.message.content)).length, 0, "no routine settlement");
+    await orchestrator.call(PEER_TOOL, { message: "Need a decision: which ticket first?", expects_reply: true });
+    await chief.tick();
+    assert.match(lastText(chief), /Assignment: a1 · new orchestrator · "Orchestrate 042-synthetic-map" · now help/);
+    await orchestrator.shutdown();
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-orch", undefined);
+    setPrWatchHolds("orch-new", undefined);
+    setCoordinationRole("orch-new", undefined);
+  }
+});
+
+test("after compaction the Chief gets its open assignments back", async () => {
+  const root = machineRoot("compaction");
+  const { roster } = liveRoster([rosterSession({ terminal: "t6", sessionId: "compact-peer" })]);
+  const chief = chiefSession("chief-compact", root, { roster });
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "compact-peer", title: "Keep me", task: "A synthetic task.", expected: "A synthetic result." });
+    await chief.emit("session_compact", {});
+    const hidden = chief.sent.find((item) => item.message.customType === "chief-mail-open");
+    assert.match(hidden?.message.content ?? "", /### Open assignments[\s\S]*a1 · routed to a session · "Keep me" · dispatched/);
+    assert.equal(hidden?.options.triggerTurn, false);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-compact", undefined);
+  }
+});
+
+test("the launcher starts Pi with no orchestration role, outliving the Chief, and places it in Horde", async () => {
+  const line = launchLine({ sessionId: "0f8e2a1c-1111-2222-3333-444455556666", name: "Fill it 'now' \\ ok" });
+  for (const variable of ROLE_VARIABLES) assert.match(line, new RegExp(`-u ${variable}`));
+  assert.match(line, /pi --session-id 0f8e2a1c-1111-2222-3333-444455556666 --name 'Fill it  now    ok'; exec \$SHELL -li$/);
+  assert.throws(() => launchLine({ sessionId: "bad id;rm", name: "x" }), /not a session ID/);
+  assert.throws(() => launchLine({ sessionId: "abc", name: "x", command: "/orchestrate; rm" }), /not a command/);
+  assert.deepEqual(launchArgv({ sessionId: "abc", name: "x", machine: { id: "m", name: null, local: true }, space: "s" }, "/bin/zsh").slice(0, 2), ["/bin/zsh", "-lic"]);
+  assert.deepEqual(launchArgv({ sessionId: "abc", name: "x", machine: { id: "m", name: "devbox", local: false }, space: "s" }).slice(0, 3),
+    ["sh", "-c", 'exec "${SHELL:-/bin/sh}" -lic "$1"']);
+
+  const calls: string[][] = [];
+  const run = async (command: string, args: string[]) => {
+    calls.push([command, ...args]);
+    if (args.includes("get")) return JSON.stringify({ version: 3, value: { spaces: [{ id: "sp-existing", name: "Chief of Staff errands" }] } });
+    if (command === "hc") return JSON.stringify({ address: "devbox/t9" });
+    return "tab\n";
+  };
+  const result = await hcLauncher({ run })({
+    sessionId: "abc", name: "Remote errand", space: "Chief of Staff errands", cwd: "/home/synthetic",
+    machine: { id: "machine-away", name: "devbox", local: false }, labels: { "dotfiles.chief_assignment": "a4" },
+  });
+  assert.equal(result.terminal, "devbox/t9");
+  assert.equal(result.spaceId, "sp-existing");
+  assert.deepEqual(calls[0], ["hc-layout", "--on", "devbox", "get"]);
+  const hcRun = calls[1]!;
+  assert.deepEqual(hcRun.slice(0, 7), ["hc", "run", "--bg", "--keep", "--no-parent", "--json", "--on"]);
+  assert.ok(hcRun.includes("herdr.space=sp-existing"));
+  assert.ok(hcRun.includes("dotfiles.chief_assignment=a4"));
+  assert.ok(!hcRun.some((arg) => /spawn-worker|PI_PARENT_ORCHESTRATION_SESSION_ID=/.test(arg)), "no worker wiring");
+  assert.deepEqual(calls[2]!.slice(0, 5), ["hc-layout", "--on", "devbox", "place", "t9"]);
+  assert.ok(!calls[2]!.includes("--space-name"), "an existing space keeps its name");
+});
+
+test("a session's own reports are its Pi's alone, and an old Chief's exchange leaves its assignments alone", async () => {
+  const root = machineRoot("exchange");
+  const directory = sessionMailDirectory(root, "plain-peer");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "assignments.json"), JSON.stringify({ version: 1, assignments: [{ id: "a1", kind: "session", title: "t", expected: "e", limits: [], handsOn: false, reports: true }] }));
+  // A Chief from before assignments sends no list: what is there stays.
+  await exchange(root, { version: 1, links: [{ sessionId: "plain-peer", linkId: "link-1", state: "linked", since: 1 }], deliver: [], awaiting: [], acknowledge: [], receipts: [] });
+  assert.equal(JSON.parse(readFileSync(join(directory, "assignments.json"), "utf8")).assignments.length, 1);
+  // An ended link owns nothing.
+  await exchange(root, { version: 1, links: [{ sessionId: "plain-peer", linkId: "link-1", state: "unlinked", since: 2, assignments: [] }], deliver: [], awaiting: [], acknowledge: [], receipts: [] });
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, "assignments.json"), "utf8")).assignments, []);
+  assert.equal(existsSync(join(directory, "reported")), false);
+  assert.deepEqual(readdirSync(directory).sort(), ["assignments.json", "link.json"]);
+});
+
+test("pi-mail assignments prints every assignment, open ones first, for agent status", async () => {
+  const root = machineRoot("cli");
+  const owner = { key: `${HERE}/cli-peer`, machineId: HERE, sessionId: "cli-peer", local: true };
+  const first = await createAssignment(root, { kind: "session", title: "Old", task: "t", expected: "e", owner, reports: true, launched: false });
+  resolveAssignment(first, "done", "Accepted.");
+  await writeAssignment(root, first);
+  await createAssignment(root, { kind: "errand", title: "New", task: "t", expected: "e", owner, reports: true, launched: true });
+  const cli = resolve(import.meta.dirname, "../chief-of-staff/mail-cli.ts");
+  const result = spawnSync(process.execPath, [cli, "assignments"], { env: { ...process.env, PI_CHIEF_OF_STAFF_STATE_DIR: root }, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).map((item: any) => [item.id, item.status]), [["a2", "prepared"], ["a1", "done"]]);
+});
+
+test("standing limits keep the user's specific authority and never ask twice for what the user authorized", () => {
+  assert.match(STANDING_LIMITS.join("\n"), /only with the user's specific authority for that message/);
+  assert.match(STANDING_LIMITS.join("\n"), /unless the user authorized that specific step/);
+  assert.doesNotMatch(STANDING_LIMITS.join("\n"), /^Never /m);
+});
+
+test("turns the user starts by typing in an assigned session stay theirs, and a run of failures is reported once", async () => {
+  const root = machineRoot("quiet");
+  const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "chat-peer" })]);
+  const chief = chiefSession("chief-quiet", root, { roster });
+  const peer = peerSession("chat-peer", root);
+  const reports = () => chief.sent.reduce((count, item) => count + ((item.message.content as string).match(/Report: automatic/g)?.length ?? 0), 0);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "chat-peer", title: "Side check", task: "Check the synthetic config.", expected: "Yes or no." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+
+    // The user chats in that session about something else: not a report, even if the run fails.
+    const typed = (text: string) => peer.branch.push({ type: "message", id: `u-${text}`, message: { role: "user", content: [{ type: "text", text }] } });
+    await peer.emit("agent_start");
+    typed("unrelated: what's the weather API called?");
+    peer.branch.push({ type: "message", id: "a-typed", message: { role: "assistant", content: [{ type: "text", text: "It's the synthetic forecast API." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await peer.emit("agent_start");
+    typed("try again");
+    peer.branch.push({ type: "message", id: "a-typed-err", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(reports(), 0);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // A harness-started run reports; repeated failures report once until a run works.
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    assert.equal(reports(), 1);
+    await peer.run("Config checks out.");
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529 again" });
+    await chief.tick();
+    assert.equal(reports(), 3);
+    assert.match(lastText(chief), /provider returned 529 again/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-quiet", undefined);
+    setPrWatchHolds("chat-peer", undefined);
+  }
+});
+
+test("a run that ends after asking for help stays waiting on the answer, and a late receipt leaves a result standing", async () => {
+  const root = machineRoot("help-settle");
+  const owner = { key: `${HERE}/form-peer`, machineId: HERE, sessionId: "form-peer", local: true };
+  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  const base = { version: 1 as const, linkId: "l", from: "session" as const, quotes: [], createdAt: 1, direction: "from-session" as const, peer: owner.key, assignment: assignment.id };
+  const sentId = `${"1".padStart(20, "0")}-${"a".repeat(32)}`;
+  assignment.messages.push(sentId);
+  assignment.pending.push(sentId);
+  applyOwnerMessage(assignment, { ...base, id: `${"2".padStart(20, "0")}-${"b".repeat(32)}`, text: "Which cost centre?", expectsReply: true });
+  applyOwnerMessage(assignment, { ...base, id: `${"3".padStart(20, "0")}-${"c".repeat(32)}`, text: "Asked the Chief; waiting.", expectsReply: false, report: "settled" });
+  assert.equal(assignment.status, "help");
+  assert.equal(assignment.events.at(-1)?.kind, "report");
+
+  // The result comes back before the receipt for the assignment does.
+  const other = await createAssignment(root, { kind: "errand", title: "Form 2", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  other.messages.push(sentId);
+  other.pending.push(sentId);
+  applyOwnerMessage(other, { ...base, assignment: other.id, id: `${"3".padStart(20, "0")}-${"d".repeat(32)}`, text: "Filled in; not submitted.", expectsReply: false, report: "settled" });
+  assert.equal(other.status, "review");
+  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: sentId, text: "the assignment", expectsReply: false, deliveredAt: 5 });
+  assert.equal(other.status, "review", "still waiting on the user's review");
+  assert.equal(other.pending.length, 0);
+  // A follow-up sent after the result puts it back to work.
+  const followUp = `${"4".padStart(20, "0")}-${"e".repeat(32)}`;
+  other.messages.push(followUp);
+  other.pending.push(followUp);
+  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: followUp, text: "change the date", expectsReply: false, deliveredAt: 6 });
+  assert.equal(other.status, "working");
+});
+
+test("an errand that asks for help mid-run and ends its turn is shown waiting on the Chief, not ready for review", async () => {
+  const root = machineRoot("help-run");
+  const { roster } = liveRoster([rosterSession({ terminal: "t8", sessionId: "asking-peer" })]);
+  const chief = chiefSession("chief-help", root, { roster });
+  const peer = peerSession("asking-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form.", expected: "A draft.", hands_on: true });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    await peer.emit("agent_start");
+    await peer.call(PEER_TOOL, { message: "Which cost centre?", expects_reply: true });
+    peer.branch.push({ type: "message", id: "a-ask", message: { role: "assistant", content: [{ type: "text", text: "Asked the Chief which cost centre; waiting." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "help");
+    assert.match(await chief.call(GO_TOOL, { assignment: "a1" }), /Why: it asked for something/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-help", undefined);
+    setPrWatchHolds("asking-peer", undefined);
+  }
+});
+
+test("an assignment whose message would not fit, or has a bad quote, is refused with nothing written, and the corrected retry goes through", async () => {
+  const root = machineRoot("invalid");
+  const { roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const repo = mkdtempSync(join(tempRoot, "invalid-checkout-"));
+  const ids = ["orch-retry", "errand-retry"];
+  const chief = chiefSession("chief-invalid", root, { roster, launcher, newSessionId: () => ids.shift() ?? "spare" });
+  const nothingWritten = async () => {
+    assert.deepEqual(await allAssignments(root), []);
+    const state = await readChiefMailState(root);
+    assert.deepEqual(state.links, {});
+    assert.deepEqual(state.outgoing, []);
+    assert.equal(existsSync(join(root, "mail", "chief", "messages")) ? readdirSync(join(root, "mail", "chief", "messages")).length : 0, 0);
+    assert.equal(launches.length, 0);
+  };
+  try {
+    await chief.start();
+    // Each field is within its own limit; rendered together they are not.
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, {
+      map: "077-synthetic-map", cwd: repo, task: "x".repeat(12_000), expected: "y".repeat(4_000),
+    }), /The message is \d+ characters; the limit is 16000/);
+    await nothingWritten();
+    await assert.rejects(chief.call(ERRAND_TOOL, {
+      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      quotes: [{ text: "go ahead", source: "   " }],
+    }), /Each quoted decision needs its words and its source/);
+    await nothingWritten();
+    await assert.rejects(chief.call(ASSIGN_TOOL, { session: "nobody", title: "t", task: "t", expected: "e" }), /No live Pi session/);
+    await nothingWritten();
+
+    // The corrected retries: the map is not held by a phantom, and ids start at a1.
+    assert.match(await chief.call(ORCHESTRATOR_TOOL, { map: "077-synthetic-map", cwd: repo, task: "Run it.", expected: "Landed." }),
+      /Recorded and started orchestrator a1 for map 077-synthetic-map/);
+    assert.match(await chief.call(ERRAND_TOOL, {
+      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      quotes: [{ text: "go ahead", source: "Workbench conversation, Dec 18" }],
+    }), /Recorded and started errand a2/);
+    assert.deepEqual((await openAssignments(root)).map((item) => [item.id, item.task.length > 0]), [["a1", true], ["a2", true]]);
+    assert.equal(launches.length, 2);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-invalid", undefined);
+  }
+});
+
+test("an orchestrator whose launch failed is resumed as an orchestrator and receives its map once", async () => {
+  const root = machineRoot("orch-resume");
+  const { listing, roster } = liveRoster();
+  let fail = true;
+  const launches: LaunchSpec[] = [];
+  const launcher = async (spec: LaunchSpec) => {
+    launches.push(spec);
+    if (fail) throw new Error("hc run failed");
+    return { terminal: "t51", spaceId: "sp-orch", tabId: "tb-orch", placed: true };
+  };
+  const repo = mkdtempSync(join(tempRoot, "orch-resume-checkout-"));
+  const chief = chiefSession("chief-orch-resume", root, { roster, launcher, newSessionId: () => "orch-resumed" });
+  try {
+    await chief.start();
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "088-synthetic-map", cwd: repo, expected: "Landed." }), /did not start: hc run failed/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "failed");
+
+    fail = false;
+    assert.match(await chief.call(RESUME_TOOL, { assignment: "a1" }), /Started a1's session again/);
+    assert.equal(launches.length, 2);
+    assert.equal(launches[1]!.command, "/orchestrate", "it comes back as an orchestrator");
+    assert.equal(launches[1]!.sessionId, "orch-resumed");
+    assert.equal(launches[1]!.cwd, repo);
+
+    listing.sessions.push(rosterSession({ terminal: "t51", sessionId: "orch-resumed", cwd: repo }));
+    const orchestrator = peerSession("orch-resumed", root);
+    await chief.tick();
+    await orchestrator.start();
+    assert.equal(orchestrator.sent.length, 0, "held until it is an orchestrator");
+    setCoordinationRole("orch-resumed", "orchestrator");
+    await orchestrator.tick();
+    assert.equal(orchestrator.sent.length, 1);
+    const delivered = lastText(orchestrator);
+    assert.equal((delivered.match(/Assignment a1: Orchestrate 088-synthetic-map/g) ?? []).length, 1, "the map once");
+    assert.match(delivered, /Your session was started again/);
+    await orchestrator.tick();
+    await orchestrator.tick();
+    assert.equal(orchestrator.sent.length, 1, "nothing sent twice");
+    await chief.tick();
+    const resumed = await readAssignment(root, "a1");
+    assert.equal(resumed?.status, "working");
+    assert.deepEqual(resumed?.pending, []);
+    await orchestrator.shutdown();
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-orch-resume", undefined);
+    setPrWatchHolds("orch-resumed", undefined);
+    setCoordinationRole("orch-resumed", undefined);
+  }
+});
