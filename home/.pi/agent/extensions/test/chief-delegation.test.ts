@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
-import { allAssignments, createAssignment, openAssignments, readAssignment, resolveAssignment, STANDING_LIMITS, writeAssignment } from "../chief-of-staff/assignments.ts";
+import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, STANDING_LIMITS, writeAssignment } from "../chief-of-staff/assignments.ts";
 import { exchange, readChiefMailState, sessionMailDirectory, type ExchangeRequest } from "../chief-of-staff/mail.ts";
 import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
@@ -740,5 +740,62 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
     await peer.shutdown();
     setChiefRole("chief-quiet", undefined);
     setPrWatchHolds("chat-peer", undefined);
+  }
+});
+
+test("a run that ends after asking for help stays waiting on the answer, and a late receipt leaves a result standing", async () => {
+  const root = machineRoot("help-settle");
+  const owner = { key: `${HERE}/form-peer`, machineId: HERE, sessionId: "form-peer", local: true };
+  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  const base = { version: 1 as const, linkId: "l", from: "session" as const, quotes: [], createdAt: 1, direction: "from-session" as const, peer: owner.key, assignment: assignment.id };
+  const sentId = `${"1".padStart(20, "0")}-${"a".repeat(32)}`;
+  assignment.messages.push(sentId);
+  assignment.pending.push(sentId);
+  applyOwnerMessage(assignment, { ...base, id: `${"2".padStart(20, "0")}-${"b".repeat(32)}`, text: "Which cost centre?", expectsReply: true });
+  applyOwnerMessage(assignment, { ...base, id: `${"3".padStart(20, "0")}-${"c".repeat(32)}`, text: "Asked the Chief; waiting.", expectsReply: false, report: "settled" });
+  assert.equal(assignment.status, "help");
+  assert.equal(assignment.events.at(-1)?.kind, "report");
+
+  // The result comes back before the receipt for the assignment does.
+  const other = await createAssignment(root, { kind: "errand", title: "Form 2", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  other.messages.push(sentId);
+  other.pending.push(sentId);
+  applyOwnerMessage(other, { ...base, assignment: other.id, id: `${"3".padStart(20, "0")}-${"d".repeat(32)}`, text: "Filled in; not submitted.", expectsReply: false, report: "settled" });
+  assert.equal(other.status, "review");
+  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: sentId, text: "the assignment", expectsReply: false, deliveredAt: 5 });
+  assert.equal(other.status, "review", "still waiting on the user's review");
+  assert.equal(other.pending.length, 0);
+  // A follow-up sent after the result puts it back to work.
+  const followUp = `${"4".padStart(20, "0")}-${"e".repeat(32)}`;
+  other.messages.push(followUp);
+  other.pending.push(followUp);
+  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: followUp, text: "change the date", expectsReply: false, deliveredAt: 6 });
+  assert.equal(other.status, "working");
+});
+
+test("an errand that asks for help mid-run and ends its turn is shown waiting on the Chief, not ready for review", async () => {
+  const root = machineRoot("help-run");
+  const { roster } = liveRoster([rosterSession({ terminal: "t8", sessionId: "asking-peer" })]);
+  const chief = chiefSession("chief-help", root, { roster });
+  const peer = peerSession("asking-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form.", expected: "A draft.", hands_on: true });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    await peer.emit("agent_start");
+    await peer.call(PEER_TOOL, { message: "Which cost centre?", expects_reply: true });
+    peer.branch.push({ type: "message", id: "a-ask", message: { role: "assistant", content: [{ type: "text", text: "Asked the Chief which cost centre; waiting." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "help");
+    assert.match(await chief.call(GO_TOOL, { assignment: "a1" }), /Why: it asked for something/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-help", undefined);
+    setPrWatchHolds("asking-peer", undefined);
   }
 });

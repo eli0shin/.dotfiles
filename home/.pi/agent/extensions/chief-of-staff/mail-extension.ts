@@ -1753,6 +1753,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const seen = inBranch(ctx);
     for (const id of [...sent.keys()]) if (!seen.has(id)) sent.delete(id);
     try {
+      // Deliveries now on disk are recorded before the report, so the Chief
+      // learns the assignment arrived no later than its result.
+      if (side === "peer") await serialized(() => deliverToPeer(ctx));
       await serialized(() => reportRun(ctx, event?.aborted === true));
     } catch (error) {
       lastError = message(error);

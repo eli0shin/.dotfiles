@@ -414,6 +414,12 @@ export function applyOwnerMessage(assignment: Assignment, record: MailRecord, no
     setStatus(assignment, "help", now);
     return { changed: true, previous };
   }
+  // A run that ends after asking the Chief something waits on the answer:
+  // its reply is recorded, and the question stays what it waits on.
+  if (record.report === "settled" && previous === "help") {
+    addEvent(assignment, "report", line, { at: now, messageId: record.id });
+    return { changed: true, previous };
+  }
   const late = previous === "stopped" || previous === "failed" ? `it had been recorded ${previous}; it is open again with this result` : undefined;
   addEvent(assignment, late ? "late" : "report", line, { at: now, messageId: record.id, ...(late ? { late } : {}) });
   setStatus(assignment, assignment.handsOn ? "review" : "reported", now);
@@ -434,7 +440,11 @@ export function applyDelivery(assignment: Assignment, record: MailRecord, now = 
       { at: now, messageId: record.id });
     // A follow-up, such as a change the user asked for during a hands-on
     // review, puts the owner back to work; its next result is reviewed again.
-    if (isOpen(assignment.status)) setStatus(assignment, "working", now);
+    // A receipt that arrives after a result written later (IDs sort by
+    // time) leaves the result standing.
+    const result = [...assignment.events].reverse().find((event) => (event.kind === "report" || event.kind === "late") && event.messageId);
+    const superseded = (assignment.status === "reported" || assignment.status === "review") && result?.messageId && result.messageId > record.id;
+    if (isOpen(assignment.status) && !superseded) setStatus(assignment, "working", now);
     return false;
   }
   if (record.cancelledAt) {
