@@ -264,6 +264,32 @@ def pr_url(ref: str) -> str | None:
     return f"https://github.com/{match.group(1)}/pull/{match.group(2)}" if match else None
 
 
+def self_login() -> str | None:
+    """The GitHub login every session shares: a PR it authored is a session's own."""
+    try:
+        result = subprocess.run(["ghp", "whoami", "--consumer", "agent-status"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    login = result.stdout.strip()
+    return login if result.returncode == 0 and re.fullmatch(r"[\w-]+(?:\[bot\])?", login) else None
+
+
+def record_read(kept: dict | None, value: dict, now: datetime) -> dict:
+    """A cache entry: the last good read (`value`, read at `fetched`) and, while
+    reads fail, `failed` with when they started failing and the latest error."""
+    kept = kept or {}
+    good = kept.get("value") if not (kept.get("value") or {}).get("error") else None
+    if not value.get("error") and not value.get("stale"):
+        return {"fetched": iso(now), "value": value}
+    error = bounded(value.get("error") or "served from a stale cache", 200)
+    if good is None and value.get("stale"):
+        good = value  # an earlier read of unknown age beats none
+    since = (kept.get("failed") or {}).get("since") or iso(now)
+    return {"fetched": kept.get("fetched") if kept.get("value") is good else None, "value": good,
+            "failed": {"since": since, "error": error}}
+
+
 def pr_label(url: str) -> str:
     """owner/repo#N: one Workbench reads PRs from every repository."""
     match = PR_URL.match(url)
@@ -293,7 +319,9 @@ def bounded(text: str, limit: int) -> str:
 
 
 class Triage:
-    def __init__(self, roster: dict, now: datetime, evidence: dict, prs: dict, runs: dict, watch, chief: str | None):
+    def __init__(self, roster: dict, now: datetime, evidence: dict, prs: dict, runs: dict, watch, chief: str | None,
+                 login: str | None = None):
+        self.login = login
         self.roster = roster
         self.now = now
         self.evidence = evidence
@@ -307,11 +335,35 @@ class Triage:
         return session_prs(session, self.evidence[session["id"]])
 
     def pr(self, url: str) -> dict:
-        return (self.prs.get(url) or {}).get("value") or {"url": url, "error": "not read"}
+        """The last good read, or {"url"} alone when there is none."""
+        value = (self.prs.get(url) or {}).get("value")
+        return value if value and not value.get("error") else {"url": url}
+
+    def pr_unknown(self, url: str) -> str | None:
+        """Why this PR's current state is unknown, or None when its last read worked."""
+        entry = self.prs.get(url) or {}
+        failed = entry.get("failed") or ({} if entry.get("value") else {"error": "not read"})
+        if not failed:
+            return None
+        error = failed.get("error") or "not read"
+        since = f" since {clock(parse(failed['since']))}" if failed.get("since") else ""
+        if not entry.get("value"):
+            return f"{pr_label(url)} state unknown: never read ({error}{since and ';' + since})"
+        last = f"as of its read at {clock(parse(entry['fetched']))}" if entry.get("fetched") else "as of an earlier read of unknown age"
+        return f"{pr_label(url)} state {last}; reads failing{since} ({error})"
+
+    def run_unknown(self, ref: str) -> str | None:
+        entry = self.runs.get(ref) or {}
+        failed = entry.get("failed")
+        if not failed:
+            return None
+        since = f" since {clock(parse(failed['since']))}" if failed.get("since") else ""
+        last = "never read" if not entry.get("value") else f"as of its read at {clock(parse(entry.get('fetched')))}"
+        return f"run {ref} {last}; reads failing{since} ({failed.get('error')})"
 
     def open_prs(self, session: dict) -> list[dict]:
-        """Open PRs, and those whose state is unknown."""
-        return [p for p in map(self.pr, self.session_prs(session)) if p.get("error") or p.get("state") == "OPEN"]
+        """Open PRs, and those whose state was never read."""
+        return [p for p in map(self.pr, self.session_prs(session)) if p.get("state") in (None, "OPEN")]
 
     def reaches_orchestrator(self, session: dict) -> bool | None:
         """Whether PR Watch recorded the worker's last turn, which forwards it."""
@@ -352,11 +404,15 @@ class Triage:
 
         if role == "worker" and state in IDLE:
             orchestrator = self.by_id.get(s.get("orchestrator") or "")
-            pending = any(p.get("checks", {}).get("pending") for p in self.open_prs(s))
+            open_prs = self.open_prs(s)
+            pending = any((p.get("checks") or {}).get("pending") for p in open_prs)
             if (idle_for >= WORKER_STALL and orchestrator and orchestrator["status"].get("state") in IDLE
                     and self.reaches_orchestrator(s) is False and not pending):
-                return "check_on_worker", [
-                    f"stopped at {clock(since)} and its last turn never reached its orchestrator, {place_of(orchestrator)}"]
+                reason = f"stopped at {clock(since)} and its last turn never reached its orchestrator, {place_of(orchestrator)}"
+                unknown = [pr_label(p["url"]) for p in open_prs if self.pr_unknown(p["url"])]
+                if unknown:
+                    reason += f"; checks on {', '.join(unknown)} are unknown"
+                return "check_on_worker", [reason]
 
         standby = any("one is on standby" in w for w in s.get("warnings") or [])
         if role == "worker" and s.get("orchestration") and not s.get("orchestrator") and not standby and self.roster.get("complete"):
@@ -371,6 +427,17 @@ class Triage:
             return "working", [bounded(s.get("title") or "working", QUESTION_CHARS)]
         if state not in IDLE:
             return "parked", [f"Pi reports {state or 'no status'}"]
+        if role == "worker":
+            # Its orchestrator owns its questions, offers and closing; only a missed escalation comes to Eli (above).
+            orchestrator = self.by_id.get(s.get("orchestrator") or "")
+            owner = f"its orchestrator, {place_of(orchestrator)}" if orchestrator else "its orchestrator"
+            if ev.get("asks"):
+                return "parked", [f"its last message asks {owner}, which owns the answer"]
+            if ev.get("offers_tidy_up"):
+                return "parked", [f"its tidy-up offer is for {owner}, to decide" if orchestrator else f"its tidy-up offer is for {owner} to decide"]
+            open_prs = self.open_prs(s)
+            on = f" on {', '.join(pr_label(p['url']) for p in open_prs)}" if open_prs else ""
+            return "parked", [f"idle{on}; left to {owner}"]
         if ev.get("offers_tidy_up"):
             return "close_after_reply", ["its last message offers a tidy-up; accept it, then close"]
         open_prs = self.open_prs(s)
@@ -408,6 +475,9 @@ class Triage:
             item["orchestrator"] = {"session": s["orchestrator"], "place": place_of(self.by_id[s["orchestrator"]])}
         if ev.get("unread"):
             item["unread"] = ev["unread"]
+        unknown = [n for n in [*map(self.pr_unknown, self.session_prs(s)), *map(self.run_unknown, ev.get("linked_runs") or [])] if n]
+        if unknown:
+            item["unknown"] = unknown
         return item
 
     def drive_items(self, sessions: list[dict]) -> list[dict]:
@@ -418,11 +488,22 @@ class Triage:
         items = []
         for url, holders in sorted(owners.items()):
             pr = self.pr(url)
-            if pr.get("error") or pr.get("state") != "OPEN" or pr.get("draft"):
+            unknown = self.pr_unknown(url)
+            if pr.get("state") is None and unknown:
+                # Never read: whether it needs driving is unknown, which is not the same as no.
+                items.append({
+                    "key": f"drive:{url}", "bucket": "drive", "pr": pr_label(url), "url": url, "author": None,
+                    "reasons": ["its state is unknown; it has never been read"], "unknown": [unknown],
+                    "owners": [place_of(h) for h in holders], "owner_sessions": [h["id"] for h in holders], "sources": [url],
+                })
+                continue
+            if pr.get("state") != "OPEN" or pr.get("draft"):
                 continue
             reasons = []
-            if pr.get("mergeable") == "CONFLICTING":
-                reasons.append("has merge conflicts")
+            # agent-status: conflicts on someone else's PR. Every session shares one login, so a PR
+            # that login authored is a session's own to resolve. Without the login, neither is claimed.
+            if pr.get("mergeable") == "CONFLICTING" and self.login and pr.get("author") and pr["author"] != self.login:
+                reasons.append(f"has merge conflicts on {pr['author']}'s PR")
             failed = (pr.get("checks") or {}).get("failed") or []
             if failed and all(h["status"].get("state") in IDLE for h in holders):
                 reasons.append(f"failing checks nobody is working on: {', '.join(failed[:3])}")
@@ -440,6 +521,7 @@ class Triage:
                     "owners": [place_of(h) for h in holders],
                     "owner_sessions": [h["id"] for h in holders],
                     "sources": [url],
+                    **({"unknown": [unknown]} if unknown else {}),
                 })
         return items
 
@@ -493,6 +575,8 @@ def render_markdown(artifact: dict) -> str:
                     line += f" Last known state: {i['last_known']}."
                 if i.get("said"):
                     line += f" Last said {clock(parse(i['said']['at']))}: “{i['said']['excerpt']}”"
+            for note in i.get("unknown") or []:
+                line += f" Unknown: {note}."
             if i.get("first_seen"):
                 since = f"here since {clock(parse(i['first_seen']))}"
                 if i.get("changed") and i["changed"] != i["first_seen"]:
@@ -517,7 +601,32 @@ def write_json(path: Path, value) -> None:
     os.replace(tmp, path)
 
 
-def summary_of(items: list[dict], new: int, coverage: dict, sessions: int) -> str:
+def gaps_of(triage, sessions: list[dict], evidence: dict, roster: dict, prs: dict, runs: dict) -> list[dict]:
+    """Sources this run couldn't read (COLLECTORS.md `gaps`): their state is as of `through`."""
+    gaps = []
+    for m in roster["machines"]:
+        if not m.get("sessions_known"):
+            gaps.append({"source": f"sessions on {m.get('name') or m.get('id')}", "state": "failed",
+                         "error": bounded(m.get("why") or m.get("state") or "not connected", 200),
+                         "since": iso(from_ms(m.get("since_ms"))), "through": None})
+    for s in sessions:
+        ev = evidence[s["id"]]
+        if ev.get("failed"):
+            gaps.append({"source": f"transcript of {place_of(s)}", "state": "failed", "error": ev.get("unread"),
+                         "since": ev.get("failed_since"), "through": None})
+    for kind, label, entries in (("PR", pr_label, prs), ("run", lambda ref: ref, runs)):
+        for key, entry in sorted(entries.items()):
+            failed = entry.get("failed")
+            if failed:
+                gaps.append({"source": f"GitHub {kind} {label(key)}", "state": "failed", "error": failed.get("error"),
+                             "since": failed.get("since"), "through": entry.get("fetched")})
+    if not triage.login and any((triage.pr(url).get("mergeable") == "CONFLICTING") for url in prs):
+        gaps.append({"source": "GitHub login", "state": "failed", "error": "ghp whoami failed, so whose PR has conflicts is unknown",
+                     "since": None, "through": None})
+    return gaps
+
+
+def summary_of(items: list[dict], new: int, coverage: dict, sessions: int, gaps: list[dict] = ()) -> str:
     counts = {b: sum(1 for i in items if i["bucket"] == b) for b, _ in BUCKETS}
     phrases = [
         (counts["needs_you"], "need you", "needs you"),
@@ -532,6 +641,9 @@ def summary_of(items: list[dict], new: int, coverage: dict, sessions: int) -> st
     unknown = [m.get("name") or m.get("id") for m in coverage["machines"] if not m.get("sessions_known")]
     if unknown:
         text += f"; sessions on {', '.join(unknown)} unknown"
+    unread = [g["source"] for g in gaps if not g["source"].startswith("sessions on ")]
+    if unread:
+        text += f"; unread: {', '.join(unread[:3])}" + (f" and {len(unread) - 3} more" if len(unread) > 3 else "")
     return text
 
 
@@ -577,14 +689,17 @@ def main() -> int:
         else:
             changed.add(s["id"])
             evidence[s["id"]] = session_evidence(s, agent_status)
+            if evidence[s["id"]].get("failed"):
+                evidence[s["id"]]["failed_since"] = (old.get("evidence") or {}).get("failed_since") or iso(now)
         session_cache[s["id"]] = {"fingerprint": fingerprint, "evidence": evidence[s["id"]]}
 
     # PRs: a changed session's, and any still-open one older than PR_REFRESH.
     def due(entry: dict | None, session_changed: bool, finished) -> bool:
-        if not entry or session_changed or (entry.get("value") or {}).get("error"):
-            return True
+        value = (entry or {}).get("value")
+        if not entry or session_changed or entry.get("failed") or not value or value.get("error"):
+            return True  # a failed read is retried every run
         fetched = parse(entry.get("fetched"))
-        return not finished(entry.get("value") or {}) and (not fetched or now - fetched >= PR_REFRESH)
+        return not finished(value) and (not fetched or now - fetched >= PR_REFRESH)
 
     pr_users: dict[str, bool] = {}
     for s in sessions:
@@ -594,10 +709,7 @@ def main() -> int:
                        if due(cache["prs"].get(url), moved, lambda v: not v.get("error") and v.get("state") in ("MERGED", "CLOSED")))
     prs = {url: cache["prs"][url] for url in pr_users if url in cache["prs"]}
     for url, value in agent_status.pr_statuses(stale_prs).items():
-        kept = prs.get(url)
-        if value.get("error") and kept and not (kept.get("value") or {}).get("error"):
-            continue  # keep the last good read; it ages into the next refresh
-        prs[url] = {"fetched": iso(now), "value": value}
+        prs[url] = record_read(prs.get(url), value, now)
 
     run_users: dict[str, bool] = {}
     for s in sessions:
@@ -607,14 +719,14 @@ def main() -> int:
     for ref, moved in sorted(run_users.items()):
         if due(cache["runs"].get(ref), moved, lambda v: not v.get("error") and v.get("status") == "completed"):
             repo, run_id = ref.rsplit("/", 1)
-            runs[ref] = {"fetched": iso(now), "value": agent_status.run_details(repo, run_id)}
+            runs[ref] = record_read(runs.get(ref), agent_status.run_details(repo, run_id), now)
 
     def watch(session: dict) -> dict | None:
         if not session["machine"].get("local") or not session["session"].get("id"):
             return None
         return agent_status.saved_watch_state(session["session"]["id"])
 
-    triage = Triage(roster, now, evidence, prs, runs, watch, chief)
+    triage = Triage(roster, now, evidence, prs, runs, watch, chief, self_login() if prs else None)
     items = [triage.session_item(s) for s in sessions] + triage.drive_items(sessions)
 
     # Sessions on machines that can't be read keep their last known state.
@@ -669,14 +781,17 @@ def main() -> int:
 
     material = wrote and new > 0
     paths = ["agents/status.md", "agents/status.json"]
+    gaps = gaps_of(triage, sessions, evidence, roster, prs, runs)
     result = {
         "outcome": "material" if material else "quiet",
         "coverage": {"from": os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH") or iso(now), "through": iso(now)},
-        "summary": summary_of(items, new if material else 0, coverage, len(sessions)),
+        "summary": summary_of(items, new if material else 0, coverage, len(sessions), gaps),
         "artifacts": paths if material else [],
         "sources": [*paths, str(run_dir / "roster.json")],
         "commit_message": f"agents: status at {clock(now)}",
     }
+    if gaps:
+        result["gaps"] = gaps
     Path(os.environ["WORKBENCH_INTEL_RESULT"]).write_text(json.dumps(result, indent=2) + "\n")
     print(f"{result['outcome']}: {result['summary']}; reread {len(changed)} of {len(sessions)} sessions, {len(stale_prs)} PRs")
     return 0

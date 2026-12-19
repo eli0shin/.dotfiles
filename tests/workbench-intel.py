@@ -1228,6 +1228,11 @@ cat "$ROSTER_FIXTURE"
 STUB_GHP = """#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
+if args == ["whoami", "--consumer", "agent-status"]:
+    login = os.environ.get("GHP_LOGIN")
+    if not login:
+        print("not logged in", file=sys.stderr); sys.exit(1)
+    print(login); sys.exit(0)
 assert args[:2] == ["pr", "status"] and args[-2:] == ["--consumer", "agent-status"], args
 urls = args[2:-2]
 with open(os.environ["GHP_CALLS"], "a") as calls:
@@ -1254,11 +1259,11 @@ MINUTE_MS = 60_000
 CORE = "core-here"
 
 
-def pr(number, state="OPEN", pending=(), failed=(), reviews=(), mergeable="MERGEABLE"):
+def pr(number, state="OPEN", pending=(), failed=(), reviews=(), mergeable="MERGEABLE", author="someone"):
     checks = [{"name": n, "bucket": "pending", "startedAt": "2026-12-18T17:50:00Z"} for n in pending]
     checks += [{"name": n, "bucket": "fail", "state": "FAILURE"} for n in failed]
     return {"url": f"https://github.com/o/r/pull/{number}", "number": number, "state": state, "isDraft": False,
-            "author": {"login": "someone"}, "mergeable": mergeable, "checks": checks,
+            "author": {"login": author}, "mergeable": mergeable, "checks": checks,
             "reviews": [{"author": {"login": r}, "state": "APPROVED"} for r in reviews], "reviewRequests": [],
             "updatedAt": "2026-12-18T17:00:00Z", "mergedAt": None}
 
@@ -1283,6 +1288,7 @@ class AgentStatusTests(Harness):
             "GH_CALLS": str(self.tmp / "gh.calls"),
             "PI_PR_WATCH_STATE_DIR": str(self.watch_dir),
             "PI_CHIEF_OF_STAFF_STATE_DIR": str(self.chief_dir),
+            "GHP_LOGIN": "me",
         })
         write(self.bin / "ghp", STUB_GHP, 0o755)
         write(self.bin / "gh", STUB_GH, 0o755)
@@ -1393,6 +1399,11 @@ class AgentStatusTests(Harness):
     def item(self, place):
         return next(i for i in self.artifact()["items"] if i.get("place") == place)
 
+    def result(self):
+        """The result.json the last landed run wrote."""
+        roster = Path(self.status("agent-status")["last_success"]["sources"][-1])
+        return json.loads((roster.parent / "result.json").read_text())
+
     def calls(self, name):
         path = Path(self.env[f"{name}_CALLS"])
         return path.read_text().splitlines() if path.exists() else []
@@ -1488,7 +1499,7 @@ class AgentStatusTests(Harness):
         self.standard_roster(worker_idle=20)
         self.cli("refresh", "agent-status")
         self.assertEqual(self.buckets()["synthetic / worker"], "parked")
-        self.assertEqual(self.item("synthetic / worker")["reasons"], ["idle on o/r#7"])
+        self.assertEqual(self.item("synthetic / worker")["reasons"], ["idle on o/r#7; left to its orchestrator, synthetic / orchestrate"])
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:11:00Z")
         self.assertIn("agent-status: material", result.stdout)
         self.assertEqual(self.buckets()["synthetic / worker"], "check_on_worker")
@@ -1610,6 +1621,82 @@ class AgentStatusTests(Harness):
         # Read once its link is known (failing), then again on the next run, not 30 minutes later.
         self.assertEqual(self.calls("GHP"), ["https://github.com/o/r/pull/9"] * 2)
         self.assertEqual(self.item("synthetic / ship")["prs"], ["o/r#9"])
+
+    def test_a_worker_with_a_live_orchestrator_is_left_to_it(self):
+        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", tab="orchestrate")
+        common = {"role": "worker", "orchestration": "orch-1", "orchestrator": orchestrator["id"], "settled": True, "idle_minutes": 90}
+        self.session("dddddddd", "Which cache size should I use?", tab="asks", **common)
+        self.session("eeeeeeee", "Done. Want me to remove the worktree?", tab="tidy", **common)
+        self.session("ffffffff", "Done.", tab="done", **common)
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual({k: v for k, v in self.buckets().items() if k != "synthetic / orchestrate"},
+                         {"synthetic / asks": "parked", "synthetic / tidy": "parked", "synthetic / done": "parked"})
+        self.assertEqual(self.item("synthetic / asks")["reasons"],
+                         ["its last message asks its orchestrator, synthetic / orchestrate, which owns the answer"])
+        self.assertEqual(self.item("synthetic / tidy")["reasons"], ["its tidy-up offer is for its orchestrator, synthetic / orchestrate, to decide"])
+        self.assertEqual(self.item("synthetic / done")["reasons"], ["idle; left to its orchestrator, synthetic / orchestrate"])
+        # The same worker whose question never reached its orchestrator is still a missed escalation.
+        write(self.watch_dir / ".sessions" / f"{self.roster_sessions[1]['session']['id']}.json",
+              json.dumps({"latestWorkerSettlement": {"assistantEntryId": "an-older-entry"}}))
+        self.roster_sessions[1]["status"]["turn"] = 2
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(self.buckets()["synthetic / asks"], "check_on_worker")
+
+    def test_a_pr_that_was_never_read_is_unknown_not_quiet(self):
+        self.session("aaaaaaaa", "Opened https://github.com/o/r/pull/9.", tab="opened")
+        self.save_fixtures()  # #9 is missing from GitHub's fixture: its read fails
+        result = self.cli("refresh", "agent-status")
+        self.assertIn("agent-status: material", result.stdout)
+        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#9")
+        self.assertEqual(drive["reasons"], ["its state is unknown; it has never been read"])
+        self.assertEqual(drive["unknown"], ["o/r#9 state unknown: never read (not found; since Dec 18 1:00 PM)"])
+        opened = self.item("synthetic / opened")
+        self.assertEqual((opened["bucket"], opened["reasons"]), ("parked", ["idle on o/r#9"]))
+        self.assertEqual(opened["unknown"], drive["unknown"])
+        self.assertIn("Unknown: o/r#9 state unknown: never read", (self.workbench / "agents/status.md").read_text())
+        self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#9", "state": "failed", "error": "not found",
+                                                  "since": "2026-12-18T18:00:00Z", "through": None}])
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "1 PR to drive (1 new); unread: GitHub PR o/r#9")
+
+        self.prs["https://github.com/o/r/pull/9"] = pr(9, reviews=["reviewer"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:05:00Z")  # retried at once
+        self.assertNotIn("o/r#9", self.buckets())
+        self.assertNotIn("unknown", self.item("synthetic / opened"))
+        self.assertNotIn("gaps", self.result())
+
+    def test_a_failing_read_marks_the_last_good_state_as_old(self):
+        self.standard_roster()
+        self.cli("refresh", "agent-status")
+        del self.prs["https://github.com/o/r/pull/7"]
+        self.save_fixtures()
+        for minute in ("40", "50"):  # past the 30-minute refresh, then the next run
+            self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
+        self.assertEqual(self.calls("GHP")[1:], ["https://github.com/o/r/pull/7"] * 2)  # retried every run
+        drive = next(i for i in self.artifact()["items"] if i.get("pr") == "o/r#7")
+        self.assertEqual(drive["reasons"], ["no human review yet"])  # the last good read's claim, kept
+        note = "o/r#7 state as of its read at Dec 18 1:00 PM; reads failing since Dec 18 1:40 PM (not found)"
+        self.assertEqual(drive["unknown"], [note])
+        self.assertEqual(self.item("synthetic / worker")["unknown"], [note])
+        self.assertEqual(self.result()["gaps"], [{"source": "GitHub PR o/r#7", "state": "failed", "error": "not found",
+                                                  "since": "2026-12-18T18:40:00Z", "through": "2026-12-18T18:00:00Z"}])
+        self.assertIn("unread: GitHub PR o/r#7", self.status("agent-status")["last_success"]["summary"])
+
+    def test_conflicts_are_driven_only_on_someone_elses_pr(self):
+        self.prs = {"https://github.com/o/r/pull/7": pr(7, reviews=["reviewer"], mergeable="CONFLICTING", author="me"),
+                    "https://github.com/o/r/pull/8": pr(8, reviews=["reviewer"], mergeable="CONFLICTING", author="teammate")}
+        self.session("aaaaaaaa", "Rebasing.", state="working", tab="own", title="Resolve conflicts", prs=["o/r#7"])
+        self.session("bbbbbbbb", "Reviewing.", tab="theirs", prs=["o/r#8"])
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        drives = {i["pr"]: i["reasons"] for i in self.artifact()["items"] if i["bucket"] == "drive"}
+        self.assertEqual(drives, {"o/r#8": ["has merge conflicts on teammate's PR"]})
+        # Without the shared login, whose PR it is is unknown, so neither is claimed.
+        self.cli("refresh", "agent-status", GHP_LOGIN="", WORKBENCH_INTEL_NOW="2026-12-18T18:40:00Z")
+        self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
+        self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
 
     def test_collectors_lists_agent_status(self):
         self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)

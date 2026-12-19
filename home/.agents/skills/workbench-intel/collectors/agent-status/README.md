@@ -11,7 +11,10 @@ Keeps the Workbench's agent triage current all day in `agents/`: every live Pi s
 - **Stalled owner** covers what agent-status leaves to judgment: a worker whose orchestrator is running on no machine, and an idle orchestrator with worker reports queued for 10+ minutes.
 - `its last message asks for a decision` and `offers a tidy-up` come from a text match on the message's close. Read the excerpt before you act on either.
 - Sessions on a machine that couldn't be read keep their last known state, marked `last_known`. The `Machines:` line names each such machine: its sessions are unknown, not gone.
-- The Chief of Staff's own session is left out. A worker's own turns go to its orchestrator, so they surface here only once that link fails.
+- The Chief of Staff's own session is left out.
+- A worker belongs to its orchestrator: its questions, tidy-up offers and closing are the orchestrator's, so an idle worker is Parked. It comes to Eli only as a missed escalation (Check on worker) or a dialog it's blocked on, or as Stalled owner when its orchestrator runs nowhere.
+- Drive follows agent-status: no human review, failing checks nobody is working on, and merge conflicts on someone else's PR. Every session shares one GitHub login, so a PR that login authored is a session's own to resolve.
+- **Unknown state is marked, never dropped.** When a PR or run read fails, the item keeps the last good read's claims and adds `unknown`: when that read was and since when reads have failed. A PR never read at all is a Drive item saying its state is unknown. Failed reads are retried every run. The run's result lists each unread source in `gaps` (COLLECTORS.md), and its summary names them.
 
 ## What a run reads
 
