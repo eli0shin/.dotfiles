@@ -15,6 +15,7 @@
 //   sent/<id>.json      those messages afterwards, with their delivery
 //   assignments.json    the open assignments it owns (assignments.ts)
 //   reported/<entry>.json  the runs its Pi has reported on its own
+//   failing/<id>.json   an assignment's failure already reported, until a run works
 //   holder.json         the one live Pi process that reads this session's mail
 //
 // Only the Chief's holder moves mail between the two sides, with exchange()
@@ -302,6 +303,16 @@ export async function readSessionAssignments(root: string, sessionId: string): P
   const value = await readJson(join(sessionMailDirectory(root, sessionId), "assignments.json"));
   if (!isObject(value) || !Array.isArray(value.assignments)) return [];
   return value.assignments.filter(isAssignmentBrief);
+}
+
+// The first failure of a run of failures on an assignment: true once, until
+// clearFailures, when a run works again.
+export async function claimFailure(root: string, sessionId: string, assignmentId: string, at = Date.now()): Promise<boolean> {
+  return createOnce(join(sessionMailDirectory(root, sessionId), "failing", `${encodeURIComponent(assignmentId)}.json`), { assignmentId, at });
+}
+
+export async function clearFailures(root: string, sessionId: string): Promise<void> {
+  await rm(join(sessionMailDirectory(root, sessionId), "failing"), { recursive: true, force: true });
 }
 
 // Claims one run's report: true for the first caller, so a reload, a

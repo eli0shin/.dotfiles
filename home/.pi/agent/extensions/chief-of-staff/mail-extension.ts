@@ -22,6 +22,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
+import { HARNESS_WRAPPER } from "../orchestrator.ts";
 import { pendingQuotaWait } from "../usage-limit-resume/state.ts";
 import {
   addEvent,
@@ -33,6 +34,7 @@ import {
   brief,
   createAssignment,
   describeAssignment,
+  HANDS_ON,
   isOpen,
   kindWords,
   noticeKey,
@@ -52,7 +54,9 @@ import { hcLauncher, hordeFocus, type Focus, type LaunchMachine, type Launcher }
 import {
   MAX_MAIL_TEXT,
   MAX_QUOTES,
+  claimFailure,
   claimReport,
+  clearFailures,
   closeFromChief,
   endedFromChief,
   linkPeer,
@@ -124,9 +128,10 @@ export function assignmentGuidance(assignments: AssignmentBrief[]): string {
     const lines = [`### Assignment ${item.id}: ${item.title}`, `Expected result: ${item.expected}`];
     if (item.destination) lines.push(`Deliver it to: ${item.destination}`);
     lines.push("Limits:", ...item.limits.map((limit) => `- ${limit}`));
-    if (item.handsOn) lines.push("Hands-on review: the user reviews the result in person before anything is final. Prepare it and stop; do not submit, send, merge or publish it until the user approves.");
+    if (item.authorized) lines.push("Authorized by the user; go ahead without asking again:", ...item.authorized.map((action) => `- ${action}`));
+    if (item.handsOn) lines.push(HANDS_ON);
     lines.push(item.reports
-      ? "Reporting: the reply each of your turns ends with reaches the Chief on its own, so end with the result or what blocks you."
+      ? "Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own, so end it with the result or what blocks you. Turns the user starts by typing here stay between you and the user."
       : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your routine turns are not sent.`);
     return lines.join("\n");
   });
@@ -1274,6 +1279,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     task: string;
     expected: string;
     limits?: string[];
+    authorized?: string[];
     destination?: string;
     hands_on?: boolean;
     quotes?: Quote[];
@@ -1285,6 +1291,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       task: params.task,
       expected: params.expected,
       limits: params.limits,
+      authorized: params.authorized,
       destination: params.destination,
       handsOn: params.hands_on === true,
       quotes: params.quotes,
@@ -1341,6 +1348,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       task: params.task?.trim() || `Orchestrate the project map ${map} from ${cwd}: take the map on, keep it, and advance its frontier with workers.`,
       expected: params.expected,
       limits: params.limits,
+      authorized: params.authorized,
       destination: params.destination,
       hands_on: params.hands_on,
       quotes: params.quotes,
@@ -1489,25 +1497,42 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return lines.join("\n");
   }
 
-  // A linked session reports, without its model: the reply a run ended with
-  // (for an assignment that asks for that), a run that ended in an error,
-  // once per run.
+  // A run the user started by typing in this session, with no Chief mail
+  // arriving during it: the user's own conversation, not a report.
+  function userRun(runEntries: any[]): boolean {
+    if (runEntries.some((entry) => entry?.type === "custom_message" && entry.customType === MAIL_MESSAGE_TYPE)) return false;
+    const trigger = runEntries.find((entry) => entry?.type === "custom_message" || (entry?.type === "message" && entry.message?.role === "user"));
+    if (trigger?.type !== "message") return false;
+    const content = trigger.message.content;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n") : "";
+    return !HARNESS_WRAPPER.test(text);
+  }
+
+  // A linked session reports, without its model: the reply a run the
+  // Chief's mail or the harness started ended with (for an assignment that
+  // asks for that), and a run that ended in an error, once per run and once
+  // per run of failures.
   async function reportRun(ctx: ExtensionContext, aborted: boolean): Promise<void> {
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink || peerAssignments.length === 0) return;
     // The user interrupting, and a quota pause that resumes on its own, are
     // not results.
     if (aborted || pendingQuotaWait(ctx)) return;
     const branch = ctx.sessionManager.getBranch();
+    const runEntries = branch.slice(Math.min(runStart, branch.length));
     let entry: any;
-    for (let index = branch.length - 1; index >= Math.min(runStart, branch.length); index -= 1) {
-      const candidate: any = branch[index];
+    for (let index = runEntries.length - 1; index >= 0; index -= 1) {
+      const candidate: any = runEntries[index];
       if (candidate?.type === "message" && candidate.message?.role === "assistant") {
         entry = candidate;
         break;
       }
     }
     if (!entry) return;
+    const root = rootOf();
     const failed = entry.message.stopReason === "error";
+    // A run that worked ends a run of failures, so the next one is reported.
+    if (!failed) await clearFailures(root, sessionId);
+    if (userRun(runEntries)) return;
     const visible = Array.isArray(entry.message.content)
       ? entry.message.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n").trim()
       : "";
@@ -1515,8 +1540,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (!text) return;
     const current = currentAssignment(ctx);
     if (!current || (!failed && !current.reports)) return;
-    const root = rootOf();
     if (!(await claimReport(root, sessionId, entry.id))) return;
+    // One report for a run of failures, such as a provider retrying.
+    if (failed && !(await claimFailure(root, sessionId, current.id))) return;
     const clipped = text.length > MAX_REPORT_TEXT ? `${text.slice(0, MAX_REPORT_TEXT)}\n…(cut; the rest is in the session)` : text;
     await queueToChief(root, sessionId, { text: clipped, assignment: current.id, report: failed ? "failed" : "settled" });
   }
@@ -1539,7 +1565,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     title: Type.String({ description: "A few words naming the work, shown on its tab." }),
     task: Type.String({ description: "What the session is to do, with whatever the user settled for it." }),
     expected: Type.String({ description: "The promised result: what comes back, and in what form." }),
-    limits: Type.Optional(Type.Array(Type.String(), { description: "Restrictions the user set for this work, such as never submitting before approval. The standing ones (no load tests here, never writing as the user, asking before anything irreversible) are always added." })),
+    limits: Type.Optional(Type.Array(Type.String(), { description: "Restrictions the user set for this work, such as never submitting before approval. The standing ones (no load tests here, writing as the user only with their specific authority, asking before an irreversible or outward step they did not authorize) are always added." })),
+    authorized: Type.Optional(Type.Array(Type.String(), { description: "Specific actions the user authorized for this work, in their words, such as sending one named message or merging once checks pass. The session takes them without asking again; a hands-on review still waits for the user." })),
     destination: Type.Optional(Type.String({ description: "Where the result lands: a file, form, ticket, document or URL." })),
     hands_on: Type.Optional(Type.Boolean({ description: "True when the user reviews the result in person before it is final, such as a form to check before it is submitted. It then stays open after its result arrives until you resolve it with the user." })),
     quotes: Type.Optional(Type.Array(QuoteSchema, { maxItems: MAX_QUOTES, description: "The user's decisions for this work, in their words, with where they said them." })),
@@ -1576,6 +1603,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       title: Type.Optional(delegateParameters.title),
       task: Type.Optional(Type.String({ description: "What to do with the map beyond executing it, with whatever the user settled for it." })),
       limits: delegateParameters.limits,
+      authorized: delegateParameters.authorized,
       destination: delegateParameters.destination,
       hands_on: delegateParameters.hands_on,
       quotes: delegateParameters.quotes,

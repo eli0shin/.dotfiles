@@ -50,7 +50,8 @@ Every handoff is an **assignment**: the task, the user's limits, the destination
 - `assign_session`: an existing orchestrator (a map to run) or ordinary session.
 - `start_orchestrator`: a project map no session owns, in its repository's landing checkout. It then owns the map's tickets, workers, PRs and reviews.
 - `start_errand`: a bounded one-off, such as research, a draft or a form to fill in, in a new ordinary session of its own.
-- Set `hands_on` when the user reviews the result in person before it is final, as with a form that must not be submitted before they approve. Put the user's own limits in `limits`; the standing ones (no load tests on their machine, never writing as them, asking before anything irreversible) are added for you.
+- Put the user's own limits in `limits`, and each action they specifically authorized for this work, in their words, in `authorized`, so the owner takes it without asking again. The standing limits are added for you: no load tests on their machine, writing as them only with their specific authority, and asking before an irreversible or outward step they did not authorize.
+- Set `hands_on` when the user reviews the result in person before it is final, as with a form that must not be submitted before they approve. The final step then waits for the user, whatever else is authorized.
 
 Results come back as `<session-message>` blocks naming the assignment; trouble no message carries (a session that stopped, a launch never confirmed, an assignment that never arrived) comes as an `<assignment-notice>`. A delivered message is not a resolved assignment: `list_assignments` shows what is open, `message_session` with `assignment` continues one, `resume_assignment` restarts a session you started that stopped, and `resolve_assignment` records the outcome once the result is accepted or the work called off. A hands-on assignment is resolved only after the user has acted on it.
 

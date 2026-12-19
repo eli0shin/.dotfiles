@@ -35,10 +35,12 @@ export const REPORT_KINDS = ["settled", "failed", "stopped"] as const;
 export type ReportKind = (typeof REPORT_KINDS)[number];
 
 // Every assignment carries these, whoever writes it and whatever it says.
+// The user's own authorizations, listed with the assignment, go ahead
+// without a second approval; a hands-on review still waits for the user.
 export const STANDING_LIMITS = [
   "No load or stress tests on the user's machine, including forcing CPU saturation to reproduce a flake.",
-  "Never write to anyone as the user (Slack, email or any other message) without the user's specific authority for that message.",
-  "Ask before anything irreversible, anything that reaches other people, or new work beyond this assignment.",
+  "Write to anyone as the user (Slack, email or any other message) only with the user's specific authority for that message.",
+  "Ask before an irreversible step, anything that reaches other people, or new work, unless the user authorized that specific step.",
 ];
 
 export type AssignmentOwner = {
@@ -85,6 +87,8 @@ export type Assignment = {
   title: string;
   task: string;
   limits: string[];
+  // Specific actions the user authorized for this work, in their words.
+  authorized: string[];
   expected: string;
   destination?: string;
   handsOn: boolean;
@@ -116,6 +120,7 @@ export type AssignmentBrief = {
   title: string;
   expected: string;
   limits: string[];
+  authorized?: string[];
   destination?: string;
   handsOn: boolean;
   reports: boolean;
@@ -149,6 +154,7 @@ export function isAssignmentBrief(value: unknown): value is AssignmentBrief {
     (ASSIGNMENT_KINDS as readonly unknown[]).includes(value.kind) &&
     typeof value.title === "string" && typeof value.expected === "string" &&
     Array.isArray(value.limits) && value.limits.every((limit) => typeof limit === "string") &&
+    (value.authorized === undefined || (Array.isArray(value.authorized) && value.authorized.every((item) => typeof item === "string"))) &&
     (value.destination === undefined || typeof value.destination === "string") &&
     typeof value.handsOn === "boolean" && typeof value.reports === "boolean";
 }
@@ -219,6 +225,7 @@ export type AssignmentDraft = {
   task: string;
   expected: string;
   limits?: string[];
+  authorized?: string[];
   destination?: string;
   handsOn?: boolean;
   quotes?: Quote[];
@@ -239,9 +246,11 @@ export function checkDraft(draft: AssignmentDraft): AssignmentDraft {
   if (!expected) throw new Error("The assignment needs its expected result: what comes back, and in what form");
   const limits = (draft.limits ?? []).map((limit) => clean(limit, MAX_FIELD, "limit")).filter(Boolean);
   if (limits.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} limits fit in one assignment`);
+  const authorized = (draft.authorized ?? []).map((item) => clean(item, MAX_FIELD, "authorization")).filter(Boolean);
+  if (authorized.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} authorizations fit in one assignment`);
   const destination = clean(draft.destination, MAX_FIELD, "destination") || undefined;
   const map = clean(draft.map, MAX_TITLE, "map") || undefined;
-  return { ...draft, title, task, expected, limits, destination, map };
+  return { ...draft, title, task, expected, limits, authorized, destination, map };
 }
 
 // Writes a new assignment, prepared, with the next free id.
@@ -261,6 +270,7 @@ export async function createAssignment(root: string, input: AssignmentDraft, now
       title: draft.title,
       task: draft.task,
       limits: draft.limits ?? [],
+      authorized: draft.authorized ?? [],
       expected: draft.expected,
       ...(draft.destination ? { destination: draft.destination } : {}),
       handsOn: draft.handsOn ?? false,
@@ -366,6 +376,7 @@ export function brief(assignment: Assignment): AssignmentBrief {
     title: assignment.title,
     expected: assignment.expected,
     limits: [...STANDING_LIMITS, ...assignment.limits],
+    ...((assignment.authorized ?? []).length > 0 ? { authorized: [...assignment.authorized] } : {}),
     ...(assignment.destination ? { destination: assignment.destination } : {}),
     handsOn: assignment.handsOn,
     reports: assignment.reports,
@@ -493,6 +504,9 @@ export function kindWords(kind: AssignmentKind): string {
   return kind === "errand" ? "errand" : kind === "orchestrator" ? "new orchestrator" : "routed to a session";
 }
 
+// Prepare-only work stays prepared, whatever else was authorized.
+export const HANDS_ON = "Hands-on review: the user reviews the result in person before it is final. Prepare it and stop there; the final step (submit, send, merge, publish) waits for the user's approval, even when it is listed as authorized.";
+
 // The message that hands the assignment to its owner.
 export function assignmentText(assignment: Assignment, peerTool: string): string {
   const item = brief(assignment);
@@ -500,11 +514,12 @@ export function assignmentText(assignment: Assignment, peerTool: string): string
   if (assignment.map) lines.push(`Project map: ${assignment.map}`);
   if (assignment.destination) lines.push(`Deliver it to: ${assignment.destination}`);
   lines.push("", "Limits, for everything you do on this assignment and anything you hand on:", ...item.limits.map((limit) => `- ${limit}`));
-  if (assignment.handsOn) {
-    lines.push("", "Hands-on review: the user reviews the result in person before anything is final. Prepare it and stop there: do not submit, send, merge or publish it until the user approves.");
+  if (item.authorized) {
+    lines.push("", "Authorized by the user for this work; go ahead with these without asking again:", ...item.authorized.map((action) => `- ${action}`));
   }
+  if (assignment.handsOn) lines.push("", HANDS_ON);
   lines.push("", assignment.reports
-    ? `Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; your final reply reaches the Chief of Staff on its own. When you need a decision first, ask with ${peerTool} and expects_reply.`
+    ? `Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends a turn the Chief's messages started reaches the Chief of Staff on its own. When you need a decision first, ask with ${peerTool} and expects_reply.`
     : `Reporting: send the Chief of Staff the result, a blocker or a decision you need with ${peerTool}. Your routine turns are not sent to it.`);
   return lines.join("\n");
 }
@@ -519,6 +534,7 @@ export function describeAssignment(assignment: Assignment, options: { where?: st
   lines.push(`  expected: ${assignment.expected}`);
   if (assignment.destination) lines.push(`  destination: ${assignment.destination}`);
   if (assignment.map) lines.push(`  map: ${assignment.map}`);
+  if ((assignment.authorized ?? []).length > 0) lines.push(`  authorized: ${assignment.authorized.join("; ")}`);
   if (assignment.handsOn) lines.push("  hands-on review by the user before it is final");
   if (assignment.resolution) lines.push(`  resolved ${assignment.resolution.outcome}: ${assignment.resolution.note}`);
   const shown = assignment.events.slice(-(options.events ?? 2));

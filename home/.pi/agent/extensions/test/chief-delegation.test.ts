@@ -233,6 +233,7 @@ test("an errand that prepares a form reports itself and stays pending until the 
       task: "Fill in the synthetic equipment request form with the details in the task folder.",
       expected: "The form filled in and saved as a draft, with a list of anything left blank.",
       limits: ["Prepare the form, never submit it."],
+      authorized: ["Upload the scanned receipt to the draft."],
       destination: "the equipment portal's draft requests",
       hands_on: true,
       cwd: workFolder,
@@ -265,7 +266,8 @@ test("an errand that prepares a form reports itself and stays pending until the 
     assert.match(assignment, /Assignment: a1/);
     assert.match(assignment, /Prepare the form, never submit it\./);
     for (const limit of STANDING_LIMITS) assert.ok(assignment.includes(limit), `standing limit carried: ${limit}`);
-    assert.match(assignment, /Hands-on review: .* do not submit/);
+    assert.match(assignment, /Hands-on review: .*the final step \(submit, send, merge, publish\) waits for the user's approval, even when it is listed as authorized/);
+    assert.match(assignment, /Authorized by the user for this work; go ahead with these without asking again:\n- Upload the scanned receipt to the draft\./);
     assert.match(assignment, /> fill it in but don't submit until I look/);
     const sections = await errand.sections();
     assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form[\s\S]*Prepare the form, never submit it\./);
@@ -687,4 +689,56 @@ test("pi-mail assignments prints every assignment, open ones first, for agent st
   const result = spawnSync(process.execPath, [cli, "assignments"], { env: { ...process.env, PI_CHIEF_OF_STAFF_STATE_DIR: root }, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).map((item: any) => [item.id, item.status]), [["a2", "prepared"], ["a1", "done"]]);
+});
+
+test("standing limits keep the user's specific authority and never ask twice for what the user authorized", () => {
+  assert.match(STANDING_LIMITS.join("\n"), /only with the user's specific authority for that message/);
+  assert.match(STANDING_LIMITS.join("\n"), /unless the user authorized that specific step/);
+  assert.doesNotMatch(STANDING_LIMITS.join("\n"), /^Never /m);
+});
+
+test("turns the user starts by typing in an assigned session stay theirs, and a run of failures is reported once", async () => {
+  const root = machineRoot("quiet");
+  const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "chat-peer" })]);
+  const chief = chiefSession("chief-quiet", root, { roster });
+  const peer = peerSession("chat-peer", root);
+  const reports = () => chief.sent.reduce((count, item) => count + ((item.message.content as string).match(/Report: automatic/g)?.length ?? 0), 0);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "chat-peer", title: "Side check", task: "Check the synthetic config.", expected: "Yes or no." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+
+    // The user chats in that session about something else: not a report, even if the run fails.
+    const typed = (text: string) => peer.branch.push({ type: "message", id: `u-${text}`, message: { role: "user", content: [{ type: "text", text }] } });
+    await peer.emit("agent_start");
+    typed("unrelated: what's the weather API called?");
+    peer.branch.push({ type: "message", id: "a-typed", message: { role: "assistant", content: [{ type: "text", text: "It's the synthetic forecast API." }], stopReason: "stop" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await peer.emit("agent_start");
+    typed("try again");
+    peer.branch.push({ type: "message", id: "a-typed-err", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" } });
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(reports(), 0);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // A harness-started run reports; repeated failures report once until a run works.
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+    assert.equal(reports(), 1);
+    await peer.run("Config checks out.");
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529 again" });
+    await chief.tick();
+    assert.equal(reports(), 3);
+    assert.match(lastText(chief), /provider returned 529 again/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-quiet", undefined);
+    setPrWatchHolds("chat-peer", undefined);
+  }
 });
