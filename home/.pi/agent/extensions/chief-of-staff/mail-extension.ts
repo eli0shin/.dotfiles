@@ -157,7 +157,7 @@ export function assignmentGuidance(assignments: AssignmentBrief[], directions: R
     } else {
       lines.push(item.reports
         ? "Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own, so end it with the result or what blocks you. Turns the user starts by typing here stay between you and the user."
-        : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your routine turns are not sent.`);
+        : `Reporting: send the result, a blocker or a decision you need with ${PEER_TOOL}; your turns, their errors and your exit are not sent.`);
     }
     return lines.join("\n");
   });
@@ -1548,7 +1548,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started orchestrator ${started.id} for map ${map}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns its tickets, workers, PRs and reviews and writes to you deliberately; you hear automatically only if a run fails or it stops.`;
+    return `Recorded and started orchestrator ${started.id} for map ${map}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns its tickets, workers, PRs and reviews and writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.`;
   }
 
   async function assignSession(params: DelegateParams & { session: string; map?: string }): Promise<string> {
@@ -1570,7 +1570,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       launched: false,
     }), labelOf(session));
     const link = (await serialized(() => readChiefMailState(root))).links[key];
-    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? "An orchestrator writes to you deliberately; you hear automatically only if a run fails or it stops." : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}`;
+    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}`;
   }
 
   async function listAssignments(all: boolean): Promise<string> {
@@ -1749,8 +1749,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       if (await claimReport(root, sessionId, entry.id)) await handBack(owing, visible);
       return;
     }
-    // While the user directs it, its runs are their conversation.
-    if (!current || userHolds(current.id) || (!failed && !current.reports)) return;
+    // While the user directs it, its runs are their conversation. An
+    // orchestrator writes to the Chief only on purpose.
+    if (!current || userHolds(current.id) || !current.reports) return;
     if (!(await claimReport(root, sessionId, entry.id))) return;
     // One report for a run of failures, such as a provider retrying.
     if (failed && !(await claimFailure(root, sessionId, current.id))) return;
@@ -1758,12 +1759,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     await queueToChief(root, sessionId, { text: clipped, assignment: current.id, report: failed ? "failed" : "settled" });
   }
 
-  // Its Pi is exiting while it owns assignments: the Chief hears so, rather
-  // than finding out from the roster later.
+  // Its Pi is exiting while it owns assignments that report: the Chief hears
+  // so, rather than finding out from the roster later. An orchestrator's
+  // exit is left to the roster and the assignment's state.
   async function reportStop(reason: string): Promise<void> {
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
     const root = rootOf();
-    for (const item of peerAssignments) {
+    for (const item of peerAssignments.filter((brief) => brief.reports)) {
       const direction = peerDirections[item.id];
       const held = direction?.director === "user"
         ? ` The user had been directing it here since ${directionTime(direction.since)} and had not handed it back.`

@@ -4,7 +4,7 @@ Work the Workbench Chief of Staff hands to a session, with a return path that do
 
 ## Three ways to hand work out
 
-| Tool | Owner | Reports its settled runs on its own |
+| Tool | Owner | Reports its runs and its exit on its own |
 |---|---|---|
 | `assign_session` | an existing orchestrator or ordinary session, linked if it isn't yet | ordinary session: yes; orchestrator: no |
 | `start_orchestrator` | a new session in the repository's landing checkout, started with `/orchestrate` | no |
@@ -50,14 +50,14 @@ Message states (`docs/agents/chief-mail.md`) stay separate: a delivered or answe
 What arrives, and how:
 
 - **A settled run** (an assignment that reports): on `agent_settled` the owner's Pi sends the reply the run ended with, as `report: "settled"`. It does this once per assistant entry, claimed in `mail/sessions/<id>/reported/`. An interrupted run, a quota pause and a run with no reply are not reported. Neither is a run the user started by typing in that session with no Chief mail arriving during it: that is the user's own conversation. Only runs that Chief mail or other harness input (an `ask_user` answer, a quota resume) started or steered report, so an ordinary session's unrelated chat never becomes a report stream.
-- **A failed run** (every kind, by the same rule): the run's error, as `report: "failed"`. A run of failures on one assignment, such as a provider retrying, is reported once, until a run works again (`failing/` beside `reported/`).
-- **An orchestrator** never reports its settled runs; it writes to the Chief deliberately, and only a failed run or its exit is reported for it.
-- **Its Pi exiting** (every kind, except on `/reload`): `report: "stopped"`, sent by the copy holding the session's mail before it lets go.
+- **A failed run** (an assignment that reports, by the same rule): the run's error, as `report: "failed"`. A run of failures on one assignment, such as a provider retrying, is reported once, until a run works again (`failing/` beside `reported/`).
+- **Its Pi exiting** (an assignment that reports, except on `/reload`): `report: "stopped"`, sent by the copy holding the session's mail before it lets go.
+- **An orchestrator** sends nothing on its own: not its settled runs (including those handling its workers' reports), not a failed run, not its exit. It writes to the Chief only with `message_chief_of_staff`, and a handoff the user asked for still comes back. Whether it still runs shows in `list_assignments` and `list_sessions`.
 - **A question or result the model writes**: `message_chief_of_staff`. It names the assignment itself when given one, else the one the latest Chief message named, else the newest the session owns.
-- **A stop no message reports**: every 30 seconds, while an assignment is `prepared`, `dispatched`, `working` or `help`, the Chief's holder reads `pi-roster`. An owner missing from a machine whose sessions are known, on two checks in a row, is `stopped` (or `failed` when its launch was never confirmed). New and resumed sessions get 90 seconds to appear. A machine whose sessions are unknown proves nothing.
+- **A stop no message reports**: every 30 seconds, while an assignment is `prepared`, `dispatched`, `working` or `help`, the Chief's holder reads `pi-roster`. An owner missing from a machine whose sessions are known, on two checks in a row, is `stopped` (or `failed` when its launch was never confirmed). New and resumed sessions get 90 seconds to appear. A machine whose sessions are unknown proves nothing. A launch never confirmed, and an assignment that reports, get a notice; an orchestrator that stopped is recorded in its assignment's state only.
 - **An assignment that never arrived**: its message cancelled (the link ended first) makes it `stopped`.
 
-Each message from the owner is applied to its assignment once, keyed by message ID, before it reaches the Chief's conversation. Its `<session-message>` block then carries the assignment's ID, its status now, the expected result, whether the report was automatic, and whether it was late. A result after `stopped` or `failed` reopens the assignment as `reported` (or `review`). One after resolution is recorded and leaves the resolution standing. Stops that no message carries reach the Chief as `<assignment-notice>` blocks, in the same custom message type and delivery path as mail. Each notice has a `<!-- chief-assignment:a<n>/e<m> -->` marker and is sent until that marker is in the Chief's transcript on disk, so a Chief that was gone hears it on taking over, exactly once. After compaction, the hidden `chief-mail-open` message lists the open assignments.
+Each message from the owner is applied to its assignment once, keyed by message ID, before it reaches the Chief's conversation. Its `<session-message>` block then carries the assignment's ID, its status now, the expected result, whether the report was automatic, and whether it was late. A result after `stopped` or `failed` reopens the assignment as `reported` (or `review`). One after resolution is recorded and leaves the resolution standing. Stops that no message carries, other than an orchestrator's, reach the Chief as `<assignment-notice>` blocks, in the same custom message type and delivery path as mail. Each notice has a `<!-- chief-assignment:a<n>/e<m> -->` marker and is sent until that marker is in the Chief's transcript on disk, so a Chief that was gone hears it on taking over, exactly once. After compaction, the hidden `chief-mail-open` message lists the open assignments.
 
 ## Hands-on
 

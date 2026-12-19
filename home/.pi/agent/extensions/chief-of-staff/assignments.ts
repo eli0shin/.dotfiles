@@ -101,8 +101,8 @@ export type Assignment = {
   map?: string;
   owner: AssignmentOwner;
   place: AssignmentPlace;
-  // The owner's own Pi reports each settled run (errands and ordinary
-  // sessions). An orchestrator writes deliberately instead.
+  // The owner's own Pi reports each settled or failed run and its exit
+  // (errands and ordinary sessions). An orchestrator writes only on purpose.
   reports: boolean;
   // Started by the Chief, so it can be started again in the same session.
   launched: boolean;
@@ -510,13 +510,15 @@ export function applyDelivery(assignment: Assignment, record: MailRecord, now = 
 }
 
 // The owner's Pi is not running and the assignment has no result. Returns
-// true when that changed its status and the Chief needs a notice.
+// true when that changed its status. The Chief gets a notice when a launch
+// was never confirmed, or a reporting owner stopped; an orchestrator that
+// stopped shows in the assignment's state.
 export function applyAbsence(assignment: Assignment, why: string, now = Date.now()): boolean {
   if (!UNFINISHED.includes(assignment.status)) return false;
   const never = assignment.status === "prepared";
   addEvent(assignment, "stopped", never
     ? `Its launch was never confirmed: ${why}.`
-    : `Its session stopped without returning a result: ${why}.`, { at: now, notice: true });
+    : `Its session stopped without returning a result: ${why}.`, { at: now, notice: never || assignment.reports });
   setStatus(assignment, never ? "failed" : "stopped", now);
   return true;
 }
@@ -581,7 +583,7 @@ export function assignmentText(assignment: Assignment, peerTool: string): string
   if (assignment.handsOn) lines.push("", HANDS_ON);
   lines.push("", assignment.reports
     ? `Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends a turn the Chief's messages started reaches the Chief of Staff on its own. When you need a decision first, ask with ${peerTool} and expects_reply.`
-    : `Reporting: send the Chief of Staff the result, a blocker or a decision you need with ${peerTool}. Your routine turns are not sent to it.`);
+    : `Reporting: send the Chief of Staff the result, a blocker or a decision you need with ${peerTool}. Your turns, their errors and your exit are not sent to it.`);
   return lines.join("\n");
 }
 

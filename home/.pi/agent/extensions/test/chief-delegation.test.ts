@@ -598,7 +598,7 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     await orchestrator.tick();
     assert.equal(orchestrator.sent.length, 1);
     assert.match(lastText(orchestrator), /Assignment a1: Orchestrate 042-synthetic-map[\s\S]*Project map: 042-synthetic-map/);
-    assert.match(lastText(orchestrator), /Your routine turns are not sent to it\./);
+    assert.match(lastText(orchestrator), /Your turns, their errors and your exit are not sent to it\./);
 
     await orchestrator.tick();
     await chief.tick();
@@ -617,9 +617,9 @@ test("a map starts one orchestrator, which receives it only once it is an orches
   }
 });
 
-test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator; an orchestrator's failure and exit are reported", async () => {
+test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator, whose failures and exit stay in its assignment's state", async () => {
   const root = machineRoot("explicit");
-  const { roster } = liveRoster([
+  const { listing, roster } = liveRoster([
     rosterSession({ terminal: "t51", sessionId: "linked-only" }),
     rosterSession({ terminal: "t52", sessionId: "orch-managed", role: "orchestrator", orchestration: "orch-syn", title: "Synthetic map" }),
   ]);
@@ -640,8 +640,13 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
     await orchestrator.tick();
     await chief.tick();
 
-    // Linking is not subscribing: a linked session's runs, settled or failed, send nothing.
+    // Linking is not subscribing: a linked session's runs, settled or failed,
+    // and those harness input started, send nothing.
     await linked.run("Synthetic answer to the user here.");
+    await linked.emit("agent_start");
+    linked.branch.push({ type: "message", id: "u-harness", message: { role: "user", content: [{ type: "text", text: "<pr-watch-harness-notification>\nNot a user message.\n\nSynthetic CI passed.\n</pr-watch-harness-notification>" }] } });
+    linked.branch.push({ type: "message", id: "a-harness", message: { role: "assistant", content: [{ type: "text", text: "Noted the synthetic CI." }], stopReason: "stop" } });
+    await linked.emit("agent_settled", { aborted: false });
     await linked.run("", { stopReason: "error", errorMessage: "provider returned 529" });
     await linked.tick();
     await chief.tick();
@@ -664,17 +669,22 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
     assert.match(fromSessions().join("\n"), /A synthetic note, sent on purpose\.[\s\S]*Need a decision on the synthetic map\./);
     assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic/);
 
-    // An orchestrator's failed run and its exit are the only automatic reports, and carry none of its conversation.
+    // An orchestrator's failed run and its exit send nothing either.
     await orchestrator.run("", { stopReason: "error", errorMessage: "provider returned 529" });
     await chief.tick();
-    assert.match(fromSessions().at(-1)!, /Report: automatic\. Its run ended in an error\.[\s\S]*provider returned 529/);
     await orchestrator.shutdown();
     await linked.shutdown();
     await chief.tick();
-    const automatic = fromSessions().filter((text) => /Report: automatic/.test(text));
-    assert.equal(automatic.length, 2, "the failure and the orchestrator's exit; the linked session's exit sends nothing");
-    assert.match(automatic[1]!, /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
-    assert.doesNotMatch(fromSessions().join("\n"), /Reviewed the synthetic PR|Merged the synthetic PR|Synthetic answer to the user/);
+    assert.equal(fromSessions().length, 2, "only the two messages sent on purpose");
+    assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic|provider returned 529|Reviewed the synthetic PR|Merged the synthetic PR|Synthetic answer to the user|Noted the synthetic CI/);
+
+    // Its stopping shows in the assignment's state, from the roster, without a notice.
+    listing.sessions = listing.sessions.filter((session) => session.session.id !== "orch-managed");
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Run the synthetic map" · stopped/);
+    assert.equal(chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content as string)).length, 0);
   } finally {
     await chief.shutdown();
     setChiefRole("chief-explicit", undefined);
