@@ -72,6 +72,7 @@ args = sys.argv[1:]
 if args[:1] == ["label"] and len(args) == 3:
     key, _, value = args[2].partition("=")
     labels = state["terminals"].setdefault(args[1], {"labels": {}})["labels"]
+    state.setdefault("writes", []).append([args[1], key, value])
     if value:
         labels[key] = value
     else:
@@ -719,6 +720,16 @@ test("a managed orchestrator's worker reports, PR events and ordinary turns neve
 const PI_ROSTER = join(REPO, "home/.local/bin/pi-roster");
 const AGENT_STATUS_RUN = join(REPO, "home/.agents/skills/workbench-intel/collectors/agent-status/run");
 
+// Every value written to a terminal's hands-on label, in order ("" removes it).
+function handsOnWrites(terminal: string): string[] {
+  const state = JSON.parse(readFileSync(hcState, "utf8"));
+  return (state.writes ?? []).filter(([t, key]: string[]) => t === terminal && key === HANDS_ON_LABEL).map(([, , value]: string[]) => value);
+}
+
+function handsOnLabelOn(terminal: string): string | undefined {
+  return JSON.parse(readFileSync(hcState, "utf8")).terminals[terminal]?.labels?.[HANDS_ON_LABEL];
+}
+
 function hcTerminals(update: (terminals: Record<string, any>, layouts: Record<string, any>) => void): void {
   const state = JSON.parse(readFileSync(hcState, "utf8"));
   update(state.terminals, state.layouts);
@@ -814,11 +825,16 @@ test("a hands-on detour: the session's own label reaches pi-roster and the agent
     await forms.run({ user: "hold on, let's go hands-on with the form for a minute", reply: "Sure, it's yours. Tell me when to take it back." });
     await forms.tick();
     await chief.tick();
-    assert.equal(JSON.parse(readFileSync(hcState, "utf8")).terminals.t60.labels[HANDS_ON_LABEL], undefined, "no takeover inferred from the words");
-    assert.equal((await readAssignment(stateRoot, "a1"))?.direction?.director ?? "chief-of-staff", "chief-of-staff");
+    assert.equal((await readAssignment(stateRoot, "a1"))?.direction?.director ?? "chief-of-staff", "chief-of-staff", "no takeover inferred from the words");
+    const calledAt = Date.now();
     await forms.call(DIRECTION_TOOL, { user_directs: true, assignment: "a1" });
-    await pause(100);
-    const label = JSON.parse(JSON.parse(readFileSync(hcState, "utf8")).terminals.t60.labels[HANDS_ON_LABEL]);
+    await eventually(() => Boolean(handsOnLabelOn("t60")), "the hands-on label to be published");
+    const label = JSON.parse(handsOnLabelOn("t60")!);
+    // Every write before the call removed the label: the takeover's write, stamped
+    // at the call, is the first that sets it.
+    const set = handsOnWrites("t60").filter(Boolean);
+    assert.equal(set.length, 1);
+    assert.ok(label.since_ms >= calledAt, "the label is the call's, not inferred from the words before it");
     assert.deepEqual(Object.keys(label).sort(), ["assignments", "from", "since_ms"]);
     assert.equal(label.from, "chief-of-staff");
     assert.deepEqual(label.assignments, ["a1"], "only the assignment the user took, not the session's other work");
@@ -857,13 +873,16 @@ test("a hands-on detour: the session's own label reaches pi-roster and the agent
     // Resumed in place, then "now go, report to the chief of staff again".
     hcTerminals((terminals) => { terminals.t60.pi = "working"; terminals.t60.turn = 5; });
     forms = pi({ session: SessionManager.open(formsSession.getSessionFile()!, sessionsDir), cwd: elsewhere, at, wb, clock, terminal: "t60" });
+    // The old label is still on the terminal, so wait for the restarted Pi's own write.
+    const writesBefore = handsOnWrites("t60").length;
     await forms.start();
-    await pause(100);
-    assert.ok(JSON.parse(readFileSync(hcState, "utf8")).terminals.t60.labels[HANDS_ON_LABEL], "a restart keeps the hold");
+    await eventually(() => handsOnWrites("t60").slice(writesBefore).some(Boolean), "the restarted session to publish its label");
+    const republished = handsOnWrites("t60").slice(writesBefore).filter(Boolean);
+    assert.deepEqual(republished.map((value) => JSON.parse(value)), [label], "a restart publishes the same hold again");
     forms.session.appendMessage({ role: "user", content: "now go, report to the chief of staff again", timestamp: Date.now() } as any);
     await forms.call(DIRECTION_TOOL, { user_directs: false, assignment: "a1", handoff: "Filled in with the user; the cost centre stays blank. Saved as a draft." });
-    await pause(100);
-    assert.equal(JSON.parse(readFileSync(hcState, "utf8")).terminals.t60.labels[HANDS_ON_LABEL], undefined, "the label goes on hand-back");
+    await eventually(() => handsOnLabelOn("t60") === undefined, "the label to go on hand-back");
+    assert.equal(handsOnWrites("t60").at(-1), "", "removed by the hand-back's own write");
     assert.equal(piRoster(env).sessions.find((session: any) => session.terminal === "t60").hands_on, null);
     assert.equal(item(agentStatus(root, env, 5), "Forms").hands_on, undefined);
     await forms.tick();

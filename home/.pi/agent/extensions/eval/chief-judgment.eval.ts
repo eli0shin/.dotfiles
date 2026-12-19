@@ -24,6 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { collectTurn } from "./chief-judgment-turn.ts";
 import { applyRound, emptyState, gatherFacts, nextNotice, renderNotice, type CollectorEntry, type IntelSources } from "../chief-of-staff/intel.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -223,21 +224,13 @@ async function runOnce(c: Case, model: string): Promise<Outcome> {
       canUseTool: async (_name: string, input: any) => ({ behavior: "allow", updatedInput: input }),
     } as any,
   });
-  let finalText = "";
+  const turn = collectTurn();
   for await (const message of q) {
-    if (message.type === "assistant") {
-      const blocks = (message as any).message?.content ?? [];
-      const said = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
-      if (said.trim()) finalText = said;
-      // A yield ends the turn, as Pi's terminating tool does.
-      if (blocks.some((b: any) => b.type === "tool_use" && String(b.name).endsWith("yield_turn"))) {
-        finalText = said;
-      }
-    }
-    if (calls.some((call) => call.name === "yield_turn")) break;
+    // Stop once yield_turn has run, as Pi skips the reply after it.
+    if (turn.add(message as any) && calls.some((call) => call.name === "yield_turn")) break;
   }
   q.close?.();
-  return { calls, text: finalText };
+  return { calls, text: turn.text };
 }
 
 async function main(): Promise<void> {
@@ -257,7 +250,7 @@ async function main(): Promise<void> {
     for (const o of outcomes) {
       const tools = o.calls.map((call) => call.name).join(",") || "none";
       const pass = c.check(o);
-      const said = o.text.trim() ? JSON.stringify(pass ? o.text.trim().slice(0, 160) : o.text.trim()) : "(no text)";
+      const said = o.text.trim() ? JSON.stringify(o.text.trim()) : "(no text)";
       console.log(`    ${pass ? "pass" : "FAIL"} · tools ${tools} · ${said}${pass ? "" : ` · calls ${JSON.stringify(o.calls)}`}`);
     }
   }
