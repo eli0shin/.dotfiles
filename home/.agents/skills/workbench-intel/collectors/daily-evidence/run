@@ -34,17 +34,16 @@ EASTERN = ZoneInfo("America/New_York")
 OUT = "daily-evidence"
 FIRST_WINDOW = timedelta(days=7)  # the daily update reads a week of stated work
 OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmless
-ASK_DAYS = 7  # an unanswered ask is re-checked, then dropped, after a week
-FOLLOW_DAYS = 3  # a merged PR's deploys are followed this long
-KEEP_DAYS = 14  # resolved items stay in the ledger this long
+KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
+# Per-run read bounds. Open mentions beyond the bound are re-read on later runs, least recently
+# read first, so every one is revisited; until then it stays as last read and says when that was.
 MAX_THREADS = 40  # Slack threads read per run
-RECHECK_RESERVE = 10  # of those, kept for re-checking asks already open
-DEPLOY_LOOKBACK = 3  # deployments per environment checked for a merge
-# Production environments read by name, for releases of commits after the merge.
-PRODUCTION_ENVIRONMENTS = ("production", "production-scheduled")
+RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
 MAX_SEARCH_PAGES = 5
+MAX_DEPLOYMENT_PAGES = 5  # of 100 deployments, per repo per run
+FINAL_STATUSES = {"success", "failure", "error", "inactive"}  # a deployment in any other status is read again
 COMMAND_TIMEOUT = 120
 
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -58,7 +57,7 @@ CORRECTION = re.compile(r"^- (\S+) `([^`]+)` (resolved|mute|not-urgent)(?:\s+(?:
 OOO = re.compile(r"\b(OOO|out of (the )?office|PTO|vacation)\b", re.IGNORECASE)
 # What the daily update reads elsewhere or skips: notifications, invites, on-call notices.
 AUTOMATED = re.compile(r"github\.com|atlassian|jira|confluence|slack\.com|pagerduty|opsgenie|no-?reply|notifications?@|mailer-daemon", re.IGNORECASE)
-WANTED_AUTOMATED = re.compile(r"greenhouse", re.IGNORECASE)  # scorecards and other asks come only by mail
+WANTED_AUTOMATED = re.compile(r"greenhouse", re.IGNORECASE)  # its scorecards come only by mail
 INVITE = re.compile(r"^(updated )?(invitation|accepted|declined|tentatively accepted|canceled|cancelled)( event)?:", re.IGNORECASE)
 FAILED_CHECK = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
 SKIP_RSVP = {"pending", "declined", "needs_action", "needs-action"}
@@ -72,7 +71,7 @@ Eli's corrections to daily evidence. The daily-evidence collector reads this fil
 
 - `resolved`: treat the item as handled. New activity after that time reopens it.
 - `mute`: keep the item out of the evidence entirely until the line is removed.
-- `not-urgent`: drop its attention flag until a new reason appears.
+- `not-urgent`: record that Eli said so, next to the item.
 
 """
 
@@ -163,8 +162,9 @@ class Run:
         self.waiting_prs: dict[str, list[str]] = {}  # action item key -> PR keys it waits on
         self.actions_read = False  # whether waiting_prs is whole, so blockers can be judged
         self.pr_views: dict[str, dict] = {}
-        self.deployment_lists: dict[str, list[dict]] = {}
         self.contains: dict[tuple, bool] = {}
+        self.deploy_reads: dict[str, str] = {}  # repo -> this run's end, once its newest deployments were read
+        self.deploy_backlogs: dict[str, dict | None] = {}  # repo -> its unread older range, or None once read
 
     def window(self, source: str) -> datetime:
         """Where a source's search starts: its own last good read, so a failed read is retried, not skipped."""
@@ -283,21 +283,28 @@ def production(env: str) -> bool:
     return bool(re.search(r"prod", env, re.IGNORECASE))
 
 
-def candidate_deployments(run: Run, repo: str, sha: str) -> list[dict]:
-    """The merge's own deployments, by commit, and the recent production releases, by name.
+def deployment_pages(repo: str, first: int, floor: datetime, budget: int) -> tuple[list[dict], int, bool]:
+    """The repo's deployments from page `first` on, newest first, down to `floor` or `budget` pages.
+    Returns them, the last page read, and whether `floor` (or the list's end) was reached."""
+    if not REPO.match(str(repo or "")):
+        raise SourceError(f"bad deployment lookup {str(repo)[:80]}")
+    found, page = [], first
+    for page in range(first, first + budget):
+        batch = gh("api", f"repos/{repo}/deployments?per_page=100&page={page}") or []
+        reached = False
+        for deployment in batch:
+            created = parse(deployment.get("created_at"))
+            if created and created < floor:
+                reached = True
+            else:
+                found.append(deployment)
+        if reached or len(batch) < 100:
+            return found, page, True
+    return found, page, False
 
-    Looking the merge up by commit keeps its test-environment deploys in view
-    however many deploys follow; production releases of later commits are
-    found by environment.
-    """
-    if repo not in run.deployment_lists:
-        found = {}
-        for env in PRODUCTION_ENVIRONMENTS:
-            for deployment in gh("api", f"repos/{repo}/deployments?environment={env}&per_page=30") or []:
-                found[int(deployment["id"])] = deployment
-        run.deployment_lists[repo] = list(found.values())
-    own = {int(d["id"]): d for d in gh("api", f"repos/{repo}/deployments?sha={sha}&per_page=30") or []}
-    return list({**{int(d["id"]): d for d in run.deployment_lists[repo]}, **own}.values())
+
+def oldest(deployments: list[dict]) -> str | None:
+    return min((str(d.get("created_at")) for d in deployments if d.get("created_at")), default=None)
 
 
 def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
@@ -310,8 +317,13 @@ def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
     return run.contains[(repo, merge, deployed)]
 
 
-def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base: str) -> dict[str, str]:
-    """Per environment, the state of the newest deployment that includes the merge.
+def deployment_status(repo: str, ident) -> str:
+    statuses = gh("api", f"repos/{repo}/deployments/{int(ident)}/statuses?per_page=1") or []
+    return str(statuses[0].get("state")) if statuses else "pending"
+
+
+def observe(run: Run, repo: str, facts: dict, listed: list[dict]) -> dict:
+    """Per environment, the newest deployment that includes the merge, up to the first that succeeded there.
 
     A repo that releases on a schedule deploys a later commit, not the merge
     itself, so a deployment counts when its commit descends from the merge.
@@ -322,59 +334,106 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
     `ref`). Any other environment counts only a deployment of the merge commit
     itself.
     """
-    if not REPO.match(str(repo or "")) or not SHA.match(str(sha or "")):
-        raise SourceError(f"bad deployment lookup {repo}@{str(sha)[:12]}")
-    by_env: dict[str, list[dict]] = {}
-    for deployment in candidate_deployments(run, repo, sha):
+    sha, base, merged_at = facts.get("sha") or "", facts.get("base") or "", parse(facts.get("merged_at"))
+    envs = copy.deepcopy(facts.get("environments") or {})
+    for record in envs.values():
+        if record.get("state") not in FINAL_STATUSES:
+            record["state"] = deployment_status(repo, record["deployment"])
+    if not SHA.match(sha):
+        return envs
+    for deployment in sorted(listed, key=lambda d: str(d.get("created_at"))):
         created = parse(deployment.get("created_at"))
-        if merged_at and created and created < merged_at:
-            continue  # deployed before the merge, so it can't include it
-        by_env.setdefault(str(deployment.get("environment") or "unknown"), []).append(deployment)
-    states = {}
-    for env, candidates in by_env.items():
-        candidates.sort(key=lambda d: str(d.get("created_at")), reverse=True)
-        # The newest few production releases, each judged by descent; any other
-        # environment holds only the merge's own deployments, newest first.
-        for deployment in candidates[:DEPLOY_LOOKBACK] if production(env) else candidates[:1]:
-            deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
-            if deployed != sha:
-                if not (production(env) and base and ref == base and SHA.match(deployed)):
-                    continue  # another line of work: a PR branch's deploy, or CI for a later push
-                if not contains(run, repo, sha, deployed):
-                    continue
-            statuses = gh("api", f"repos/{repo}/deployments/{int(deployment['id'])}/statuses?per_page=1") or []
-            states[env] = str(statuses[0].get("state")) if statuses else "pending"
-            break
-    return states
+        env = str(deployment.get("environment") or "unknown")
+        record = envs.get(env) or {}
+        if (merged_at and created and created < merged_at) or record.get("state") == "success":
+            continue
+        if record.get("at") and created and parse(record["at"]) >= created:
+            continue
+        deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
+        if deployed != sha:
+            if not (production(env) and base and ref == base and SHA.match(deployed)):
+                continue  # another line of work: a PR branch's deploy, or CI for a later push
+            if not contains(run, repo, sha, deployed):
+                continue
+        envs[env] = {"deployment": int(deployment["id"]), "sha": deployed, "at": iso(created),
+                     "state": deployment_status(repo, deployment["id"])}
+    return envs
 
 
-def follow_through(run: Run, repo: str, number: int, url: str, title: str, merged_at: datetime | None) -> None:
-    key = f"deploy:{repo}#{number}"
-    previous = run.previous.get(key)
-    if previous and previous.get("state") != "open":
-        return
-    if merged_at and run.now - merged_at > timedelta(days=FOLLOW_DAYS):
-        return
-    view = pr_view(run, url, "body,mergeCommit,mergedAt,baseRefName")
-    merged_at = merged_at or parse(view.get("mergedAt"))
-    sha = (view.get("mergeCommit") or {}).get("oid") or ""
-    envs = deployments(run, repo, sha, merged_at, str(view.get("baseRefName") or "")) if sha else {}
-    unchecked = [snippet(line, 140) for line in UNCHECKED.findall(view.get("body") or "")][:8]
-    update = {
-        "key": key, "kind": "deploy", "title": f"Follow-through: {title}", "url": url, "state": "open",
-        "phase": ", ".join(f"{env} {state}" for env, state in sorted(envs.items())) or "no deployments recorded",
-        "attention": None, "activity": iso(merged_at),
-        "expires": iso((merged_at or run.now) + timedelta(days=FOLLOW_DAYS)),
-        "facts": {"repo": repo, "number": number, "merged_at": iso(merged_at), "environments": envs, "unchecked": unchecked},
-    }
-    failed = [env for env, state in sorted(envs.items()) if state in ("failure", "error")]
-    if failed:
-        update["attention"] = {"reason": f"deploy to {', '.join(failed)} failed", "urgent": True}
-    reached = [env for env, state in envs.items() if production(env) and state == "success"]
-    if reached and not failed:
-        update["state"] = "resolved"
-        update["resolution"] = f"reached {', '.join(sorted(reached))}"
-    run.updates.append(update)
+def collect_deployments(run: Run, merged: dict) -> None:
+    """Deployment observations for Eli's merged PRs: each repo's deployments in the window, matched to the
+    merges they include. A merge is a fact, not a task, so nothing here is open or resolved."""
+    merges = {k: copy.deepcopy(i) for k, i in run.previous.items() if i.get("kind") == "deploy" and i.get("facts", {}).get("repo")}
+    for key, (repo, number, url, title, moment) in merged.items():
+        dkey = f"deploy:{repo}#{number}"
+        if dkey in merges:
+            continue
+        view = pr_view(run, url, "body,mergeCommit,mergedAt,baseRefName")
+        merges[dkey] = {"new": True, "title": f"Deployments of {title}", "url": url, "facts": {
+            "repo": repo, "number": number, "merged_at": iso(moment or parse(view.get("mergedAt"))),
+            "sha": (view.get("mergeCommit") or {}).get("oid") or "", "base": str(view.get("baseRefName") or ""),
+            "unchecked": [snippet(line, 140) for line in UNCHECKED.findall(view.get("body") or "")][:8],
+            "environments": {}}}
+    # Each repo's deployments are their own source, read from their own cursor, so one repo that
+    # can't be read is that repo's gap alone and is read again from where it stopped.
+    window = run.window("github") - OVERLAP
+    cursors = run.ledger.get("deployments_read") or {}
+    backlogs = run.ledger.get("deployment_backlog") or {}
+    before = run.ledger.get("sources") or {}
+
+    def short(source: str, state: str, error: str, through: str | None) -> None:
+        prior = before.get(source) or {}
+        since = prior.get("since") if prior.get("state") not in (None, "ok") else iso(run.now)
+        run.sources[source] = {"state": state, "error": error[:300], "since": since, "through": through}
+
+    for repo in sorted({m["facts"]["repo"] for m in merges.values()}):
+        mine = {k: m for k, m in merges.items() if m["facts"]["repo"] == repo}
+        read = parse(cursors.get(repo))
+        # From its last whole read. A merge first seen now, or a repo never read whole, reads from the
+        # earliest merge, so deployments made before the window or during an outage are still seen.
+        unread = [m for m in mine.values() if m.get("new") or not read]
+        since = min([read - OVERLAP if read else window] + [parse(m["facts"].get("merged_at")) or window for m in unread])
+        source, mark = f"deployments of {repo}", len(run.updates)
+
+        def record(key: str, merge: dict, envs: dict) -> None:
+            run.updates.append({
+                "key": key, "kind": "deploy", "title": merge["title"], "url": merge["url"], "state": "observed",
+                "phase": ", ".join(f"{env} {r['state']}" for env, r in sorted(envs.items())) or "no deployments recorded",
+                "activity": merge["facts"].get("merged_at"), "facts": {**merge["facts"], "environments": envs},
+            })
+
+        backlog = backlogs.get(repo)
+        try:
+            # The newest first, down to the cursor. A list longer than the page budget leaves an unread
+            # older range; later runs read on into it from the page they stopped at, with what budget is
+            # left. Pages only move down as deployments arrive, so resuming there skips nothing.
+            listed, last, whole = deployment_pages(repo, 1, since, MAX_DEPLOYMENT_PAGES)
+            if not whole:
+                backlog = {"from": iso(min(since, parse(backlog["from"])) if backlog else since),
+                           "to": oldest(listed), "page": last + 1}
+            elif backlog and last < MAX_DEPLOYMENT_PAGES:
+                more, end, reached = deployment_pages(repo, max(backlog["page"], last + 1), parse(backlog["from"]),
+                                                      MAX_DEPLOYMENT_PAGES - last)
+                listed += more
+                backlog = None if reached else {**backlog, "to": oldest(more) or backlog["to"], "page": end + 1}
+            for key, merge in mine.items():
+                envs = observe(run, repo, merge["facts"], listed)
+                if merge.get("new") or envs != merge["facts"].get("environments"):
+                    record(key, merge, envs)
+        except SourceError as err:
+            # Its merges stay as last read, and a new one is still recorded, with nothing read yet.
+            del run.updates[mark:]
+            for key, merge in mine.items():
+                if merge.get("new"):
+                    record(key, merge, {})
+            short(source, "failed", str(err), cursors.get(repo))
+            continue
+        run.deploy_reads[repo] = iso(run.now)
+        run.deploy_backlogs[repo] = backlog
+        if backlog:
+            to = f" to {eastern(parse(backlog['to']))}" if backlog.get("to") else ""
+            short(source, "incomplete", f"deployments from {eastern(parse(backlog['from']))}{to} not read yet; "
+                  f"read on from page {backlog['page']} next run", backlog["from"])
 
 
 def collect_github(run: Run) -> None:
@@ -391,17 +450,14 @@ def collect_github(run: Run) -> None:
         view = pr_view(run, url, "reviewDecision,statusCheckRollup,isDraft,mergeable")
         draft = bool(view.get("isDraft", pr.get("isDraft")))
         checks, failing = checks_state(view.get("statusCheckRollup") or [])
-        decision = view.get("reviewDecision")
-        attention = None
-        if checks == "failing":
-            attention = {"reason": f"checks failing: {', '.join(failing[:3])}", "urgent": True}
-        elif decision == "CHANGES_REQUESTED":
-            attention = {"reason": "changes requested", "urgent": True}
-        elif decision == "APPROVED" and checks in ("passing", "none") and not draft:
-            attention = {"reason": "approved and green: ready to merge", "urgent": False}
+        # The phase holds each fact whose change is recorded: review, checks and conflicts.
+        phase = [review_phase(view.get("reviewDecision"), draft),
+                 f"checks failing: {', '.join(failing[:3])}" if failing else f"checks {checks}"]
+        if view.get("mergeable") == "CONFLICTING":
+            phase.append("merge conflicts")
         run.updates.append({
             "key": key, "kind": "pr", "title": pr.get("title") or key, "url": url, "state": "open",
-            "phase": review_phase(decision, draft), "attention": attention,
+            "phase": "; ".join(phase),
             "facts": {"repo": repo, "number": pr["number"], "checks": checks, "failing_checks": failing,
                       "mergeable": view.get("mergeable")},
         })
@@ -426,37 +482,27 @@ def collect_github(run: Run) -> None:
     for key, (repo, number, url, title, moment, state) in finished.items():
         merged_pr = state == "MERGED"
         run.updates.append({
-            "key": key, "kind": "pr", "title": title or key, "url": url, "state": "resolved", "attention": None,
+            "key": key, "kind": "pr", "title": title or key, "url": url, "state": "resolved",
             "phase": "merged" if merged_pr else "closed", "activity": iso(moment),
             "resolution": f"merged {eastern(moment)}" if merged_pr and moment else ("merged" if merged_pr else "closed without merging"),
             "facts": {"repo": repo, "number": number},
         })
-        if merged_pr:
-            follow_through(run, repo, number, url, title, moment)
-    for key, item in run.open_previous("deploy").items():
-        if not any(u["key"] == key for u in run.updates):
-            facts = item.get("facts", {})
-            title = item.get("title", "").removeprefix("Follow-through: ")
-            follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
+    collect_deployments(run, {k: v[:5] for k, v in finished.items() if v[5] == "MERGED"})
 
-    # Action items waiting on a PR: a merged or closed PR clears that blocker. Without a
-    # whole read of the action items, their blocker evidence stays as it was.
+    # Action items waiting on a PR: each PR's state. Without a whole read of the action
+    # items, their blocker evidence stays as it was.
     if not run.actions_read:
         return
     for key, prs in run.waiting_prs.items():
-        cleared, blockers = [], []
+        blockers = []
         for pr in prs:
             repo, number = pr.removeprefix("pr:").rsplit("#", 1)
             view = pr_view(run, f"https://github.com/{repo}/pull/{number}", "state,mergedAt,closedAt,title")
-            state = (view.get("state") or "").lower()
-            blockers.append({"pr": pr, "state": state})
-            if state in ("merged", "closed"):
-                cleared.append(f"{view.get('title') or pr} {state}")
-        attention = {"reason": f"blocker cleared: {'; '.join(cleared)}", "urgent": False} if cleared else None
-        run.updates.append({"key": key, "attention": attention, "facts": {"blockers": blockers}})
+            blockers.append({"pr": pr, "state": (view.get("state") or "").lower()})
+        run.updates.append({"key": key, "facts": {"blockers": blockers}})
     for key in run.open_previous("action"):
-        if key not in run.waiting_prs and (run.previous[key].get("attention") or run.previous[key].get("facts", {}).get("blockers")):
-            run.updates.append({"key": key, "attention": None, "facts": {"blockers": []}})
+        if key not in run.waiting_prs and run.previous[key].get("facts", {}).get("blockers"):
+            run.updates.append({"key": key, "facts": {"blockers": []}})
 
 
 # --- Slack ------------------------------------------------------------------
@@ -514,15 +560,14 @@ def collect_slack(run: Run) -> None:
             cut = last
             notes.append(f"more than {MAX_SEARCH_PAGES} pages of mentions; those after {eastern(datetime.fromtimestamp(last, timezone.utc))} are read next run")
 
-    cutoff = run.now - timedelta(days=ASK_DAYS)
     known = {}
     for key, item in run.open_previous("slack").items():
         facts = item.get("facts", {})
-        if key not in asks and (parse(facts.get("asked_at")) or run.now) > cutoff:
-            known[key] = {"ts": facts.get("ask_ts") or "0", "root": facts.get("root"), "channel": facts.get("channel"),
+        if key not in asks:
+            known[key] = {"ts": facts.get("mention_ts") or "0", "root": facts.get("root"), "channel": facts.get("channel"),
                           "direct": facts.get("direct", False), "where": facts.get("where"), "from": facts.get("from"),
                           "permalink": item.get("url"), "text": facts.get("text"), "checked": facts.get("checked") or ""}
-    # New asks oldest first, so the ones left over are the newest and the next run starts at them.
+    # New mentions oldest first, so the ones left over are the newest and the next run starts at them.
     fresh = sorted(asks.items(), key=lambda kv: kv[1]["first"])
     read = fresh[: MAX_THREADS - min(len(known), RECHECK_RESERVE)]
     if len(read) < len(fresh):
@@ -530,10 +575,10 @@ def collect_slack(run: Run) -> None:
         start = min(ask["first"] for _, ask in left)
         cut = min(cut, start) if cut else start
         notes.append(f"read {len(read)} of {len(fresh)} new mention threads; the rest, from {eastern(datetime.fromtimestamp(start, timezone.utc))}, are read next run")
-    # Open asks least recently checked first, so each is re-checked in turn.
+    # Open mentions least recently checked first, so each is re-checked in turn, however old.
     rechecks = sorted(known.items(), key=lambda kv: kv[1]["checked"])[: MAX_THREADS - len(read)]
     if len(rechecks) < len(known):
-        notes.append(f"{len(known) - len(rechecks)} open asks weren't re-checked this run; they stay as last read")
+        notes.append(f"{len(known) - len(rechecks)} open mentions weren't re-checked this run; they stay as last read")
     if notes:
         run.sources["slack"] = {"state": "incomplete", "error": "; ".join(notes)}
         if cut:
@@ -541,22 +586,20 @@ def collect_slack(run: Run) -> None:
 
     for key, ask in read + rechecks:
         previous = run.previous.get(key, {}).get("facts", {})
-        latest = max(float(ask["ts"]), float(previous.get("ask_ts") or 0))
+        latest = max(float(ask["ts"]), float(previous.get("mention_ts") or 0))
         messages = slack_thread(ask["channel"], ask["root"], ask["direct"], ask["ts"])
         replies = [m for m in messages if m.get("user") == me and SLACK_TS.match(str(m.get("ts"))) and float(m["ts"]) > latest]
-        asked_at = datetime.fromtimestamp(latest, timezone.utc)
+        mentioned_at = datetime.fromtimestamp(latest, timezone.utc)
         update = {
-            "key": key, "kind": "slack", "title": f"Slack ask from {ask['from']} in {ask['where']}",
-            "url": ask["permalink"], "state": "open", "activity": iso(asked_at),
-            "expires": iso(asked_at + timedelta(days=ASK_DAYS)),
-            "facts": {"channel": ask["channel"], "root": ask["root"], "ask_ts": f"{latest:.6f}", "asked_at": iso(asked_at),
+            "key": key, "kind": "slack", "title": f"Slack mention from {ask['from']} in {ask['where']}",
+            "url": ask["permalink"], "state": "open", "activity": iso(mentioned_at),
+            "facts": {"channel": ask["channel"], "root": ask["root"], "mention_ts": f"{latest:.6f}", "mentioned_at": iso(mentioned_at),
                       "direct": ask["direct"], "where": ask["where"], "from": ask["from"], "text": ask["text"],
                       "checked": iso(run.now)},
         }
         if replies:
-            update["state"] = "resolved"
+            update["state"] = "replied"
             update["resolution"] = f"Eli replied {eastern(parse(replies[0]['ts']))}"
-            update["expires"] = None
         run.updates.append(update)
 
 
@@ -610,9 +653,9 @@ def collect_mail(run: Run) -> None:
         reply = answered.get(ask["facts"]["thread"])
         moment = parse(ask["activity"])
         if reply and moment and reply > moment:
-            ask.update({"state": "resolved", "resolution": f"Eli replied by mail {eastern(reply)}", "expires": None})
+            ask.update({"state": "replied", "resolution": f"Eli replied by mail {eastern(reply)}"})
         else:
-            ask.update({"state": "open", "expires": iso((moment or run.now) + timedelta(days=ASK_DAYS))})
+            ask["state"] = "open"
         run.updates.append(ask)
 
 
@@ -676,17 +719,15 @@ def collect_reminders(run: Run) -> None:
         update = {
             "key": key, "kind": "reminder", "title": reminder.get("title") or "(untitled reminder)", "url": None,
             "state": "resolved" if done else "open", "phase": f"due {eastern(due)}" if due else "no due time",
-            "attention": None, "facts": {"due": iso(due), "list": reminder.get("list")},
+            "facts": {"due": iso(due), "list": reminder.get("list")},
         }
         if done:
             update["resolution"] = "completed"
-        elif due and due < run.now:
-            update["attention"] = {"reason": f"overdue since {eastern(due)}", "urgent": True}
         if not done or key in run.previous:
             run.updates.append(update)
     for key in run.open_previous("reminder"):
         if key not in seen:
-            run.updates.append({"key": key, "state": "gone", "resolution": "no longer due today (rescheduled or deleted)", "attention": None})
+            run.updates.append({"key": key, "state": "gone", "resolution": "no longer due today (rescheduled or deleted)"})
 
 
 SOURCES = [
@@ -734,10 +775,7 @@ def apply_correction(item: dict, correction: dict | None) -> None:
             item["state"] = "resolved"
             item["resolution"] = f"Eli: {correction['note'] or 'resolved'}"
             item["correction"]["applied"] = True
-    elif correction["verb"] == "not-urgent" and item.get("attention"):
-        if (parse(item["attention"].get("since")) or correction["at"]) <= correction["at"]:
-            item["attention"] = None
-            item["correction"]["applied"] = True
+    # `not-urgent` changes nothing: it is Eli's word on the item, kept beside it for whoever reads it.
 
 
 # --- reconciling ------------------------------------------------------------
@@ -746,7 +784,7 @@ def apply_correction(item: dict, correction: dict | None) -> None:
 def reconcile(run: Run, corrections: dict) -> list[dict]:
     """Merges this run's updates into the ledger and returns each change, once.
 
-    Sources write an item's evidence (state, resolution, attention); Eli's
+    Sources write an item's evidence (state, resolution); Eli's
     corrections apply on top of it every run and are never saved into it, so
     dropping a correction brings the evidence back.
     """
@@ -762,11 +800,6 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
                 continue
             if field == "facts":
                 item.setdefault("facts", {}).update(value)
-            elif field == "attention":
-                prior = evidence.get("attention") or {}
-                if value:
-                    value = {**value, "since": prior.get("since") if prior.get("reason") == value["reason"] else now}
-                evidence["attention"] = value
             elif field in ("state", "resolution"):
                 evidence[field] = value
             else:
@@ -782,7 +815,6 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         evidence = item.get("evidence", {})
         item["state"] = evidence.get("state")
         item["resolution"] = evidence.get("resolution")
-        item["attention"] = copy.deepcopy(evidence.get("attention"))
         apply_correction(item, corrections.get(key))
         if not item["resolution"]:
             item.pop("resolution")
@@ -791,10 +823,10 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         before = base.get(key)
         changes = []
         if before is None:
-            if item["state"] == "open":
+            if item["state"] in ("open", "observed"):
                 tracked = f"already tracked by action item {item['tracked_by']}" if item.get("tracked_by") else None
                 changes.append(("new", tracked or item.get("phase")))
-            elif item.get("kind") in ("pr", "deploy"):
+            elif item.get("kind") == "pr":
                 changes.append((item["state"], item.get("resolution")))
         else:
             if before.get("state") != item["state"]:
@@ -805,26 +837,23 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
                 changes.append(("changed", f"{before['phase']} → {item['phase']}"))
             if item.get("tracked_by") and not before.get("tracked_by"):
                 changes.append(("tracked", f"action item {item['tracked_by']}"))
-        was = ((before or {}).get("attention") or {}).get("reason")
-        reason = (item.get("attention") or {}).get("reason")
-        if reason and reason != was:
-            changes.append(("attention", reason))
-        elif was and not reason and item["state"] == "open":
-            changes.append(("attention cleared", was))
-        if (item.get("correction") or {}).get("applied"):
-            # Eli made this change himself; it isn't news to him.
-            changes = [c for c in changes if c[0] not in ("resolved", "attention cleared")]
+            # A PR an action item waits on: each change in its state.
+            was = {b["pr"]: b["state"] for b in before.get("facts", {}).get("blockers") or []}
+            for blocker in item.get("facts", {}).get("blockers") or []:
+                if was.get(blocker["pr"]) != blocker["state"]:
+                    changes.append(("blocker", f"{blocker['pr'].removeprefix('pr:')} {blocker['state'] or 'state unknown'}"))
         if before and changes:
             item["updated"] = now
         for change, detail in changes:
-            events.append({"at": now, "key": key, "kind": item.get("kind"), "title": item.get("title"), "change": change,
-                           "detail": detail, "urgent": change == "attention" and bool((item.get("attention") or {}).get("urgent"))})
+            events.append({"at": now, "key": key, "kind": item.get("kind"), "title": item.get("title"), "change": change, "detail": detail})
 
+    # Calendar items expire once their day is over; everything else leaves only after it closed. Deployment
+    # observations stay, so a later deployment of an old merge is still matched to it.
     keep = run.now - timedelta(days=KEEP_DAYS)
     for key in list(items):
         item = items[key]
         expires = parse(item.get("expires"))
-        if (expires and expires < run.now) or (item.get("state") != "open" and (parse(item.get("updated") or item.get("first_seen")) or run.now) < keep):
+        if (expires and expires < run.now) or (item.get("state") not in ("open", "observed") and (parse(item.get("updated") or item.get("first_seen")) or run.now) < keep):
             del items[key]
     run.ledger["items"] = dict(sorted(items.items()))
     horizon = run.now - timedelta(days=EVENT_DAYS)
@@ -838,7 +867,15 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
 def line_for(item: dict) -> str:
     link = f" ({item['url']})" if item.get("url") else ""
     tracked = f"; tracked by action item {item['tracked_by']}" if item.get("tracked_by") else ""
-    return f"**{item.get('title')}**{link} `{item['key']}`{tracked}"
+    correction = item.get("correction") or {}
+    said = f"; Eli: not urgent{' (' + correction['note'] + ')' if correction.get('note') else ''}" if correction.get("verb") == "not-urgent" else ""
+    return f"**{item.get('title')}**{link} `{item['key']}`{tracked}{said}"
+
+
+def last_read(item: dict, now: datetime, what: str) -> str:
+    """When an item not re-read this run was last read; nothing after that is known."""
+    checked = parse(item.get("facts", {}).get("checked"))
+    return f"; {what} last read {eastern(checked)}" if checked and checked < now else ""
 
 
 def render(run: Run, unread: list[str], covers_from: str) -> str:
@@ -873,16 +910,12 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         if lines:
             out.extend(["", f"## {title}", "", *lines])
 
-    attention = sorted((i for i in open_items if i.get("attention")), key=lambda i: (not i["attention"].get("urgent"), i["attention"].get("since") or ""))
-    section("Needs attention", [
-        f"- {'Urgent: ' if i['attention'].get('urgent') else ''}{i['attention']['reason']}, since {eastern(parse(i['attention']['since']))}. {line_for(i)}"
-        for i in attention
-    ])
-    # An ask an action item already tracks is covered by that item, not listed twice.
+    # A thread an action item already tracks is covered by that item, not listed twice.
     asks = sorted((i for i in by_kind("slack", "mail") if not i.get("tracked_by")), key=lambda i: i.get("activity") or "")
-    section("Open asks", [
+    section("Mentions and mail with no reply from Eli seen", [
         f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" + (f': "{i["facts"]["text"]}"' if i.get("facts", {}).get("text") else "")
         + (f" ({i['correction']['superseded']})" if (i.get("correction") or {}).get("superseded") else "")
+        + last_read(i, run.now, "replies")
         for i in asks
     ])
     schedule = sorted(by_kind("event"), key=lambda i: i["facts"].get("start") or "")
@@ -890,11 +923,22 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
             + [f"- Out: **{i['title']}**, {i['phase']}" for i in sorted(by_kind("ooo"), key=lambda i: i["facts"].get("start") or "")]
             + [f"- Reminder: **{i['title']}**, {i['phase']}" for i in sorted(by_kind("reminder"), key=lambda i: i["facts"].get("due") or "")])
     section("Open PRs", [
-        f"- {line_for(i)}: {i.get('phase')}, checks {i['facts'].get('checks')}" for i in sorted(by_kind("pr"), key=lambda i: i["key"])
+        f"- {line_for(i)}: {i.get('phase')}" for i in sorted(by_kind("pr"), key=lambda i: i["key"])
     ])
-    section("Merged PR follow-through", [
-        f"- {line_for(i)}: {i.get('phase')}" + (f"; unchecked in its body: {'; '.join(i['facts']['unchecked'])}" if i["facts"].get("unchecked") else "")
-        for i in sorted(by_kind("deploy"), key=lambda i: i["key"])
+    def deployed(item: dict) -> str:
+        envs = item["facts"].get("environments") or {}
+        return "; ".join(f"{env} {r['state']}" + (f", deployed {eastern(parse(r['at']))}" if parse(r.get("at")) else "")
+                         for env, r in sorted(envs.items())) \
+            or "no deployment of it seen"
+
+    # Merges and deployment observations from today; every earlier one is in the ledger.
+    on_today = lambda moment: bool(moment) and moment.astimezone(EASTERN).date() == today
+    section("Merged PR deployments", [
+        f"- {line_for(i)}: merged" + (f" {eastern(parse(i['facts']['merged_at']))}" if parse(i["facts"].get("merged_at")) else "")
+        + f"; {deployed(i)}"
+        + (f"; unchecked in its body: {'; '.join(i['facts']['unchecked'])}" if i["facts"].get("unchecked") else "")
+        for i in sorted(items, key=lambda i: i["key"])
+        if i.get("kind") == "deploy" and (on_today(parse(i.get("first_seen"))) or on_today(parse(i.get("updated"))))
     ])
     section("Waiting on others", [
         f"- {line_for(i)}: waiting on {', '.join(i['facts'].get('waiting_on') or ['(nothing listed)'])}"
@@ -902,8 +946,8 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         for i in sorted(by_kind("action"), key=lambda i: i["key"]) if i["facts"].get("status") == "waiting"
     ])
     todays = [e for e in run.ledger["events"] if (parse(e["at"]) or run.now).astimezone(EASTERN).date() == today]
-    resolved_keys = {e["key"] for e in todays if e["change"] in ("resolved", "gone")}
-    section("Resolved today", [
+    resolved_keys = {e["key"] for e in todays if e["change"] in ("resolved", "replied", "gone")}
+    section("Closed today", [
         f"- {line_for(run.ledger['items'][key])}: {run.ledger['items'][key].get('resolution')}"
         for key in sorted(resolved_keys) if key in run.ledger["items"] and run.ledger["items"][key].get("state") != "open" and not run.ledger["items"][key].get("muted")
     ])
@@ -939,7 +983,7 @@ def main() -> int:
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3
     if now - run.since < timedelta(minutes=1):
-        write_result({"outcome": "quiet", "coverage": {"from": iso(run.since), "through": iso(run.since)},
+        write_result({"outcome": "unchanged", "coverage": {"from": iso(run.since), "through": iso(run.since)},
                       "summary": f"Already covered through {eastern(run.since)}", "artifacts": [], "sources": [f"{OUT}/ledger.json"]})
         return 0
 
@@ -974,6 +1018,10 @@ def main() -> int:
     ledger["version"] = 1
     ledger["covers_through"] = iso(now)
     ledger["sources"] = run.sources
+    if run.sources["github"]["state"] == "ok":
+        ledger["deployments_read"] = {**ledger.get("deployments_read", {}), **run.deploy_reads}
+        backlog = {**ledger.get("deployment_backlog", {}), **run.deploy_backlogs}
+        ledger["deployment_backlog"] = {repo: b for repo, b in backlog.items() if b}
 
     digest = out / f"{now.astimezone(EASTERN).date().isoformat()}.md"
     covers_from = iso(run.since)
@@ -985,17 +1033,13 @@ def main() -> int:
 
     gaps = [{"source": name, "state": s["state"], "error": s["error"], "since": s.get("since"), "through": s.get("through")}
             for name, s in run.sources.items() if s.get("state") != "ok"]
-    attention = [e for e in events if e["change"] == "attention"]
-    urgent = [e for e in attention if e["urgent"]]
     if events:
         summary = f"{len(events)} change{'s' if len(events) != 1 else ''}"
-        if attention:
-            summary += f", {len(attention)} needing attention" + (f" ({len(urgent)} urgent)" if urgent else "")
     else:
         summary = f"No changes, {eastern(run.since)} – {eastern(now)}"
     rel = lambda p: str(p.relative_to(workbench))
     result = {
-        "outcome": "material" if events else "quiet",
+        "outcome": "changed" if events else "unchanged",
         "coverage": {"from": iso(run.since), "through": iso(now)},
         "summary": summary,
         "artifacts": [rel(digest)] if events else [],

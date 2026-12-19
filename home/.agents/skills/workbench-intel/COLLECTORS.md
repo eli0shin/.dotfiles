@@ -52,7 +52,7 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
 
 ```json
 {
-  "outcome": "material",
+  "outcome": "changed",
   "coverage": { "from": "2026-12-18T17:00:00Z", "through": "2026-12-18T18:00:00Z" },
   "summary": "One line naming what the artifact holds",
   "artifacts": ["changes/2026-12-18-1300.md"],
@@ -61,8 +61,8 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
 }
 ```
 
-- `outcome` is `material` when the run produced something worth reading, and `quiet` otherwise. Only a `material` result replaces `latest_material`.
-- `coverage` is the window the run actually read. Exit nonzero when a source couldn't be read: an unread window must show as failing, never as quiet.
+- `outcome` is `changed` when the run wrote or rewrote the artifacts it lists in `artifacts`, and `unchanged` when it only moved a cursor or its coverage. It says what happened to the files, never whether they matter. Only a `changed` result replaces `latest_change`.
+- `coverage` is the window the run actually read. Exit nonzero when a source couldn't be read: an unread window must show as failing, never as unchanged.
 - `artifacts` and `sources` are Workbench-relative paths, or absolute paths for private run files.
 - `gaps` (optional) lists the sources a run didn't fully read when it read the rest, each as `{"source", "state", "error", "since", "through"}`. Use it instead of failing the run when one source is short and the others are worth landing. A run with gaps shows as `partial`, and its gaps appear in `status` and in `refresh`'s line.
   - `state` is `failed` (couldn't be read), `stale` (read, but its data is old, such as Mail.app not syncing) or `incomplete` (read in part, such as a per-run cap on threads).
@@ -71,7 +71,7 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
   - The collector keeps an unread source's earlier items as they were, and reads from that source's own `through` (not the run's coverage) once it can, so the missed part is read again and nothing is lost.
   - A run in which no source was read fails instead; it doesn't land a result made only of gaps.
 
-Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_material`, `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
+Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_change`, `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
 
 ## An unattended Pi collector
 
@@ -91,7 +91,7 @@ The model in a collector reads untrusted text: PR bodies, Slack messages, meetin
 
 The extension writes `tools-loaded.json` to the run directory when Pi loads it, and a collector discards a run without it.
 
-Judge the outcome from files, not from the reply. `ffs-changes` requires the skill's `Covers-Through` cursor to land exactly on the window's end, and counts a new dated report as material.
+Judge the outcome from files, not from the reply. `ffs-changes` requires the skill's `Covers-Through` cursor to land exactly on the window's end, and counts a new dated report as its change.
 
 **Checked output.** When the source is untrusted text whose claims matter (who committed to what), give the model a write root in the run directory only, and have `run` validate what it wrote against the source before rendering the artifact itself. `meetings` keeps a passage only when its words are in that speaker's turn, and keeps a per-item ledger in its owned path, so late material is picked up and an unchanged item is never processed twice ([its README](collectors/meetings/README.md)).
 
@@ -106,7 +106,7 @@ When a source's evidence can be gathered and reconciled mechanically, `run` does
 - Each source is read with fixed argv read commands (`gh search prs`, `gh pr view`, `gh api` with a GET path built from validated values, `slackcli search messages`, `slackcli conversations read`, `apple mail search`, `apple calendar events`, `apple reminders show-all`). No shell, and nothing from a source becomes an argument except validated IDs, URLs and timestamps.
 - State lives in the collector's owned path, where it lands with the artifacts it explains, so coverage and evidence never drift apart.
   A cache that only saves reads, which the collector could rebuild by reading again, goes in `WORKBENCH_INTEL_COLLECTOR_STATE` instead, as [`collectors/agent-status`](collectors/agent-status) does with its per-session transcript and PR reads.
-- Judgement stays with the reader. The collector records mechanical facts (answered, merged, failing, overdue) and leaves deciding what matters to whoever reads the artifact.
+- Judgement stays with the reader. The collector records facts (replied, merged, failing, due) and when they changed, and leaves what matters, what to do and whom to tell to whoever reads the artifact. An open item stays open until its source shows otherwise or Eli corrects it; only a calendar event leaves once its day is over. A source that changes over time, such as deployments, is read by its window like any other, not kept as a task per item. Re-reading open items is bounded per run, least recently read first, so each is revisited however old it is; one not re-read this run stays as last read, says when that was, and makes its source `incomplete`.
 - Write owned paths only when their content changes, so a run with nothing new commits nothing.
 
 ## Testing

@@ -5,7 +5,7 @@ description: Triage every agent running in Horde — sessions that need Eli, orc
 
 The answer is a **triage**: what Eli must do, what to push, and what to close. The agent table is its appendix.
 
-The Workbench's `agents/status.md` holds the same triage for every machine, kept current in the background by the workbench-intel `agent-status` collector. Read it, and its [README](../workbench-intel/collectors/agent-status/README.md), when you work off artifacts (as the Chief of Staff does) or need an overview without gathering. When Eli asks for the state of his agents, or before you act on a session, gather fresh with the steps below.
+The Workbench's `agents/status.md` holds the evidence behind this triage for every machine (each session's status, questions, last words, handoff and PRs), kept current in the background by the workbench-intel `agent-status` collector. It sorts nothing into buckets. Read it, and its [README](../workbench-intel/collectors/agent-status/README.md), when you work off artifacts (as the Chief of Staff does) or need an overview without gathering. When Eli asks for the state of his agents, or before you act on a session, gather fresh with the steps below.
 
 ## 1. Gather
 

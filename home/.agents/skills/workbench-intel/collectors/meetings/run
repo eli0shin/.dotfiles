@@ -40,7 +40,7 @@ PI_TIMEOUT = 15 * 60
 RESULTS_GRACE = timedelta(minutes=30)  # a transcript with no summary yet is processed alone after this
 STALLED_AFTER = timedelta(hours=24)  # a recording with no transcript by then is reported, not waited on
 UNREADABLE_GRACE = timedelta(minutes=15)  # a manifest mid-write
-HORIZON = timedelta(days=30)  # older recordings are never examined again
+HORIZON = timedelta(days=30)  # a recording finished longer ago than this is no longer watched for revisions
 QUOTE_WORDS = 40
 PASSAGES = 3
 ITEMS = 40
@@ -629,21 +629,30 @@ def main() -> int:
     landed = {mid for mid, entry in entries.items() if entry.get("artifact")}  # an artifact already in the Workbench
     horizon = max(since, now - HORIZON)
 
-    # Trusted gather: every recording since the horizon, and its readiness.
+    def watched(entry: dict) -> bool:
+        """Unfinished at any age, so a late transcript is still read; finished, until the horizon passes."""
+        if entry.get("state") not in ("processed", "gone"):
+            return True
+        times = [t for t in (parse(entry.get("recorded")), parse(entry.get("processed"))) if t]
+        return bool(times) and max(times) >= horizon
+
+    kept = {mid for mid, entry in entries.items() if watched(entry)}
+
+    # Trusted gather: every recording since the horizon or still watched, and its readiness.
     try:
         found = []
         for folder in sorted(p for p in recordings.iterdir() if p.is_dir() and not p.name.startswith(".")):
             if birth(folder) < horizon - timedelta(days=1) and folder.name not in entries:
                 continue  # cheap skip of the archive
             meeting = examine(folder, now)
-            if meeting["created"] >= horizon:
+            if meeting["created"] >= horizon or folder.name in kept:
                 found.append(meeting)
     except SourceError as err:
         return fail(f"can't read a recording: {err}")
     found.sort(key=lambda m: m["created"])
     present = {m["id"] for m in found}
     for mid, entry in entries.items():
-        if entry.get("state") in ("pending", "retrying", "queued", "failed") and mid not in present:
+        if entry.get("state") in ("pending", "retrying", "queued", "failed", "stalled") and mid not in present:
             entries[mid] = {**entry, "state": "gone"}  # its recording was deleted
 
     waiting, held = [], []
@@ -679,7 +688,6 @@ def main() -> int:
     stalled = [meeting for meeting, kind in queue if kind == "stalled"]
 
     artifacts, summaries = [], []
-    material = bool(stalled)
 
     def save(meeting: dict, evidence: dict) -> str:
         entry = entries.get(meeting["id"]) or {}
@@ -738,7 +746,6 @@ def main() -> int:
             if previous is None or comparable(previous) != comparable(evidence):
                 entries[mid]["artifact"] = save(meeting, evidence)
                 entries[mid]["revision"] = evidence["revision"]
-                material = True
                 summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: not processed after {attempts} attempts")
             entries[mid]["failed_since"] = entry.get("failed_since") or utc(now)
             continue
@@ -751,13 +758,13 @@ def main() -> int:
             md = out_dir / f"{name}.md"
             if md.read_text() != render(old):
                 md.write_text(render(old))
+                artifacts.append(f"meetings/{name}.md")  # its stale note is gone
             entries[mid] = {**base, "state": "processed", "artifact": entry["artifact"], "revision": revision,
                             "processed": entry["processed"]}
             continue
         evidence.update({"revision": revision + 1, "processed": utc(now)})
         artifact = save(meeting, evidence)
         entries[mid] = {**base, "state": "processed", "artifact": artifact, "revision": evidence["revision"], "processed": utc(now)}
-        material = material or bool(evidence["items"])
         label = " (revised)" if evidence["revision"] > 1 else ""
         summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}{label}: {counts(evidence)}")
 
@@ -783,6 +790,8 @@ def main() -> int:
             stale_text = render(json.loads(js.read_text()), note)
             if md.read_text() != stale_text:
                 md.write_text(stale_text)
+                if f"meetings/{md.name}" not in artifacts:
+                    artifacts.append(f"meetings/{md.name}")  # its stale note is new or reworded
             gaps.append({"source": f"recording {meeting['id']}", "state": "stale", "error": f"{label}: {why}",
                          "since": changed, "through": entry["processed"]})
         elif entry.get("artifact"):
@@ -791,8 +800,8 @@ def main() -> int:
             gaps.append({"source": f"recording {meeting['id']}", "state": "failed", "error": f"{label}: {error}",
                          "since": entry.get("failed_since") or utc(now), "through": None})
 
-    # Older entries leave the ledger once no run examines their recording.
-    entries = {k: v for k, v in entries.items() if (parse(v.get("recorded")) or now) >= horizon}
+    # Entries no longer watched leave the ledger; unfinished ones stay, whatever their age.
+    entries = {k: v for k, v in entries.items() if watched(v)}
     ledger = {"since": utc(since), "meetings": entries}
     if json.dumps(ledger, sort_keys=True) != before:
         save_json(ledger_path, ledger)
@@ -816,7 +825,7 @@ def main() -> int:
     if pending_note:
         summary += "; " + ", ".join(pending_note)
     result = {
-        "outcome": "material" if material else "quiet",
+        "outcome": "changed" if artifacts else "unchanged",
         "coverage": {"from": utc(previous_through or since), "through": utc(through)},
         "summary": summary,
         "artifacts": artifacts,

@@ -2,7 +2,7 @@
 """Workbench background intelligence: collectors that refresh Workbench
 artifacts outside any Pi conversation, on an opt-in schedule or on demand.
 
-  workbench-intel status [<collector>] [--json]   freshness, coverage, latest material result
+  workbench-intel status [<collector>] [--json]   freshness, coverage, latest changed artifacts
   workbench-intel refresh <collector>              run one now and print one line
   workbench-intel enable <collector> [--every N]   opt in to running it every N minutes
   workbench-intel disable <collector>              take it off the schedule
@@ -407,7 +407,7 @@ def record_attempt(name: str, status: dict, running: dict, result: str, error: s
     attempt.update(extra)
     status.pop("running", None)
     status["last_attempt"] = attempt
-    if result in ("material", "quiet"):
+    if result in ("changed", "unchanged"):
         status["consecutive_failures"] = 0
     elif result not in ("deferred", "waiting"):
         status["consecutive_failures"] = status.get("consecutive_failures", 0) + 1
@@ -441,8 +441,8 @@ def finish_landing(name: str, status: dict, running: dict, pending: dict) -> dic
         return record_attempt(name, status, running, "conflict", error=error)
     success = {**pending["success"], "commit": sha, "landed": iso(now())}
     status["last_success"] = success
-    if success["outcome"] == "material":
-        status["latest_material"] = success
+    if success["outcome"] == "changed":
+        status["latest_change"] = success
     extra = {"coverage": success["coverage"]}
     if pending["run_id"] != running["run_id"]:
         extra["landed_run"] = pending["run_id"]
@@ -567,7 +567,7 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         return failed("failed", f"exit {code}: " + " | ".join(tail))
     try:
         result = json.loads(result_path.read_text())
-        assert result.get("outcome") in ("material", "quiet")
+        assert result.get("outcome") in ("changed", "unchanged")
     except (FileNotFoundError, json.JSONDecodeError, AssertionError):
         return failed("failed", "finished without a valid result.json")
 
@@ -620,7 +620,7 @@ def describe(name: str, reference: datetime) -> dict:
         state = "unavailable"
     elif through and reference - through > timedelta(minutes=stale_after):
         state = "stale"
-    elif attempt.get("result") not in (None, "material", "quiet", "deferred", "waiting"):
+    elif attempt.get("result") not in (None, "changed", "unchanged", "deferred", "waiting"):
         state = "failing"
     elif success.get("gaps"):
         state = "partial"
@@ -636,7 +636,7 @@ def describe(name: str, reference: datetime) -> dict:
         "covers_through": iso(through),
         "last_success": success or None,
         "last_attempt": attempt or None,
-        "latest_material": status.get("latest_material"),
+        "latest_change": status.get("latest_change"),
         "consecutive_failures": status.get("consecutive_failures", 0),
         "gaps": success.get("gaps") or [],
     }
@@ -660,7 +660,7 @@ def status_line(entry: dict, reference: datetime) -> str:
     else:
         parts.append("no coverage yet")
     attempt = entry.get("last_attempt") or {}
-    if attempt and attempt.get("result") not in ("material", "quiet", "waiting"):
+    if attempt and attempt.get("result") not in ("changed", "unchanged", "waiting"):
         parts.append(f"last attempt {attempt.get('result')} {ago(parse_time(attempt.get('finished')), reference)}: {attempt.get('error', '')}".rstrip(": "))
     pending = entry.get("pending")
     if pending:
@@ -669,10 +669,10 @@ def status_line(entry: dict, reference: datetime) -> str:
         parts.append("nothing after that is known, which is not the same as nothing happening")
     if entry.get("gaps"):
         parts.append(f"gaps: {gap_text(entry['gaps'])}; nothing is known from those sources after their own coverage")
-    material = entry.get("latest_material")
-    if material:
-        artifacts = ", ".join(material.get("artifacts") or []) or "no artifact"
-        parts.append(f"latest material: {material.get('summary') or artifacts} [{artifacts}] ({ago(parse_time(material.get('finished')), reference)})")
+    change = entry.get("latest_change")
+    if change:
+        artifacts = ", ".join(change.get("artifacts") or []) or "no artifact"
+        parts.append(f"latest change: {change.get('summary') or artifacts} [{artifacts}] ({ago(parse_time(change.get('finished')), reference)})")
     parts.append(f"scheduled every {entry['every_minutes']}m" if entry["scheduled"] else "not scheduled")
     return "; ".join(parts)
 
@@ -758,11 +758,11 @@ def summarize(name: str, attempt: dict) -> str:
         holder = attempt.get("holder") or {}
         return f"{name}: already running ({holder.get('collector', 'another collector')} run {holder.get('run_id', '?')})"
     coverage = attempt.get("coverage") or {}
-    if result in ("material", "quiet"):
+    if result in ("changed", "unchanged"):
         line = f"{name}: {result}, covers {coverage.get('from', '?')} – {coverage.get('through', '?')}"
         status = load_status(name)
-        if result == "material":
-            line += f"; {', '.join((status.get('latest_material') or {}).get('artifacts') or [])}"
+        if result == "changed":
+            line += f"; {', '.join((status.get('latest_change') or {}).get('artifacts') or [])}"
         gaps = (status.get("last_success") or {}).get("gaps")  # the success this attempt just recorded
         if gaps:
             line += f"; gaps: {gap_text(gaps)}"
@@ -773,7 +773,7 @@ def summarize(name: str, attempt: dict) -> str:
 def cmd_refresh(args) -> int:
     attempt = run_collector(args.collector, "refresh", wait_for_lock=True)
     print(summarize(args.collector, attempt))
-    return 0 if attempt.get("result") in ("material", "quiet", "busy", "deferred", "waiting") else 1
+    return 0 if attempt.get("result") in ("changed", "unchanged", "busy", "deferred", "waiting") else 1
 
 
 def cmd_enable(args) -> int:
@@ -837,7 +837,7 @@ def cmd_tick(_args) -> int:
         if last and reference - last < timedelta(minutes=every_minutes(name, spec, schedule)):
             continue
         attempt = run_collector(name, "schedule")
-        if attempt.get("result") not in ("material", "quiet", "busy", "deferred", "waiting"):
+        if attempt.get("result") not in ("changed", "unchanged", "busy", "deferred", "waiting"):
             print(f"{iso(now())} {summarize(name, attempt)}", file=sys.stderr)
             code = 1
     return code

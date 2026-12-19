@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Agent status collector: keeps the Workbench's all-day agent triage in
-agents/ (COLLECTORS.md).
+"""Agent status collector: keeps evidence about every live Pi session in the
+Workbench's agents/ (COLLECTORS.md).
 
 Trusted code only, with no model. Each run reads pi-roster, one cheap hc read
 per machine. A session's transcript tail, its links and its PRs are read again
 only when its status or turn changed, and an open PR's state when it is older
-than PR_REFRESH. Every session goes into one agent-status bucket (the
-agent-status skill's criteria), and agents/status.md and agents/status.json
-are rewritten only when the triage changes. A new or changed attention item
-(Needs you, Check on worker, Stalled owner, Drive) is material.
+than PR_REFRESH. agents/status.md and agents/status.json record what each
+session and PR shows, and are rewritten only when a fact in them changes.
 
-It contacts no session and acts on none: discovery and evidence only.
+It judges nothing and contacts no session: whoever reads the artifact decides
+what matters and what to do.
 
 The cache in $WORKBENCH_INTEL_COLLECTOR_STATE only saves reads. It is
 disposable: without it a run reads everything again and writes the same
@@ -36,44 +35,20 @@ sys.dont_write_bytecode = True
 
 SKILLS = Path(__file__).resolve().parents[3]
 EASTERN = ZoneInfo("America/New_York")
-VERSION = 1
+VERSION = 1  # pi-roster's output
+ARTIFACT_VERSION = 2
+CACHE_VERSION = 2
 ROSTER_TIMEOUT = 120
 # A transcript is read from its end, widening up to the last size.
 TAIL_SIZES = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
 EXCERPT_CHARS = 300
 QUESTION_CHARS = 200
-CLOSING_CHARS = 600
 PR_REFRESH = timedelta(minutes=30)
-# agent-status: a worker idle this long whose last turn never reached its orchestrator.
-WORKER_STALL = timedelta(minutes=30)
-DELIVERY_STALL = timedelta(minutes=10)
-IDLE = ("idle", "done")
+# What the artifact keeps from a PR read: its state, not how long ago things happened.
+PR_FIELDS = ("state", "draft", "author", "merged_at", "mergeable", "review_decision", "human_reviews", "review_requests")
+CHECK_FIELDS = ("passed", "failed", "pending")
+RUN_FIELDS = ("url", "workflow", "status", "conclusion", "waiting_jobs")
 
-BUCKETS = [
-    ("needs_you", "Needs you"),
-    ("check_on_worker", "Check on worker"),
-    ("stalled", "Stalled owner"),
-    ("drive", "Drive"),
-    ("close_after_reply", "Close after reply"),
-    ("close", "Close"),
-    ("parked", "Parked"),
-    ("working", "Working"),
-]
-ATTENTION = {"needs_you", "check_on_worker", "stalled", "drive"}
-
-URL = re.compile(r"https?://\S+")
-FENCE = re.compile(r"```.*?(?:```|$)", re.S)
-# The close of a last message that asks Eli something. A heuristic: the
-# excerpt in the artifact lets its reader judge.
-ASKS = re.compile(
-    r"\?(?=[\s*_)\]\"'”’]|$)|\b(?:let me know|your call|up to you|waiting (?:on|for) (?:you|your)"
-    r"|needs? your (?:decision|input|approval|answer|go-ahead)|do you want|should I|shall I|would you like|want me to)\b",
-    re.I,
-)
-TIDY = re.compile(
-    r"\b(?:remove|delete|clean(?:\s|-)?up|prune|tidy)\b[^.?!\n]{0,80}?\b(?:worktrees?|branch(?:es)?|backups?|temp(?:orary)?|scratch)\b",
-    re.I,
-)
 PR_REF = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$")
 PR_URL = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$")
 
@@ -215,10 +190,6 @@ def walk(entries: list, message_text) -> dict:
     return found
 
 
-def closing(text: str) -> str:
-    return URL.sub(" ", FENCE.sub(" ", text))[-CLOSING_CHARS:]
-
-
 def transcript_evidence(path: str, agent_status) -> dict:
     found: dict = {}
     for size in TAIL_SIZES:
@@ -230,15 +201,11 @@ def transcript_evidence(path: str, agent_status) -> dict:
         if found.get("assistant") or not cut:
             break
     text = (found.get("assistant") or {}).get("text") or ""
-    end = closing(text)
-    tidy = bool(TIDY.search(end) and ASKS.search(end))
     evidence = {
         "last_assistant_id": found.get("last_assistant_id"),
         "last_activity": found.get("last_activity"),
         "said_at": (found.get("assistant") or {}).get("at"),
         "excerpt": agent_status.tail(" ".join(text.split()), EXCERPT_CHARS) if text else None,
-        "asks": bool(ASKS.search(end)) and not tidy,
-        "offers_tidy_up": tidy,
         "linked_prs": sorted({f"https://github.com/{repo}/pull/{n}" for repo, n in agent_status.PR_URL.findall(text)}),
         "linked_runs": sorted({f"{repo}/{run}" for repo, run in agent_status.RUN_URL.findall(text)}),
     }
@@ -247,12 +214,12 @@ def transcript_evidence(path: str, agent_status) -> dict:
     return evidence
 
 
-EVIDENCE_FIELDS = ("last_assistant_id", "last_activity", "said_at", "excerpt", "asks", "offers_tidy_up", "linked_prs", "linked_runs")
+EVIDENCE_FIELDS = ("last_assistant_id", "last_activity", "said_at", "excerpt", "linked_prs", "linked_runs")
 
 
 def failed_reread(fresh: dict, cached: dict | None, previous_item: dict | None, previous_through: str | None) -> dict:
     """A transcript that can't be read now keeps what was last read from it, marked
-    last known, so an open question isn't erased and the session never looks closable.
+    last known, so what it last said isn't erased by a failed read.
     `through` is how far that is known: the last landed run that read it, else null."""
     cached = cached or {}
     last_read = (previous_item or {}).get("last_read") or {}
@@ -281,7 +248,7 @@ def session_evidence(session: dict, agent_status) -> dict:
     return transcript_evidence(path, agent_status)
 
 
-# --- the triage -------------------------------------------------------------
+# --- the inventory ----------------------------------------------------------
 
 
 def pr_url(ref: str) -> str | None:
@@ -290,7 +257,7 @@ def pr_url(ref: str) -> str | None:
 
 
 def self_login() -> str | None:
-    """The GitHub login every session shares: a PR it authored is a session's own.
+    """The GitHub login every session shares, to compare with a PR's author.
     ghp prints {"value": {"login"}, "stale", "error"}; like PR Watch's currentValue,
     a null value or a stale read with an error is no login."""
     try:
@@ -327,16 +294,6 @@ def hands_on(row: dict) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def handoff_reason(value: dict, destination: str) -> str:
-    since = from_ms(value.get("since_ms"))
-    assignments = [a for a in value.get("assignments") or [] if isinstance(a, str)]
-    reason = f"hands-on since {clock(since)}; hand it back to {destination}{',' if ',' in destination else ''} when you're done"
-    if assignments:
-        reason += f" (assignment{'s' if len(assignments) != 1 else ''} {', '.join(bounded(a, 60) for a in assignments[:3])}" \
-                  + (f" and {len(assignments) - 3} more" if len(assignments) > 3 else "") + ")"
-    return reason
-
-
 def pr_label(url: str) -> str:
     """owner/repo#N: one Workbench reads PRs from every repository."""
     match = PR_URL.match(url)
@@ -365,17 +322,25 @@ def bounded(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-class Triage:
-    def __init__(self, roster: dict, now: datetime, evidence: dict, prs: dict, runs: dict, watch, chief: str | None,
-                 login: str | None = None):
-        self.login = login
+def handoff_fact(value: dict, returns_to: str) -> dict:
+    """The hands-on handoff as pi-roster reports it, with where the session goes back."""
+    fact = {"since": iso(from_ms(value.get("since_ms"))), "from": value.get("from"), "returns_to": returns_to}
+    assignments = [bounded(a, 60) for a in value.get("assignments") or [] if isinstance(a, str)]
+    if assignments:
+        fact["assignments"] = assignments
+    return fact
+
+
+class Inventory:
+    """What the roster, transcripts, PR Watch state and GitHub show about each session and PR."""
+
+    def __init__(self, roster: dict, evidence: dict, prs: dict, runs: dict, watch, login: str | None = None):
         self.roster = roster
-        self.now = now
         self.evidence = evidence
         self.prs = prs
         self.runs = runs
         self.watch = watch
-        self.chief = chief
+        self.login = login
         self.by_id = {s["id"]: s for s in roster["sessions"]}
 
     def session_prs(self, session: dict) -> list[str]:
@@ -408,19 +373,87 @@ class Triage:
         last = "never read" if not entry.get("value") else f"as of its read at {clock(parse(entry.get('fetched')))}"
         return f"run {ref} {last}; reads failing{since} ({failed.get('error')})"
 
-    def open_prs(self, session: dict) -> list[dict]:
-        """Open PRs, and those whose state was never read."""
-        return [p for p in map(self.pr, self.session_prs(session)) if p.get("state") in (None, "OPEN")]
-
-    def destination(self, session: dict, handoff: dict) -> str:
+    def returns_to(self, session: dict, handoff: dict) -> str:
         """Where a hands-on session goes back to."""
         if handoff.get("from") == "chief-of-staff":
             return "the Chief of Staff"
         orchestrator = self.by_id.get(session.get("orchestrator") or "")
         return f"its orchestrator, {place_of(orchestrator)}" if orchestrator else "its orchestrator"
 
-    def unconfirmed_items(self) -> list[dict]:
-        """Handoffs whose Pi has exited: the terminal's labels are their last known state."""
+    def delivery(self, session: dict) -> dict | None:
+        """What PR Watch recorded: whether a worker's last turn was forwarded to its
+        orchestrator, or how many worker reports an orchestrator has queued."""
+        state = self.watch(session)
+        if state is None:
+            return None
+        if session["role"] == "worker":
+            last = self.evidence[session["id"]].get("last_assistant_id")
+            settled = (state.get("latestWorkerSettlement") or {}).get("assistantEntryId")
+            return {"last_turn_reached_orchestrator": settled == last if last else None}
+        if session["role"] == "orchestrator":
+            return {"queued_worker_reports": len(state.get("pendingWorkerSettlements") or [])}
+        return None
+
+    def session_item(self, s: dict) -> dict:
+        ev = self.evidence[s["id"]]
+        status = s["status"]
+        prs = self.session_prs(s)
+        runs = []
+        for ref in ev.get("linked_runs") or []:
+            value = (self.runs.get(ref) or {}).get("value") or {}
+            runs.append({"ref": ref, **{k: value.get(k) for k in RUN_FIELDS if value.get(k) is not None}})
+        item = {
+            "key": f"session:{s['id']}",
+            "session": s["id"],
+            "session_key": s["session"].get("key"),
+            "machine": s["machine"].get("name"),
+            "machine_id": s["machine"].get("id"),
+            "place": place_of(s),
+            "role": s["role"],
+            "title": s.get("title"),
+            "running": True,
+            "status": {"state": status.get("state"), "since": iso(from_ms(status.get("since_ms")))}
+                      | ({"message": bounded(status["message"], QUESTION_CHARS)} if status.get("message") else {})
+                      | ({"unseen": True} if status.get("unseen") else {}),
+            "questions": [{"asked": iso(from_ms(q.get("asked_ms"))), "question": bounded(q.get("question"), QUESTION_CHARS)}
+                          for q in s.get("questions") or []],
+            "said": {"at": ev.get("said_at"), "excerpt": ev.get("excerpt")} if ev.get("excerpt") else None,
+            "prs": [pr_label(url) for url in prs],
+            "runs": runs,
+            "route": s.get("route"),
+            "sources": [x for x in [s["session"].get("file"), *prs, *(r.get("url") for r in runs)] if x],
+        }
+        for field in ("orchestration", "paused"):
+            if s.get(field):
+                item[field] = s[field]
+        if s.get("warnings"):
+            item["warnings"] = list(s["warnings"])
+        orchestrator = self.by_id.get(s.get("orchestrator") or "")
+        if s["role"] == "worker" and orchestrator:
+            item["orchestrator"] = {"session": orchestrator["id"], "place": place_of(orchestrator),
+                                    "state": orchestrator["status"].get("state")}
+        if s.get("workers"):
+            item["workers"] = len(s["workers"])
+        handoff = hands_on(s)
+        if handoff:
+            item["hands_on"] = handoff_fact(handoff, self.returns_to(s, handoff))
+        delivery = self.delivery(s)
+        if delivery:
+            item["delivery"] = delivery
+        if ev.get("unread"):
+            item["unread"] = ev["unread"]
+        unknown = [n for n in map(self.run_unknown, ev.get("linked_runs") or []) if n]
+        if ev.get("failed"):
+            as_of = f"as of {clock(parse(ev['through']))}" if ev.get("through") else "as of an earlier read"
+            unknown.insert(0, f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; what it last said is {as_of}"
+                           if ev.get("prior") else f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; it has never been read")
+            item["last_read"] = {"evidence": ev.get("prior"), "through": ev.get("through"), "since": ev.get("failed_since")}
+        if unknown:
+            item["unknown"] = unknown
+        return item
+
+    def exited_items(self) -> list[dict]:
+        """Terminals whose Pi has exited but whose labels still say hands-on: their last known state."""
         live = {s["session"].get("file") for s in self.roster["sessions"]}
         items = []
         for row in self.roster.get("unconfirmed") or []:
@@ -430,208 +463,45 @@ class Triage:
             machine = row.get("machine") or {}
             where = f"terminal {row.get('terminal')}" + ("" if machine.get("local") else f" (on {machine.get('name') or machine.get('id')})")
             items.append({
-                "key": f"needs_you:{row.get('id')}",
-                "bucket": "needs_you",
+                "key": f"session:{row.get('id')}",
                 "session": row.get("id"),
                 "machine": machine.get("name"),
                 "machine_id": machine.get("id"),
                 "place": where,
-                "role": "exited",
-                "reasons": [handoff_reason(handoff, "the Chief of Staff" if handoff.get("from") == "chief-of-staff" else "its orchestrator")],
-                "said": None,
-                "prs": [],
+                "running": False,
+                "hands_on": handoff_fact(handoff, "the Chief of Staff" if handoff.get("from") == "chief-of-staff" else "its orchestrator"),
                 "route": {"terminal": row.get("terminal")},
                 "sources": [x for x in [row.get("session_file")] if x],
                 "last_known": "Pi has exited in that terminal; its labels still say hands-on",
             })
         return items
 
-    def reaches_orchestrator(self, session: dict) -> bool | None:
-        """Whether PR Watch recorded the worker's last turn, which forwards it."""
-        last = self.evidence[session["id"]].get("last_assistant_id")
-        state = self.watch(session)
-        if not last or state is None:
-            return None
-        settlement = state.get("latestWorkerSettlement") or {}
-        return settlement.get("assistantEntryId") == last
-
-    def classify(self, s: dict) -> tuple[str, list[str]]:
-        status = s["status"]
-        state = status.get("state")
-        ev = self.evidence[s["id"]]
-        role = s["role"]
-        since = from_ms(status.get("since_ms"))
-        idle_for = self.now - since if since and state in IDLE else timedelta(0)
-
-        handoff = hands_on(s)
-        reasons = []
-        if state == "blocked":
-            reasons.append(f"waiting on a dialog: {bounded(status['message'], QUESTION_CHARS)}" if status.get("message") else "waiting on a dialog")
-        if state == "error":
-            reasons.append(f"stopped with an error: {bounded(status['message'], QUESTION_CHARS)}" if status.get("message") else "stopped with an error")
-        for q in s.get("questions") or []:
-            reasons.append(f"open question since {clock(from_ms(q.get('asked_ms')))}: {bounded(q.get('question'), QUESTION_CHARS)}")
-        for ref in ev.get("linked_runs") or []:
-            run = (self.runs.get(ref) or {}).get("value") or {}
-            if run.get("waiting_jobs"):
-                reasons.append(f"{run.get('workflow') or 'a run'} waits for approval ({', '.join(run['waiting_jobs'])})")
-        # A forgotten handoff: Eli took the session hands-on and it has stopped. Nobody else
-        # directs it now, so nothing below (Close, Check on worker, Stalled owner) applies.
-        if handoff and state in IDLE:
-            reasons.insert(0, handoff_reason(handoff, self.destination(s, handoff)))
-        # A worker's turns go to its orchestrator, which owns its questions, unless Eli is directing it.
-        if role != "worker" or handoff:
-            if state == "done" and status.get("unseen"):
-                reasons.append("finished a turn nobody has seen")
-            if state in IDLE and ev.get("asks"):
-                reasons.append("its last message asks for a decision" + (LAST_KNOWN if ev.get("failed") else ""))
-        if reasons:
-            return "needs_you", reasons
-        if handoff:
-            return ("working", [bounded(s.get("title") or "working", QUESTION_CHARS)]) if state == "working" \
-                else ("parked", [f"hands-on; Pi reports {state or 'no status'}"])
-
-        if role == "worker" and state in IDLE:
-            orchestrator = self.by_id.get(s.get("orchestrator") or "")
-            open_prs = self.open_prs(s)
-            pending = any((p.get("checks") or {}).get("pending") for p in open_prs)
-            if (idle_for >= WORKER_STALL and orchestrator and orchestrator["status"].get("state") in IDLE
-                    and self.reaches_orchestrator(s) is False and not pending):
-                reason = f"stopped at {clock(since)} and its last turn never reached its orchestrator, {place_of(orchestrator)}"
-                unknown = [pr_label(p["url"]) for p in open_prs if self.pr_unknown(p["url"])]
-                if unknown:
-                    reason += f"; checks on {', '.join(unknown)} are unknown"
-                return "check_on_worker", [reason]
-
-        standby = any("one is on standby" in w for w in s.get("warnings") or [])
-        # (A hands-on session returned above: Eli directs it, so no owner of it can stall.)
-        if role == "worker" and s.get("orchestration") and not s.get("orchestrator") and not standby and self.roster.get("complete"):
-            return "stalled", ["its orchestrator isn't running on any machine"]
-        if role == "orchestrator" and state in IDLE and not s.get("paused") and idle_for >= DELIVERY_STALL:
-            state_file = self.watch(s) or {}
-            queued = len(state_file.get("pendingWorkerSettlements") or [])
-            if queued:
-                return "stalled", [f"{queued} worker report{'s' if queued != 1 else ''} queued and not delivered since {clock(since)}"]
-
-        if state == "working":
-            return "working", [bounded(s.get("title") or "working", QUESTION_CHARS)]
-        if state not in IDLE:
-            return "parked", [f"Pi reports {state or 'no status'}"]
-        if role == "worker":
-            # Its orchestrator owns its questions, offers and closing; only a missed escalation comes to Eli (above).
-            orchestrator = self.by_id.get(s.get("orchestrator") or "")
-            owner = f"its orchestrator, {place_of(orchestrator)}" if orchestrator else "its orchestrator"
-            if ev.get("asks"):
-                return "parked", [f"its last message asks {owner}, which owns the answer"]
-            if ev.get("offers_tidy_up"):
-                return "parked", [f"its tidy-up offer is for {owner}, to decide" if orchestrator else f"its tidy-up offer is for {owner} to decide"]
-            open_prs = self.open_prs(s)
-            on = f" on {', '.join(pr_label(p['url']) for p in open_prs)}" if open_prs else ""
-            return "parked", [f"idle{on}; left to {owner}"]
-        if ev.get("offers_tidy_up") and not ev.get("failed"):
-            return "close_after_reply", ["its last message offers a tidy-up; accept it, then close"]
-        open_prs = self.open_prs(s)
-        if open_prs:
-            labels = ", ".join(pr_label(p["url"]) for p in open_prs)
-            return "parked", [f"idle on {labels}"]
-        if ev.get("unread"):
-            return "parked", [f"idle; {ev['unread']}"]
-        if s.get("workers"):
-            return "parked", [f"idle with {len(s['workers'])} live worker{'s' if len(s['workers']) != 1 else ''}"]
-        return "close", ["idle with no open PR; confirm the loose ends its last message names before closing"]
-
-    def session_item(self, s: dict) -> dict:
-        bucket, reasons = self.classify(s)
-        ev = self.evidence[s["id"]]
-        prs = [self.pr(url) for url in self.session_prs(s)]
-        runs = [((self.runs.get(ref) or {}).get("value") or {}).get("url") for ref in ev.get("linked_runs") or []]
-        item = {
-            "key": f"{bucket}:{s['id']}",
-            "bucket": bucket,
-            "session": s["id"],
-            "session_key": s["session"].get("key"),
-            "machine": s["machine"].get("name"),
-            "machine_id": s["machine"].get("id"),
-            "place": place_of(s),
-            "role": s["role"],
-            "reasons": reasons,
-            # A working session's last words change every turn and are no news.
-            "said": {"at": ev.get("said_at"), "excerpt": ev.get("excerpt")} if ev.get("excerpt") and bucket != "working" else None,
-            "prs": [pr_label(p["url"]) for p in prs],
-            "route": s.get("route"),
-            "sources": [x for x in [s["session"].get("file"), *(p["url"] for p in prs), *runs] if x],
-        }
-        if s["role"] == "worker" and s.get("orchestrator") in self.by_id:
-            item["orchestrator"] = {"session": s["orchestrator"], "place": place_of(self.by_id[s["orchestrator"]])}
-        if ev.get("unread"):
-            item["unread"] = ev["unread"]
-        notes = []
-        if ev.get("failed"):
-            as_of = f"as of {clock(parse(ev['through']))}" if ev.get("through") else "as of an earlier read" if ev.get("prior") else "never read"
-            notes.append(f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; what it last said is {as_of}"
-                         if ev.get("prior") else f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; it has never been read")
-            item["last_read"] = {"evidence": ev.get("prior"), "through": ev.get("through"), "since": ev.get("failed_since")}
-        unknown = notes + [n for n in [*map(self.pr_unknown, self.session_prs(s)), *map(self.run_unknown, ev.get("linked_runs") or [])] if n]
-        if unknown:
-            item["unknown"] = unknown
-        return item
-
-    def drive_items(self, sessions: list[dict]) -> list[dict]:
-        owners: dict[str, list[dict]] = {}
+    def pr_items(self, sessions: list[dict]) -> list[dict]:
+        holders: dict[str, list[dict]] = {}
         for s in sessions:
             for url in self.session_prs(s):
-                owners.setdefault(url, []).append(s)
+                holders.setdefault(url, []).append(s)
         items = []
-        for url, holders in sorted(owners.items()):
-            pr = self.pr(url)
+        for url, owners in sorted(holders.items()):
+            value = self.pr(url)
+            item = {"key": f"pr:{pr_label(url)}", "pr": pr_label(url), "url": url,
+                    **{k: value.get(k) for k in PR_FIELDS}}
+            if isinstance(value.get("checks"), dict):
+                item["checks"] = {k: value["checks"].get(k) for k in CHECK_FIELDS}
+            item.update({"sessions": [s["id"] for s in owners], "places": [place_of(s) for s in owners], "sources": [url]})
             unknown = self.pr_unknown(url)
-            if pr.get("state") is None and unknown:
-                # Never read: whether it needs driving is unknown, which is not the same as no.
-                items.append({
-                    "key": f"drive:{url}", "bucket": "drive", "pr": pr_label(url), "url": url, "author": None,
-                    "reasons": ["its state is unknown; it has never been read"], "unknown": [unknown],
-                    "owners": [place_of(h) for h in holders], "owner_sessions": [h["id"] for h in holders], "sources": [url],
-                })
-                continue
-            if pr.get("state") != "OPEN" or pr.get("draft"):
-                continue
-            reasons = []
-            # agent-status: conflicts on someone else's PR. Every session shares one login, so a PR
-            # that login authored is a session's own to resolve. Without the login, neither is claimed.
-            if pr.get("mergeable") == "CONFLICTING" and self.login and pr.get("author") and pr["author"] != self.login:
-                reasons.append(f"has merge conflicts on {pr['author']}'s PR")
-            failed = (pr.get("checks") or {}).get("failed") or []
-            if failed and all(h["status"].get("state") in IDLE for h in holders):
-                reasons.append(f"failing checks nobody is working on: {', '.join(failed[:3])}")
-            if not pr.get("human_reviews") and pr.get("review_decision") != "APPROVED":
-                requested = [r for r in pr.get("review_requests") or [] if r]
-                reasons.append("no human review yet" + (f"; requested from {', '.join(requested)}" if requested else ""))
-            if reasons:
-                items.append({
-                    "key": f"drive:{url}",
-                    "bucket": "drive",
-                    "pr": pr_label(url),
-                    "url": url,
-                    "author": pr.get("author"),
-                    "reasons": reasons,
-                    "owners": [place_of(h) for h in holders],
-                    "owner_sessions": [h["id"] for h in holders],
-                    "sources": [url],
-                    **({"unknown": [unknown]} if unknown else {}),
-                })
+            if unknown:
+                item["unknown"] = [unknown]
+            items.append(item)
         return items
 
 
 # --- the artifact -----------------------------------------------------------
 
 
-LAST_KNOWN = " (last known)"
-
-
-def signature(item: dict) -> list:
-    # A reason that is now only last known is the same news, not a new item.
-    reasons = [r.removesuffix(LAST_KNOWN) for r in item.get("reasons") or []]
-    return [reasons, (item.get("said") or {}).get("at")]
+def signature(item: dict) -> dict:
+    """An item's facts: what a change in means it changed."""
+    return {k: v for k, v in item.items() if k not in ("first_seen", "changed")}
 
 
 def machines_line(machines: list[dict]) -> str:
@@ -649,41 +519,109 @@ def machines_line(machines: list[dict]) -> str:
     return "; ".join(parts)
 
 
+def session_line(i: dict) -> str:
+    status = i.get("status") or {}
+    head = f"- **{i['place']}**"
+    if not i.get("running", True):
+        head += " (not running)"
+    else:
+        head += f" ({i.get('role')}, {status.get('state') or 'no status'} since {clock(parse(status.get('since')))})"
+    parts = []
+    if i.get("title"):
+        parts.append(i["title"])
+    if status.get("message") and status["message"] != i.get("title"):
+        parts.append(f"Pi says: {status['message']}")
+    if status.get("unseen"):
+        parts.append("its last turn is unseen")
+    for q in i.get("questions") or []:
+        parts.append(f"open question since {clock(parse(q.get('asked')))}: {q.get('question')}")
+    handoff = i.get("hands_on")
+    if handoff:
+        parts.append(f"hands-on since {clock(parse(handoff.get('since')))}, goes back to {handoff.get('returns_to')}"
+                     + (f" (assignments {', '.join(handoff['assignments'])})" if handoff.get("assignments") else ""))
+    orchestrator = i.get("orchestrator")
+    if orchestrator:
+        parts.append(f"orchestrator {orchestrator['place']} ({orchestrator.get('state') or 'no status'})")
+    delivery = i.get("delivery") or {}
+    if "last_turn_reached_orchestrator" in delivery:
+        reached = delivery["last_turn_reached_orchestrator"]
+        if reached is not None:
+            parts.append("its last turn " + ("reached" if reached else "isn't recorded as reaching") + " its orchestrator")
+    if delivery.get("queued_worker_reports"):
+        n = delivery["queued_worker_reports"]
+        parts.append(f"{n} worker report{'s' if n != 1 else ''} queued")
+    if i.get("workers"):
+        parts.append(f"{i['workers']} live worker{'s' if i['workers'] != 1 else ''}")
+    if i.get("paused"):
+        parts.append("paused")
+    if i.get("orchestration"):
+        parts.append(f"orchestration {i['orchestration']}")
+    parts += list(i.get("warnings") or [])  # pi-roster's own words
+    if i.get("prs"):
+        parts.append(f"PRs {', '.join(i['prs'])}")
+    for run in i.get("runs") or []:
+        waiting = f", waiting for approval ({', '.join(run['waiting_jobs'])})" if run.get("waiting_jobs") else ""
+        parts.append(f"run {run.get('workflow') or run['ref']} {run.get('status') or 'unknown'}"
+                     + (f" {run['conclusion']}" if run.get("conclusion") else "") + waiting)
+    if i.get("unread"):
+        parts.append(i["unread"])
+    line = head + (": " + "; ".join(parts) if parts else "") + "."
+    if i.get("last_known"):
+        line += f" Last known state: {i['last_known']}."
+    if i.get("said"):
+        line += f" Last said {clock(parse(i['said']['at']))}: “{i['said']['excerpt']}”"
+    return line
+
+
+def pr_line(p: dict) -> str:
+    facts = [(p.get("state") or "state unknown").lower()]
+    if p.get("draft"):
+        facts.append("draft")
+    if p.get("author"):
+        facts.append(f"by {p['author']}")
+    if p.get("review_decision"):
+        facts.append(f"review {p['review_decision'].lower().replace('_', ' ')}")
+    reviews = p.get("human_reviews") or {}
+    if reviews:
+        facts.append("human reviews: " + ", ".join(f"{who} {str(state).lower()}" for who, state in sorted(reviews.items())))
+    elif p.get("state"):
+        facts.append("no human reviews")
+    if p.get("review_requests"):
+        facts.append(f"review requested from {', '.join(r for r in p['review_requests'] if r)}")
+    checks = p.get("checks") or {}
+    if checks.get("failed"):
+        facts.append(f"checks failing: {', '.join(checks['failed'])}")
+    if checks.get("pending"):
+        facts.append(f"checks pending: {', '.join(c for c in checks['pending'] if c)}")
+    if p.get("mergeable") and p["mergeable"] != "MERGEABLE":
+        facts.append(f"mergeable {p['mergeable'].lower()}")
+    return f"- **{p['pr']}** ({'; '.join(facts)}), in {', '.join(p.get('places') or [])}."
+
+
 def render_markdown(artifact: dict) -> str:
     lines = [
         "# Agent status",
         "",
-        f"Triage of every live Pi session, by the agent-status criteria, as it stood at {clock(parse(artifact['changed']))}"
-        " and since. `workbench-intel status agent-status` says how current that is; status.json beside this file holds"
-        " each session's route and sources.",
+        f"What every live Pi session showed as of {clock(parse(artifact['changed']))}, when a fact here last changed."
+        " `workbench-intel status agent-status` says how current that is; status.json beside this file holds"
+        " each session's route and sources. Nothing here is a judgment of what needs doing.",
         "",
-        f"Machines: {machines_line(artifact['coverage']['machines'])}.",
+        f"Machines: {machines_line(artifact['coverage']['machines'])}."
+        + (f" GitHub login: {artifact['github_login']}." if artifact.get("github_login") else ""),
     ]
-    items = artifact["items"]
-    if not any(i["bucket"] in ATTENTION for i in items):
-        lines += ["", "Nothing needs attention."]
-    for bucket, title in BUCKETS:
-        chosen = [i for i in items if i["bucket"] == bucket]
-        if not chosen:
+    for title, entries, render in (("Sessions", artifact["items"], session_line), ("PRs", artifact["prs"], pr_line)):
+        if not entries:
             continue
         lines += ["", f"## {title}", ""]
-        for i in chosen:
-            if bucket == "drive":
-                line = f"- **{i['pr']}** ({', '.join(i['owners'])}): {'; '.join(i['reasons'])}."
-            else:
-                line = f"- **{i['place']}** ({i['role']}): {'; '.join(i['reasons'])}."
-                if i.get("last_known"):
-                    line += f" Last known state: {i['last_known']}."
-                if i.get("said"):
-                    line += f" Last said {clock(parse(i['said']['at']))}: “{i['said']['excerpt']}”"
+        for i in entries:
+            line = render(i)
             for note in i.get("unknown") or []:
                 line += f" Unknown: {note}."
-            if i.get("first_seen"):
-                since = f"here since {clock(parse(i['first_seen']))}"
-                if i.get("changed") and i["changed"] != i["first_seen"]:
-                    since += f", changed {clock(parse(i['changed']))}"
-                line += f" ({since})"
+            line += f" (seen since {clock(parse(i.get('first_seen')))}"
+            line += f", changed {clock(parse(i['changed']))})" if i.get("changed") and i["changed"] != i.get("first_seen") else ")"
             lines.append(line)
+    if not artifact["items"]:
+        lines += ["", "No live Pi sessions."]
     return "\n".join(lines) + "\n"
 
 
@@ -702,7 +640,7 @@ def write_json(path: Path, value) -> None:
     os.replace(tmp, path)
 
 
-def gaps_of(triage, sessions: list[dict], evidence: dict, roster: dict, prs: dict, runs: dict) -> list[dict]:
+def gaps_of(inventory, sessions: list[dict], evidence: dict, roster: dict, prs: dict, runs: dict) -> list[dict]:
     """Sources this run couldn't read (COLLECTORS.md `gaps`): their state is as of `through`."""
     gaps = []
     for m in roster["machines"]:
@@ -721,24 +659,25 @@ def gaps_of(triage, sessions: list[dict], evidence: dict, roster: dict, prs: dic
             if failed:
                 gaps.append({"source": f"GitHub {kind} {label(key)}", "state": "failed", "error": failed.get("error"),
                              "since": failed.get("since"), "through": entry.get("fetched")})
-    if not triage.login and any((triage.pr(url).get("mergeable") == "CONFLICTING") for url in prs):
-        gaps.append({"source": "GitHub login", "state": "failed", "error": "ghp whoami failed, so whose PR has conflicts is unknown",
+    if prs and not inventory.login:
+        gaps.append({"source": "GitHub login", "state": "failed", "error": "ghp whoami failed, so which PR authors are this login is unknown",
                      "since": None, "through": None})
     return gaps
 
 
-def summary_of(items: list[dict], new: int, coverage: dict, sessions: int, gaps: list[dict] = ()) -> str:
-    counts = {b: sum(1 for i in items if i["bucket"] == b) for b, _ in BUCKETS}
-    phrases = [
-        (counts["needs_you"], "need you", "needs you"),
-        (counts["check_on_worker"], "workers to check", "worker to check"),
-        (counts["stalled"], "stalled owners", "stalled owner"),
-        (counts["drive"], "PRs to drive", "PR to drive"),
-    ]
-    parts = [f"{n} {plural if n != 1 else single}" for n, plural, single in phrases if n]
-    text = ", ".join(parts) if parts else f"Nothing needs attention across {sessions} session{'s' if sessions != 1 else ''}"
-    if new:
-        text += f" ({new} new)"
+def summary_of(items: list[dict], prs: list[dict], coverage: dict, gaps: list[dict] = ()) -> str:
+    live = [i for i in items if i.get("running", True)]
+    states: dict[str, int] = {}
+    for i in live:
+        state = (i.get("status") or {}).get("state") or "no status"
+        states[state] = states.get(state, 0) + 1
+    text = f"{len(live)} session{'s' if len(live) != 1 else ''}"
+    if states:
+        text += " (" + ", ".join(f"{n} {state}" for state, n in sorted(states.items())) + ")"
+    exited = len(items) - len(live)
+    if exited:
+        text += f", {exited} exited with a hands-on label"
+    text += f"; {len(prs)} PR{'s' if len(prs) != 1 else ''}"
     unknown = [m.get("name") or m.get("id") for m in coverage["machines"] if not m.get("sessions_known")]
     if unknown:
         text += f"; sessions on {', '.join(unknown)} unknown"
@@ -771,10 +710,13 @@ def main() -> int:
         return 3
 
     cache = read_json(cache_path, {})
-    if cache.get("version") != VERSION:
-        cache = {"version": VERSION, "sessions": {}, "prs": {}, "runs": {}}
+    if cache.get("version") != CACHE_VERSION:
+        cache = {"version": CACHE_VERSION, "sessions": {}, "prs": {}, "runs": {}}
     previous = read_json(artifact_dir / "status.json", {})
+    if previous.get("version") != ARTIFACT_VERSION:
+        previous = {}
     previous_items = {i["key"]: i for i in previous.get("items") or [] if isinstance(i, dict) and i.get("key")}
+    previous_prs = {i["key"]: i for i in previous.get("prs") or [] if isinstance(i, dict) and i.get("key")}
     chief = chief_session()
     previous_through = os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH") or None
     sessions = [s for s in roster["sessions"] if not (chief and s["session"].get("id") == chief)]
@@ -832,8 +774,9 @@ def main() -> int:
             return None
         return agent_status.saved_watch_state(session["session"]["id"])
 
-    triage = Triage(roster, now, evidence, prs, runs, watch, chief, self_login() if prs else None)
-    items = [triage.session_item(s) for s in sessions] + triage.unconfirmed_items() + triage.drive_items(sessions)
+    inventory = Inventory(roster, evidence, prs, runs, watch, self_login() if prs else None)
+    items = [inventory.session_item(s) for s in sessions] + inventory.exited_items()
+    pr_items = inventory.pr_items(sessions)
 
     # Sessions on machines that can't be read keep their last known state.
     unknown = {m.get("id"): m for m in roster["machines"] if not m.get("sessions_known")}
@@ -847,22 +790,21 @@ def main() -> int:
             items.append({**old, "carried": True,
                           "last_known": f"{machine.get('name') or machine.get('id')} has been {machine.get('state')}{since}"})
             carried.add(old.get("session"))
-    for key, old in previous_items.items():
-        owners = old.get("owner_sessions") or []
-        if old.get("bucket") == "drive" and key not in present and owners and all(o in carried for o in owners):
-            items.append({**old, "carried": True})
+    present_prs = {p["key"] for p in pr_items}
+    for key, old in previous_prs.items():
+        owners = old.get("sessions") or []
+        if key not in present_prs and owners and all(o in carried for o in owners):
+            pr_items.append({**old, "carried": True})
 
-    order = {bucket: n for n, (bucket, _) in enumerate(BUCKETS)}
-    items.sort(key=lambda i: (order[i["bucket"]], i.get("place") or i.get("pr") or "", i["key"]))
-    new = 0
-    for item in items:
-        old = previous_items.get(item["key"])
-        moved = not old or signature(old) != signature(item)
-        # first_seen: when it entered this bucket. changed: when its reasons or last words last changed.
-        item["first_seen"] = (old or {}).get("first_seen") or iso(now)
-        item["changed"] = iso(now) if moved else old.get("changed") or old.get("first_seen") or iso(now)
-        if item["bucket"] in ATTENTION and not item.get("carried") and moved:
-            new += 1
+    items.sort(key=lambda i: (i.get("place") or "", i["key"]))
+    pr_items.sort(key=lambda p: p["key"])
+    for entries, before_entries in ((items, previous_items), (pr_items, previous_prs)):
+        for item in entries:
+            old = before_entries.get(item["key"])
+            # first_seen: when it first appeared. changed: when any of its facts last changed.
+            item["first_seen"] = (old or {}).get("first_seen") or iso(now)
+            moved = not old or signature(old) != signature(item)
+            item["changed"] = iso(now) if moved else old.get("changed") or old.get("first_seen") or iso(now)
 
     # An unknown machine's sessions are known through the last landed run that read them.
     before = {m.get("id"): m for m in (previous.get("coverage") or {}).get("machines") or []}
@@ -876,31 +818,30 @@ def main() -> int:
                      | ({"read_through": m.get("read_through")} if not m.get("sessions_known") else {})
                      for m in roster["machines"]],
     }
-    body = {"version": VERSION, "coverage": coverage, "items": items}
-    previous_body = {k: previous.get(k) for k in ("version", "coverage", "items")}
+    body = {"version": ARTIFACT_VERSION, "coverage": coverage, "github_login": inventory.login, "items": items, "prs": pr_items}
+    previous_body = {k: previous.get(k) for k in body}
     wrote = body != previous_body
     if wrote:
-        artifact = {"version": VERSION, "changed": iso(now), "coverage": coverage, "items": items}
+        artifact = {**body, "changed": iso(now)}
         artifact_dir.mkdir(parents=True, exist_ok=True)
         write_json(artifact_dir / "status.json", artifact)
         (artifact_dir / "status.md").write_text(render_markdown(artifact))
 
     cache = {
-        "version": VERSION,
+        "version": CACHE_VERSION,
         "sessions": session_cache,
         "prs": prs,
         "runs": runs,
     }
     write_json(cache_path, cache)
 
-    material = wrote and new > 0
     paths = ["agents/status.md", "agents/status.json"]
-    gaps = gaps_of(triage, sessions, evidence, roster, prs, runs)
+    gaps = gaps_of(inventory, sessions, evidence, roster, prs, runs)
     result = {
-        "outcome": "material" if material else "quiet",
+        "outcome": "changed" if wrote else "unchanged",
         "coverage": {"from": os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH") or iso(now), "through": iso(now)},
-        "summary": summary_of(items, new if material else 0, coverage, len(sessions), gaps),
-        "artifacts": paths if material else [],
+        "summary": summary_of(items, pr_items, coverage, gaps),
+        "artifacts": paths if wrote else [],
         "sources": [*paths, str(run_dir / "roster.json")],
         "commit_message": f"agents: status at {clock(now)}",
     }
