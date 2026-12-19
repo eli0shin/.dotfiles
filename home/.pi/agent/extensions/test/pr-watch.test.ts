@@ -7367,3 +7367,53 @@ test("a worker whose Pi was down when it was handed back gets the hand-back requ
     assert.equal(worker.sentMessages.length, count);
   });
 });
+
+test("ending a hold wakes a live idle worker once with the hand-back request, while ordinary orchestrator messages keep waiting", async () => {
+  await withWorker(async (worker) => {
+    assert.equal(runHandsOn(["ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    const delivered = (content: string) => ({ type: "custom_message", customType: "pr-watch-harness", content, display: true });
+    // The takeover notice reached the transcript, and the worker went idle.
+    worker.setBranchEntries([delivered(worker.sentMessages.at(-1)!)]);
+    await worker.settleAgent();
+    // An ordinary message queued while it is held starts nothing.
+    assert.equal(runMessageWorker(["ticket-one", "Rebase onto main."]).status, 3);
+    const inbox = worker.workerInbox("session-123", "worker-session");
+    await mkdir(inbox, { recursive: true });
+    await writeFile(join(inbox, "0003-held.json"), JSON.stringify({ version: 1, id: "0003-held", text: "Rebase onto main." }));
+    await worker.runInboxPoll();
+    const before = worker.sentMessages.length;
+
+    // The orchestrator ends the hold; the idle worker's next inbox poll starts a turn with the request.
+    assert.equal(runHandsOn(["--end", "ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, before + 1);
+    assert.match(worker.sentMessages.at(-1) ?? "", /handed this worker back to your orchestrator at .*Send your handoff now/);
+    assert.doesNotMatch(worker.sentMessages.at(-1) ?? "", /Rebase onto main/);
+    assert.deepEqual(worker.sentMessageOptions.at(-1), { triggerTurn: true }, "it starts a turn by itself");
+
+    // Delivered: no further wake, however many polls follow.
+    worker.setBranchEntries([delivered(worker.sentMessages.at(-1)!)]);
+    await worker.handlers.get("turn_start")?.({}, worker.ctx);
+    await worker.runInboxPoll();
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, before + 1);
+  });
+});
+
+test("ending a hold while the worker is mid-run steers the hand-back request into that run, once", async () => {
+  await withWorker(async (worker) => {
+    assert.equal(runHandsOn(["ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    worker.setBranchEntries([{ type: "custom_message", customType: "pr-watch-harness", content: worker.sentMessages.at(-1)!, display: true }]);
+    await worker.settleAgent();
+    await worker.startAgent();
+    const before = worker.sentMessages.length;
+    assert.equal(runHandsOn(["--end", "ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    await worker.runInboxPoll();
+    assert.equal(worker.sentMessages.length, before + 1);
+    assert.deepEqual(worker.sentMessageOptions.at(-1), { triggerTurn: true, deliverAs: "steer" });
+    assert.match(worker.sentMessages.at(-1) ?? "", /Send your handoff now/);
+  });
+});
