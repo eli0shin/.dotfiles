@@ -12,9 +12,9 @@
 // Nothing is sent, started, focused or labelled outside the test.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test, { after, beforeEach } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 
@@ -65,8 +65,14 @@ process.env.HOME = home;
 const hcState = join(tempRoot, "hc-state.json");
 const bin = mkdtempSync(join(tempRoot, "bin-"));
 writeFileSync(join(bin, "hc"), `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, tempfile
 path = ${JSON.stringify(hcState)}
+def save(state):
+    # Complete JSON only: a reader never sees a truncated or partial file.
+    fd, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hc-state-")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(state, handle)
+    os.replace(temporary, path)
 state = json.load(open(path)) if os.path.exists(path) else {"terminals": {}, "layouts": {}}
 args = sys.argv[1:]
 if args[:1] == ["label"] and len(args) == 3:
@@ -77,7 +83,7 @@ if args[:1] == ["label"] and len(args) == 3:
         labels[key] = value
     else:
         labels.pop(key, None)
-    json.dump(state, open(path, "w"))
+    save(state)
     sys.exit(0)
 if args != ["connect"]:
     sys.exit(2)
@@ -105,6 +111,14 @@ for line in sys.stdin:
 chmodSync(join(bin, "hc"), 0o755);
 process.env.PATH = `${bin}:${process.env.PATH}`;
 
+// The test's own writes to the fake core's state, atomic like the fake hc's.
+let hcWrites = 0;
+function saveHcState(state: unknown): void {
+  const temporary = join(dirname(hcState), `.hc-state-${process.pid}-${++hcWrites}.tmp`);
+  writeFileSync(temporary, JSON.stringify(state));
+  renameSync(temporary, hcState);
+}
+
 const HERE = "core-here";
 const workbench = mkdtempSync(join(tempRoot, "workbench-"));
 process.env.PI_CHIEF_OF_STAFF_WORKBENCH = workbench;
@@ -116,7 +130,7 @@ beforeEach(() => {
   process.env.PI_CHIEF_OF_STAFF_STATE_DIR = stateRoot;
   process.env.PI_PR_WATCH_STATE_DIR = mkdtempSync(join(tempRoot, "pr-watch-"));
   sessionsDir = mkdtempSync(join(tempRoot, "sessions-"));
-  writeFileSync(hcState, JSON.stringify({ terminals: {}, layouts: {} }));
+  saveHcState({ terminals: {}, layouts: {} });
 });
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -733,7 +747,7 @@ function handsOnLabelOn(terminal: string): string | undefined {
 function hcTerminals(update: (terminals: Record<string, any>, layouts: Record<string, any>) => void): void {
   const state = JSON.parse(readFileSync(hcState, "utf8"));
   update(state.terminals, state.layouts);
-  writeFileSync(hcState, JSON.stringify(state));
+  saveHcState(state);
 }
 
 // The real pi-roster against the fake herdr-core, as a scheduled job runs it.
