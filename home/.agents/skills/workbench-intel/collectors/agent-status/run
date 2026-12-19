@@ -494,7 +494,10 @@ def render_markdown(artifact: dict) -> str:
                 if i.get("said"):
                     line += f" Last said {clock(parse(i['said']['at']))}: “{i['said']['excerpt']}”"
             if i.get("first_seen"):
-                line += f" (here since {clock(parse(i['first_seen']))})"
+                since = f"here since {clock(parse(i['first_seen']))}"
+                if i.get("changed") and i["changed"] != i["first_seen"]:
+                    since += f", changed {clock(parse(i['changed']))}"
+                line += f" ({since})"
             lines.append(line)
     return "\n".join(lines) + "\n"
 
@@ -635,8 +638,11 @@ def main() -> int:
     new = 0
     for item in items:
         old = previous_items.get(item["key"])
+        moved = not old or signature(old) != signature(item)
+        # first_seen: when it entered this bucket. changed: when its reasons or last words last changed.
         item["first_seen"] = (old or {}).get("first_seen") or iso(now)
-        if item["bucket"] in ATTENTION and not item.get("last_known") and (not old or signature(old) != signature(item)):
+        item["changed"] = iso(now) if moved else old.get("changed") or old.get("first_seen") or iso(now)
+        if item["bucket"] in ATTENTION and not item.get("last_known") and moved:
             new += 1
 
     coverage = {

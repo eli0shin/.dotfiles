@@ -1466,6 +1466,10 @@ class AgentStatusTests(Harness):
         self.assertEqual(ship["reasons"], ["finished a turn nobody has seen"])
         self.assertEqual(ship["said"]["excerpt"], "Shipped it.")
         self.assertEqual(ship["first_seen"], "2026-12-18T18:00:00Z")  # in this bucket since then
+        self.assertEqual(ship["changed"], "2026-12-18T18:20:00Z")  # but its news is new
+        ask = self.item("synthetic / ask")
+        self.assertEqual((ask["first_seen"], ask["changed"]), ("2026-12-18T18:00:00Z", "2026-12-18T18:00:00Z"))
+        self.assertIn("(here since Dec 18 1:00 PM, changed Dec 18 1:20 PM)", (self.workbench / "agents/status.md").read_text())
         self.assertEqual(self.status("agent-status")["latest_material"]["summary"],
                          "2 need you, 1 worker to check, 1 stalled owner, 1 PR to drive (1 new)")
 
