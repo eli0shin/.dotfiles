@@ -756,7 +756,8 @@ def main() -> int:
         summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}{label}: {counts(evidence)}")
 
     # Gaps: recordings whose newest material isn't in the Workbench. Each shows in the result and its artifact.
-    gaps, notes = [], []
+    # The runner prints each gap in status and refresh, so the summary leaves them out.
+    gaps = []
     for meeting in found:
         entry = entries.get(meeting["id"]) or {}
         state = entry.get("state")
@@ -778,12 +779,10 @@ def main() -> int:
                 md.write_text(stale_text)
             gaps.append({"source": f"recording {meeting['id']}", "state": "stale", "error": f"{label}: {why}",
                          "since": changed, "through": entry["processed"]})
-            notes.append(f"{label} stale")
         elif entry.get("artifact"):
             error = entry.get("error") if state != "stalled" else "no transcript a day after it began"
             gaps.append({"source": f"recording {meeting['id']}", "state": "failed", "error": f"{label}: {error}",
                          "since": entry.get("failed_since") or utc(now), "through": None})
-            notes.append(f"{label} not processed")
 
     # Older entries leave the ledger once no run examines their recording.
     entries = {k: v for k, v in entries.items() if (parse(v.get("recorded")) or now) >= horizon}
@@ -809,8 +808,6 @@ def main() -> int:
     summary = "; ".join(summaries) or "No new meeting evidence"
     if pending_note:
         summary += "; " + ", ".join(pending_note)
-    if notes:
-        summary += "; gaps: " + ", ".join(notes)
     result = {
         "outcome": "material" if material else "quiet",
         "coverage": {"from": utc(previous_through or since), "through": utc(through)},

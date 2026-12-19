@@ -1000,8 +1000,9 @@ class MeetingsTests(Harness):
         gap = {"source": f"recording {mid}", "state": "failed", "since": "2026-12-18T19:00:00Z", "through": None,
                "error": "Widget report sync, Dec 18 10:00 AM: saved evidence that isn't a JSON object"}
         self.assertEqual(self.last_result()["gaps"], [gap])
-        self.assertTrue(self.status("meetings")["last_success"]["summary"].endswith(
-            "; gaps: Widget report sync, Dec 18 10:00 AM not processed"))
+        # The runner prints gaps itself, so the summary doesn't repeat them.
+        self.assertEqual(self.status("meetings")["last_success"]["summary"],
+                         "Widget report sync, Dec 18 10:00 AM: not processed after 3 attempts")
 
         # Retried with backoff (an hour, then two), reported as a gap until it succeeds.
         self.refresh("2026-12-18T19:30:00Z", STUB_MEETINGS_PI="garbage")
@@ -1045,7 +1046,7 @@ class MeetingsTests(Harness):
         # Its evidence landed, so the failing revision is a gap, never a window pulled back to the meeting.
         self.assertEqual(entry["covers_through"], "2026-12-18T19:30:00Z")
         self.assertEqual(entry["last_success"]["coverage"]["from"], "2026-12-18T19:00:00Z")
-        self.assertTrue(entry["last_success"]["summary"].endswith("; gaps: Widget report sync, Dec 18 10:00 AM stale"))
+        self.assertNotIn("gaps", entry["last_success"]["summary"])
 
         self.evidence_for(mid, [DECISION, IDEA])
         self.refresh("2026-12-18T20:00:00Z")
