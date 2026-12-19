@@ -193,3 +193,37 @@ test("the extension registers its tools, records that it loaded and refuses ever
     });
   }
 });
+
+test("WORKBENCH_INTEL_TOOLS registers and allows only the collector's subset", async () => {
+  const registered: string[] = [];
+  let handler: ((event: { toolName: string }) => Promise<unknown>) | undefined;
+  const subsetRun = path.join(base, "subset-run");
+  const saved = { ...process.env };
+  Object.assign(process.env, env, { WORKBENCH_INTEL_RUN_DIR: subsetRun, WORKBENCH_INTEL_TOOLS: "read_file, write_file" });
+  try {
+    workbenchIntelCollector({
+      registerTool: (tool: { name: string }) => registered.push(tool.name),
+      on: (_event: string, fn: typeof handler) => (handler = fn),
+    } as never);
+  } finally {
+    process.env = saved;
+  }
+  assert.deepEqual(registered, ["read_file", "write_file"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(subsetRun, "tools-loaded.json"), "utf8")).tools, ["read_file", "write_file"]);
+  assert.equal(await handler!({ toolName: "write_file" }), undefined);
+  for (const name of ["github_pr", "slack_search", "jira_issue", "bash"]) {
+    assert.equal((await handler!({ toolName: name }) as { block: boolean }).block, true, name);
+  }
+});
+
+test("an unknown WORKBENCH_INTEL_TOOLS name fails before the extension records that it loaded", () => {
+  const unknownRun = path.join(base, "unknown-run");
+  const saved = { ...process.env };
+  Object.assign(process.env, env, { WORKBENCH_INTEL_RUN_DIR: unknownRun, WORKBENCH_INTEL_TOOLS: "read_file,bash" });
+  try {
+    assert.throws(() => workbenchIntelCollector({ registerTool: () => {}, on: () => {} } as never), /unknown tools: bash/);
+  } finally {
+    process.env = saved;
+  }
+  assert.equal(fs.existsSync(path.join(unknownRun, "tools-loaded.json")), false);
+});

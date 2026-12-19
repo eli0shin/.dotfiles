@@ -1,0 +1,8 @@
+{
+  "description": "Meeting evidence: verified decisions, commitments, tentative ideas and open questions from new MacParakeet recordings, kept in meetings/",
+  "every_minutes": 30,
+  "stale_after_minutes": 240,
+  "timeout_minutes": 60,
+  "owned_paths": ["meetings"],
+  "requires": []
+}

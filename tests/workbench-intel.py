@@ -636,5 +636,411 @@ class FfsChangesTests(Harness):
         self.assertIn("ffs-changes: What changed in FFS", self.cli("collectors").stdout)
 
 
+# Stands in for `pi --print` on one meeting: copies $STUB_EVIDENCE/<meeting>.json to the file the
+# prompt names, per STUB_MEETINGS_PI (evidence, nothing, garbage, crash, notools).
+STUB_MEETINGS_PI = """#!/usr/bin/env python3
+import json, os, re, sys, pathlib
+prompt = sys.argv[-1]
+out = pathlib.Path(re.search(r"write_file writes only (\\S+\\.json)\\.", prompt).group(1))
+keys = ("WORKBENCH_INTEL_TOOLS", "WORKBENCH_INTEL_READ_ROOTS", "WORKBENCH_INTEL_WRITE_ROOTS", "WORKBENCH_INTEL_GIT_REPOS",
+        "WORKBENCH_INTEL_SLACK_READER", "WORKBENCH_INTEL_GITHUB_REPO")
+with open(os.environ["PI_CALLS"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "meeting": out.stem,
+                          "env": {k: os.environ.get(k) for k in keys}}) + "\\n")
+mode = os.environ.get("STUB_MEETINGS_PI", "evidence")
+if mode != "notools":
+    pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "tools-loaded.json").write_text("{}")
+if mode == "crash":
+    print("provider error", file=sys.stderr); sys.exit(1)
+if mode == "nothing":
+    print("transcript.md: permission denied"); sys.exit(0)
+if mode == "garbage":
+    out.write_text("not json"); sys.exit(0)
+source = pathlib.Path(os.environ["STUB_EVIDENCE"], out.stem + ".json")
+out.write_text(source.read_text() if source.is_file() else '{"items": []}')
+print("saved")
+"""
+
+# A fictional planning meeting. Others 1 and Others 2 are unnamed speakers.
+TURNS = [
+    ("Me", "0:05", "Morning. Let's settle the export format for the widget report."),
+    ("Others 1", "0:40", "I think we go with CSV. JSON is overkill for the finance folks."),
+    ("Me", "1:10", "Agreed, CSV it is. We'll drop the JSON export."),
+    ("Others 2", "2:00", "Someone should write up the migration note for the old JSON consumers."),
+    ("Others 1", "2:15", "Eli can probably do that."),
+    ("Me", "2:30", "Sure, I'll write the migration note by Friday."),
+    ("Others 2", "3:00", "Maybe we could add a dark mode to the report someday."),
+    ("Others 1", "3:20", "Do we know whether the archive job still reads the JSON files?"),
+    ("Me", "3:40", "No idea. Let's find out later."),
+    ("Others 1", "4:00", "The dashboard owners will handle the alerting change, I heard."),
+]
+ACTION_ITEMS = "# Action Items & Decisions\n\n- Decision: CSV replaces JSON.\n- Eli: write the migration note.\n- Eli: update the alerting dashboard.\n"
+SUMMARY = "# Summary\n\nThe team chose CSV for the widget report.\n"
+
+DECISION = {"kind": "decision", "statement": "The widget report exports CSV and drops JSON.",
+            "passages": [{"speaker": "Me", "at": "1:10", "quote": "Agreed, CSV it is. We'll drop the JSON export."},
+                         {"speaker": "Others 1", "at": "0:41", "quote": "I think we go with CSV"}],
+            "topics": ["widget report export"], "links": ["changes/efforts.md#Widget reports move to CSV"]}
+COMMITMENT = {"kind": "commitment", "statement": "Eli writes the migration note for JSON consumers by Friday.", "owner": "Eli",
+              "owner_speaker": "Me", "owner_status": "verified",
+              "passages": [{"speaker": "Others 1", "at": "2:15", "quote": "Eli can probably do that."},
+                           {"speaker": "Me", "at": "2:30", "quote": "Sure, I'll write the migration note by Friday."}]}
+GENERATED_OWNER = {"kind": "commitment", "statement": "Eli updates the alerting dashboard.", "owner": "Eli", "owner_speaker": "Me",
+                   "owner_status": "verified",
+                   "passages": [{"speaker": "Others 1", "at": "4:00", "quote": "The dashboard owners will handle the alerting change"}]}
+IDEA = {"kind": "tentative", "statement": "A dark mode for the report.",
+        "passages": [{"speaker": "Others 2", "at": "3:00", "quote": "Maybe we could add a dark mode to the report someday."}]}
+QUESTION = {"kind": "open_question", "statement": "Does the archive job still read the JSON files?",
+            "passages": [{"speaker": "Others 1", "at": "3:20", "quote": "Do we know whether the archive job still reads the JSON files?"}],
+            "links": [".tickets/todo/001-archive-job.md"]}
+MISATTRIBUTED = {"kind": "decision", "statement": "Eli decided on dark mode.",
+                 "passages": [{"speaker": "Me", "at": "3:00", "quote": "Maybe we could add a dark mode"}]}
+UNSUPPORTED = {"claim": "Eli: update the alerting dashboard.", "source": "Action Items & Decisions",
+               "reason": "Others 1 says the dashboard owners handle it; no turn gives it to Eli"}
+
+EARLY = "2026-12-18T15:00:00Z"  # 10:00 AM Eastern
+
+
+class MeetingsTests(Harness):
+    def setUp(self):
+        super().setUp()
+        self.env["WORKBENCH_INTEL_COLLECTORS_DIR"] = str(REAL_COLLECTORS)
+        self.recordings = self.tmp / "meeting-recordings"
+        self.recordings.mkdir()
+        self.evidence = self.tmp / "evidence"
+        self.evidence.mkdir()
+        write(self.workbench / "changes/efforts.md", "---\nCovers-Through: x\n---\n\n# Efforts\n\n## Widget reports move to CSV\n")
+        write(self.workbench / ".tickets/todo/001-archive-job.md", "# Archive job\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "seed")
+        self.agent_dir = self.home / ".pi/agent"
+        write(self.agent_dir / "settings.json", json.dumps({"defaultProvider": "fake-bridge"}))
+        write(self.agent_dir / "extensions/fake-bridge/index.ts", "export default () => {};\n")
+        self.env.update({
+            "WORKBENCH_INTEL_MEETINGS_DIR": str(self.recordings),
+            "WORKBENCH_INTEL_PI": str(write(self.bin / "pi", STUB_MEETINGS_PI, 0o755)),
+            "WORKBENCH_INTEL_EXTENSION": str(EXTENSION),
+            "STUB_EVIDENCE": str(self.evidence),
+            "PI_CALLS": str(self.tmp / "pi-calls.jsonl"),
+        })
+
+    def recording(self, mid, created=EARLY, title="Widget report sync", status="completed", turns=TURNS,
+                  results=(("01-Action Items & Decisions.md", ACTION_ITEMS), ("02-Summary.md", SUMMARY)), updated=None,
+                  calendar=True):
+        folder = self.recordings / mid
+        meeting = {"id": mid, "createdAt": created, "updatedAt": updated or created, "status": status, "title": title}
+        write(folder / "manifest.json", json.dumps({"schema": "com.macparakeet.meeting-session", "meeting": meeting}))
+        snapshot = {"title": title, "organizer": {"name": "Pat Example", "email": "pat@example.com"},
+                    "attendees": [{"name": "Pat Example", "email": "pat@example.com"}, {"name": "Robin Sample", "email": "robin@example.com"}]}
+        write(folder / "meeting-recording-metadata.json", json.dumps({"calendarEventSnapshot": snapshot} if calendar else {}))
+        if turns:
+            body = "".join(f"**{s} · [{t}]**\n\n{x}\n\n" for s, t, x in turns)
+            write(folder / "meeting.md", f"---\nmeetingID: {mid}\ncreatedAt: {created}\n---\n\n# {title}\n\n## Transcript\n\n{body}"
+                                         f"## Prompt Results\n- 1. Summary: {folder}/prompt-results/02-Summary.md\n\n## Artifacts\n- Artifact folder: {folder}\n")
+        for name, content in results or ():
+            write(folder / "prompt-results" / name, content)
+        return folder
+
+    def evidence_for(self, mid, items=(), unsupported=()):
+        write(self.evidence / f"{mid}.json", json.dumps({"items": list(items), "unsupported": list(unsupported)}))
+
+    def refresh(self, now="2026-12-18T18:00:00Z", **env):
+        return self.cli("refresh", "meetings", WORKBENCH_INTEL_NOW=now, **env)
+
+    def calls(self):
+        log = Path(self.env["PI_CALLS"])
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def ledger(self):
+        return json.loads(self.git("show", "HEAD:meetings/ledger.json"))["meetings"]
+
+    def artifact(self, mid, suffix=".md"):
+        name = self.ledger()[mid]["artifact"]
+        return self.git("show", f"HEAD:{name[:-3]}{suffix}")
+
+    def test_pi_reads_one_meetings_copies_with_file_tools_only(self):
+        self.recording("AAAA1111-0000")
+        self.evidence_for("AAAA1111-0000", [DECISION])
+        self.assertEqual(self.refresh().returncode, 0)
+        [call] = self.calls()
+        args = call["argv"]
+        for flag in ("--print", "--no-extensions", "--no-mcp", "--no-skills", "--no-approve", "--no-prompt-templates", "--no-themes"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--tools") + 1], "read_file,list_files,search_files,write_file")
+        self.assertEqual(call["env"]["WORKBENCH_INTEL_TOOLS"], "read_file,list_files,search_files,write_file")
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "-e"],
+                         [str(EXTENSION), str(self.agent_dir / "extensions/fake-bridge/index.ts")])
+        run_dir = next((self.state / "collectors/meetings/runs").iterdir()).resolve()
+        tree = (self.state / "collectors/meetings/worktree").resolve()
+        material = run_dir / "material/AAAA1111-0000"
+        roots = lambda key: [str(Path(p).resolve()) for p in call["env"][key].split(":")]
+        self.assertEqual(roots("WORKBENCH_INTEL_READ_ROOTS"), [str(material), str(tree)])
+        self.assertEqual(roots("WORKBENCH_INTEL_WRITE_ROOTS"), [str(run_dir / "evidence")])
+        for key in ("WORKBENCH_INTEL_GIT_REPOS", "WORKBENCH_INTEL_SLACK_READER", "WORKBENCH_INTEL_GITHUB_REPO"):
+            self.assertIsNone(call["env"][key])
+        prompt = args[-1]
+        self.assertIn("<skill name=\"search-meetings\">", prompt)
+        self.assertIn("Start with summaries and action items", prompt)
+        self.assertIn("MacParakeet's generated Action Items & Decisions, Summary.", prompt)
+        # The model's copy holds the turns, results and invitee names, not paths or addresses.
+        transcript = (material / "transcript.md").read_text()
+        self.assertIn("**Others 1 · [0:40]**", transcript)
+        self.assertNotIn(str(self.recordings), transcript)
+        self.assertEqual(json.loads((material / "calendar.json").read_text()),
+                         {"title": "Widget report sync", "organizer": "Pat Example", "invitees": ["Pat Example", "Robin Sample"]})
+        self.assertEqual(sorted(p.name for p in (material / "prompt-results").iterdir()),
+                         ["01-Action Items & Decisions.md", "02-Summary.md"])
+
+    def test_late_transcript_and_results_are_collected_when_they_arrive(self):
+        mid = "BBBB2222-0000"
+        self.recording(mid, status="recording", turns=None, results=None)
+        self.evidence_for(mid, [DECISION])
+        first = self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual(first.stdout, f"meetings: quiet, covers 2026-12-17T15:30:00Z – {EARLY}\n")
+        self.assertEqual(self.ledger()[mid]["waiting_for"], "recording")
+        self.assertEqual(self.status("meetings")["last_success"]["summary"], "No new meeting evidence; 1 still recording")
+
+        self.recording(mid, turns=None, results=None, updated="2026-12-18T16:00:00Z")
+        self.refresh("2026-12-18T16:05:00Z")
+        self.assertEqual(self.ledger()[mid]["waiting_for"], "transcript")
+
+        self.recording(mid, results=None, updated="2026-12-18T16:10:00Z")
+        self.refresh("2026-12-18T16:15:00Z")
+        self.assertEqual(self.ledger()[mid]["waiting_for"], "results")  # inside the results' grace period
+        self.assertEqual(self.calls(), [])
+
+        self.recording(mid, updated="2026-12-18T16:20:00Z")
+        result = self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(result.stdout, f"meetings: material, covers {EARLY} – 2026-12-18T16:30:00Z; meetings/2026-12-18-1000-bbbb2222.md\n")
+        self.assertEqual(len(self.calls()), 1)
+        entry = self.status("meetings")
+        self.assertEqual(entry["latest_material"]["artifacts"], ["meetings/2026-12-18-1000-bbbb2222.md"])
+        self.assertEqual(entry["latest_material"]["summary"], "Widget report sync, Dec 18 10:00 AM: 1 decision")
+        self.assertEqual(self.ledger()[mid]["state"], "processed")
+
+        # Generated results regenerated later: one revision of the same artifact, with the earlier one as its guide.
+        self.recording(mid, results=(("02-Summary.md", SUMMARY + "\nAlso a dark mode idea.\n"),), updated="2026-12-18T17:00:00Z")
+        self.evidence_for(mid, [DECISION, IDEA])
+        self.refresh("2026-12-18T17:30:00Z")
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("what an earlier run saved for this meeting", calls[1]["argv"][-1])
+        self.assertIn("meetings/2026-12-18-1000-bbbb2222.json", calls[1]["argv"][-1])
+        self.assertEqual(sorted(self.git("ls-files", "meetings").split()),
+                         ["meetings/2026-12-18-1000-bbbb2222.json", "meetings/2026-12-18-1000-bbbb2222.md", "meetings/ledger.json"])
+        report = self.artifact(mid)
+        self.assertIn("Revision: 2", report)
+        self.assertIn("- **T1. A dark mode for the report.**", report)
+        self.assertEqual(self.status("meetings")["latest_material"]["summary"],
+                         "Widget report sync, Dec 18 10:00 AM (revised): 1 decision, 1 tentative idea")
+
+    def test_a_transcript_whose_results_never_come_is_processed_alone(self):
+        mid = "CCCC3333-0000"
+        self.recording(mid, results=None, updated="2026-12-18T16:00:00Z")
+        self.evidence_for(mid, [QUESTION])
+        self.refresh("2026-12-18T16:20:00Z")
+        self.assertEqual(self.calls(), [])
+        self.refresh("2026-12-18T16:31:00Z")
+        [call] = self.calls()
+        self.assertIn("empty: MacParakeet produced no summary or action items", call["argv"][-1])
+        self.assertIn("Results: none, transcript only", self.artifact(mid))
+
+    def test_a_verified_decision_keeps_only_the_passages_the_transcript_shows(self):
+        mid = "DDDD4444-0000"
+        self.recording(mid)
+        self.evidence_for(mid, [DECISION, MISATTRIBUTED, IDEA, QUESTION])
+        self.refresh()
+        evidence = json.loads(self.artifact(mid, ".json"))
+        decision = evidence["items"][0]
+        self.assertEqual((decision["id"], decision["kind"]), ("D1", "decision"))
+        # The model's 0:41 is the turn at 0:40; Others 1 said those words there.
+        self.assertEqual([(p["speaker"], p["at"]) for p in decision["passages"]], [("Me", "1:10"), ("Others 1", "0:40")])
+        self.assertEqual(decision["links"], ["changes/efforts.md#Widget reports move to CSV"])
+        self.assertEqual([i["id"] for i in evidence["items"]], ["D1", "T1", "Q1"])
+        self.assertIn({"claim": "Eli decided on dark mode.", "source": "the model's reading",
+                       "reason": "no cited passage matches the transcript"}, evidence["unsupported"])
+        self.assertTrue(any("not in Me's turn at 3:00" in c for c in evidence["checks"]))
+        report = self.artifact(mid)
+        self.assertIn("# Widget report sync, Dec 18 10:00 AM", report)
+        self.assertIn("Speakers: Me (Eli), Others 1, Others 2.", report)
+        self.assertIn("Invited (calendar, not identified speakers): Pat Example, Robin Sample.", report)
+        self.assertIn("## Decisions\n\n- **D1. The widget report exports CSV and drops JSON.**\n"
+                      "  - Me at 1:10: “Agreed, CSV it is. We'll drop the JSON export.”\n"
+                      "  - Others 1 at 0:40: “I think we go with CSV”\n"
+                      "  - Related: changes/efforts.md#Widget reports move to CSV\n", report)
+        self.assertIn("- **Q1. Does the archive job still read the JSON files?**", report)
+        self.assertIn("Related: .tickets/todo/001-archive-job.md", report)
+        self.assertNotIn("pat@example.com", report + json.dumps(evidence))
+
+    def test_a_generated_owner_no_turn_supports_is_ambiguous(self):
+        mid = "EEEE5555-0000"
+        self.recording(mid)
+        bad_link = {**COMMITMENT, "links": ["changes/efforts.md#No such effort", "../people.md", "/etc/hosts"]}
+        self.evidence_for(mid, [bad_link, GENERATED_OWNER], [UNSUPPORTED])
+        self.refresh()
+        evidence = json.loads(self.artifact(mid, ".json"))
+        verified, generated = evidence["items"]
+        self.assertEqual((verified["id"], verified["owner_status"], verified["links"]), ("C1", "verified", []))
+        self.assertEqual((generated["id"], generated["owner_status"]), ("C2", "ambiguous"))
+        self.assertTrue(generated["owner_note"].startswith("No cited turn is the owner's own (Me)."))
+        self.assertIn("C2: owner downgraded from verified to ambiguous, no passage from the owner", evidence["checks"])
+        self.assertEqual(sum("dropped link" in c for c in evidence["checks"]), 3)
+        self.assertEqual(evidence["unsupported"], [UNSUPPORTED])
+        report = self.artifact(mid)
+        self.assertIn("- **C1. Eli writes the migration note for JSON consumers by Friday.** Owner: Eli (verified).", report)
+        self.assertIn("- **C2. Eli updates the alerting dashboard.** Owner: Eli (ambiguous). No cited turn is the owner's own (Me).", report)
+        self.assertIn("## Not supported by the transcript\n\n- Eli: update the alerting dashboard. (Action Items & Decisions): "
+                      "Others 1 says the dashboard owners handle it; no turn gives it to Eli", report)
+        self.assertEqual(self.status("meetings")["latest_material"]["summary"],
+                         "Widget report sync, Dec 18 10:00 AM: 2 commitments, 1 ambiguous owner")
+
+    def test_an_assignment_without_the_assigner_is_ambiguous(self):
+        mid = "EEEE6666-0000"
+        self.recording(mid)
+        self.evidence_for(mid, [{**COMMITMENT, "owner_status": "assigned",
+                                 "passages": [{"speaker": "Me", "at": "2:30", "quote": "I'll write the migration note"}]}])
+        self.refresh()
+        [item] = json.loads(self.artifact(mid, ".json"))["items"]
+        self.assertEqual(item["owner_status"], "ambiguous")
+
+    def test_repeated_refreshes_never_duplicate_or_reprocess(self):
+        mid = "FFFF6666-0000"
+        self.recording(mid)
+        self.evidence_for(mid, [DECISION, COMMITMENT])
+        self.refresh("2026-12-18T18:00:00Z")
+        commits = self.subjects()
+        self.assertTrue(commits[0].startswith("meetings: Dec 18 1:00 PM: Widget report sync, Dec 18 10:00 AM: 1 decision, 1 commitment"))
+        for now in ("2026-12-18T18:30:00Z", "2026-12-18T19:00:00Z"):
+            result = self.refresh(now)
+            self.assertEqual(result.stdout, f"meetings: quiet, covers 2026-12-18T18:00:00Z – {now}\n" if now.endswith("18:30:00Z")
+                             else f"meetings: quiet, covers 2026-12-18T18:30:00Z – {now}\n")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.subjects(), commits)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        entry = self.status("meetings")
+        self.assertEqual((entry["state"], entry["covers_through"]), ("fresh", "2026-12-18T19:00:00Z"))
+        self.assertEqual(entry["latest_material"]["artifacts"], ["meetings/2026-12-18-1000-ffff6666.md"])
+
+        # Changed results that yield the same evidence: the fingerprint moves, the artifact doesn't.
+        self.recording(mid, results=(("02-Summary.md", SUMMARY + "\nReworded.\n"),), updated="2026-12-18T19:10:00Z")
+        report = self.artifact(mid)
+        result = self.refresh("2026-12-18T19:30:00Z")
+        self.assertIn("meetings: quiet", result.stdout)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.artifact(mid), report)
+        self.assertEqual(self.ledger()[mid]["revision"], 1)
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["meetings/ledger.json"])
+
+    def test_a_backlog_is_worked_oldest_first_and_holds_coverage(self):
+        for i in range(4):
+            self.recording(f"AB{i}00000-0000", created=f"2026-12-18T1{i}:00:00Z", title=f"Sync {i}")
+            self.evidence_for(f"AB{i}00000-0000", [IDEA])
+        first = self.refresh()
+        self.assertEqual([c["meeting"] for c in self.calls()], ["AB000000-0000", "AB100000-0000", "AB200000-0000"])
+        self.assertIn("covers 2026-12-17T18:00:00Z – 2026-12-18T13:00:00Z", first.stdout)
+        self.assertTrue(self.status("meetings")["last_success"]["summary"].endswith("; 1 queued for the next run"))
+        second = self.refresh("2026-12-18T18:30:00Z")
+        self.assertEqual(self.calls()[-1]["meeting"], "AB300000-0000")
+        self.assertIn("covers 2026-12-18T13:00:00Z – 2026-12-18T18:30:00Z", second.stdout)
+
+    def test_evidence_the_model_never_saves_is_retried_then_reported(self):
+        mid = "ACAC0000-0000"
+        self.recording(mid)
+        for attempt, now in enumerate(("2026-12-18T18:00:00Z", "2026-12-18T18:30:00Z"), 1):
+            result = self.refresh(now, STUB_MEETINGS_PI="nothing")
+            self.assertIn(f"meetings: quiet, covers", result.stdout)
+            self.assertIn(f"– {EARLY}", result.stdout)  # coverage holds at the meeting
+            self.assertEqual((self.ledger()[mid]["state"], self.ledger()[mid]["attempts"]), ("retrying", attempt))
+        result = self.refresh("2026-12-18T19:00:00Z", STUB_MEETINGS_PI="garbage")
+        self.assertIn("meetings: material, covers 2026-12-18T15:00:00Z – 2026-12-18T19:00:00Z", result.stdout)
+        self.assertEqual(self.ledger()[mid]["state"], "failed")
+        self.assertIn("Not processed: the model saved evidence that isn't a JSON object, on 3 attempts.", self.artifact(mid))
+        self.refresh("2026-12-18T19:30:00Z")
+        self.assertEqual(len(self.calls()), 3)  # not retried until the meeting changes
+
+    def test_a_revision_that_keeps_failing_leaves_the_earlier_evidence(self):
+        mid = "ACAC1111-0000"
+        self.recording(mid)
+        self.evidence_for(mid, [DECISION])
+        self.refresh("2026-12-18T18:00:00Z")
+        report = self.artifact(mid)
+        self.recording(mid, results=(("02-Summary.md", "# Summary\n\nRegenerated.\n"),), updated="2026-12-18T18:10:00Z")
+        for now in ("2026-12-18T18:30:00Z", "2026-12-18T19:00:00Z", "2026-12-18T19:30:00Z"):
+            self.refresh(now, STUB_MEETINGS_PI="nothing")
+        entry = self.ledger()[mid]
+        self.assertEqual((entry["state"], entry["revision"], entry["attempts"]), ("failed", 1, 3))
+        self.assertEqual(self.artifact(mid), report)
+        self.assertIn("changed, but not revised after 3 attempts; the earlier evidence stands",
+                      self.status("meetings")["last_success"]["summary"])
+
+    def test_malformed_evidence_is_checked_not_trusted(self):
+        mid = "ACAC2222-0000"
+        self.recording(mid)
+        write(self.evidence / f"{mid}.json", json.dumps({"items": [
+            {"kind": "decision", "statement": "Shape is wrong", "passages": {"speaker": "Me"}, "links": "x", "topics": 3},
+            {"kind": "verdict", "statement": "Unknown kind", "passages": DECISION["passages"]},
+            "not an item"], "unsupported": {"claim": "x"}}))
+        self.assertEqual(self.refresh().returncode, 0)
+        evidence = json.loads(self.artifact(mid, ".json"))
+        self.assertEqual(evidence["items"], [])
+        self.assertEqual([u["claim"] for u in evidence["unsupported"]], ["Shape is wrong"])
+        self.assertIn("item 2: dropped, no statement or an unknown kind 'verdict'", evidence["checks"])
+        self.assertIn("Nothing decided, committed to, floated or left open.", self.artifact(mid))
+        self.assertEqual(self.status("meetings")["last_attempt"]["result"], "quiet")  # nothing left worth reading
+
+    def test_a_deleted_pending_recording_is_gone_and_holds_nothing(self):
+        mid = "ACAC3333-0000"
+        folder = self.recording(mid, turns=None, results=None)
+        self.refresh("2026-12-18T16:00:00Z")
+        shutil.rmtree(folder)
+        result = self.refresh("2026-12-18T16:30:00Z")
+        self.assertIn("covers 2026-12-18T15:00:00Z – 2026-12-18T16:30:00Z", result.stdout)
+        self.assertEqual(self.ledger()[mid]["state"], "gone")
+
+    def test_a_recording_without_a_transcript_after_a_day_is_reported(self):
+        mid = "ADAD0000-0000"
+        self.recording(mid, created="2026-12-17T15:00:00Z", turns=None, results=None)
+        self.refresh("2026-12-17T16:00:00Z")
+        result = self.refresh("2026-12-18T16:00:00Z")
+        self.assertIn("meetings: material", result.stdout)
+        self.assertIn("No transcript: MacParakeet still had no transcript 24 hours after it began.", self.artifact(mid))
+        self.assertEqual(self.ledger()[mid]["state"], "stalled")
+        commits = self.subjects()
+        self.assertIn("covers 2026-12-18T16:00:00Z – 2026-12-18T16:30:00Z", self.refresh("2026-12-18T16:30:00Z").stdout)
+        self.assertEqual(self.subjects(), commits)
+
+    def test_pi_crash_lands_nothing(self):
+        self.recording("AEAE0000-0000")
+        result = self.refresh(STUB_MEETINGS_PI="crash")
+        self.assertIn("meetings: failed: exit 3", result.stdout)
+        self.assertIn("pi exited 1 on AEAE0000-0000", result.stdout)
+        self.assertEqual(self.subjects()[0], "seed")
+
+    def test_a_run_whose_tools_never_loaded_lands_nothing(self):
+        self.recording("AFAF0000-0000")
+        result = self.refresh(STUB_MEETINGS_PI="notools")
+        self.assertIn("did not load, so the model had no tools; discarding this run", result.stdout)
+        self.assertEqual(self.subjects()[0], "seed")
+
+    def test_an_unreadable_recording_is_a_failure_not_a_quiet_window(self):
+        folder = self.recording("BABA0000-0000")
+        (folder / "manifest.json").write_text("{")
+        os.utime(folder / "manifest.json", (time.time() - 3600, time.time() - 3600))
+        result = self.cli("refresh", "meetings", WORKBENCH_INTEL_NOW=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          WORKBENCH_INTEL_MEETINGS_LOOKBACK_HOURS="1000000")
+        self.assertIn("meetings: failed", result.stdout)
+        self.assertIn("can't read a recording", result.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_missing_recordings_are_a_failure(self):
+        shutil.rmtree(self.recordings)
+        result = self.refresh()
+        self.assertIn("meeting recordings missing at", result.stdout)
+        self.assertEqual(self.status("meetings")["state"], "unavailable")
+
+    def test_collectors_lists_meetings(self):
+        self.assertIn("meetings: Meeting evidence", self.cli("collectors").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
