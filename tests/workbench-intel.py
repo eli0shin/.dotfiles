@@ -728,7 +728,7 @@ class MeetingsTests(Harness):
                   results=(("01-Action Items & Decisions.md", ACTION_ITEMS), ("02-Summary.md", SUMMARY)), updated=None,
                   calendar=True):
         folder = self.recordings / mid
-        meeting = {"id": mid, "createdAt": created, "updatedAt": updated or created, "status": status, "title": title}
+        meeting = {"id": f"session-{mid.lower()}", "createdAt": created, "updatedAt": updated or created, "status": status, "title": title}
         write(folder / "manifest.json", json.dumps({"schema": "com.macparakeet.meeting-session", "meeting": meeting}))
         snapshot = {"title": title, "organizer": {"name": "Pat Example", "email": "pat@example.com"},
                     "attendees": [{"name": "Pat Example", "email": "pat@example.com"}, {"name": "Robin Sample", "email": "robin@example.com"}]}
@@ -861,6 +861,9 @@ class MeetingsTests(Harness):
                        "reason": "no cited passage matches the transcript"}, evidence["unsupported"])
         self.assertTrue(any("not in Me's turn at 3:00" in c for c in evidence["checks"]))
         report = self.artifact(mid)
+        # Keyed and named by the recording's folder, whose name MacParakeet's manifest ID never matches.
+        self.assertIn(f"Recording: {mid}\n", report)
+        self.assertEqual(evidence["recording"], mid)
         self.assertIn("# Widget report sync, Dec 18 10:00 AM", report)
         self.assertIn("Speakers: Me (Eli), Others 1, Others 2.", report)
         self.assertIn("Invited (calendar, not identified speakers): Pat Example, Robin Sample.", report)
@@ -876,14 +879,18 @@ class MeetingsTests(Harness):
         mid = "EEEE5555-0000"
         self.recording(mid)
         bad_link = {**COMMITMENT, "links": ["changes/efforts.md#No such effort", "../people.md", "/etc/hosts"]}
-        self.evidence_for(mid, [bad_link, GENERATED_OWNER], [UNSUPPORTED])
+        copied_owner = {**GENERATED_OWNER, "statement": "Eli owns the alerting change.", "owner_speaker": "Others 1"}
+        self.evidence_for(mid, [bad_link, GENERATED_OWNER, copied_owner], [UNSUPPORTED])
         self.refresh()
         evidence = json.loads(self.artifact(mid, ".json"))
-        verified, generated = evidence["items"]
+        verified, generated, copied = evidence["items"]
         self.assertEqual((verified["id"], verified["owner_status"], verified["links"]), ("C1", "verified", []))
         self.assertEqual((generated["id"], generated["owner_status"]), ("C2", "ambiguous"))
         self.assertTrue(generated["owner_note"].startswith("No cited turn is the owner's own (Me)."))
         self.assertIn("C2: owner downgraded from verified to ambiguous, no passage from the owner", evidence["checks"])
+        # A generated owner (Eli) pinned on another speaker's turn: the turn is that speaker's, not Eli's.
+        self.assertEqual((copied["id"], copied["owner_status"]), ("C3", "ambiguous"))
+        self.assertIn("C3: owner downgraded from verified to ambiguous, owner Eli but speaker Others 1", evidence["checks"])
         self.assertEqual(sum("dropped link" in c for c in evidence["checks"]), 3)
         self.assertEqual(evidence["unsupported"], [UNSUPPORTED])
         report = self.artifact(mid)
@@ -892,7 +899,7 @@ class MeetingsTests(Harness):
         self.assertIn("## Not supported by the transcript\n\n- Eli: update the alerting dashboard. (Action Items & Decisions): "
                       "Others 1 says the dashboard owners handle it; no turn gives it to Eli", report)
         self.assertEqual(self.status("meetings")["latest_material"]["summary"],
-                         "Widget report sync, Dec 18 10:00 AM: 2 commitments, 1 ambiguous owner")
+                         "Widget report sync, Dec 18 10:00 AM: 3 commitments, 2 ambiguous owners")
 
     def test_an_assignment_without_the_assigner_is_ambiguous(self):
         mid = "EEEE6666-0000"
@@ -970,6 +977,10 @@ class MeetingsTests(Harness):
         entry = self.ledger()[mid]
         self.assertEqual((entry["state"], entry["revision"], entry["attempts"]), ("failed", 1, 3))
         self.assertEqual(self.artifact(mid), report)
+        entry = self.status("meetings")
+        # Its evidence landed, so a failing revision never pulls coverage back to the meeting.
+        self.assertEqual((entry["state"], entry["covers_through"]), ("fresh", "2026-12-18T19:30:00Z"))
+        self.assertEqual(entry["last_success"]["coverage"]["from"], "2026-12-18T19:00:00Z")
         self.assertIn("changed, but not revised after 3 attempts; the earlier evidence stands",
                       self.status("meetings")["last_success"]["summary"])
 

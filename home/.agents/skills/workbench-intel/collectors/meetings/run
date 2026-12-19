@@ -333,6 +333,11 @@ def owner_fields(entry: dict, passages: list[dict], item_id: str, checks: list[s
         status = "ambiguous"
         note = "No cited turn from anyone assigning it. " + note
         checks.append(f"{item_id}: owner downgraded from assigned to ambiguous, no passage from another speaker")
+    # `Me` is Eli, so the owner and the speaker label must agree on that much.
+    if owner and speaker and status != "ambiguous" and (owner.lower() == "eli") != (speaker == "Me"):
+        checks.append(f"{item_id}: owner downgraded from {status} to ambiguous, owner {owner} but speaker {speaker}")
+        note = f"The owner is {owner} but the cited speaker is {speaker}; Me is Eli. " + note
+        status = "ambiguous"
     if not owner:
         status = "ambiguous"
     fields = {"owner": owner, "owner_speaker": speaker, "owner_status": status}
@@ -366,7 +371,7 @@ def render(meeting: dict, evidence: dict) -> str:
     results = ", ".join(evidence["results"]) or "none, transcript only"
     lines = [
         "---",
-        f"Meeting: {meeting['id']}",
+        f"Recording: {meeting['id']}",
         f"Recorded: {utc(meeting['created'])}",
         f"Revision: {evidence['revision']}",
         f"Processed: {evidence['processed']}",
@@ -583,6 +588,7 @@ def main() -> int:
     since = parse(ledger.get("since")) or now - lookback
     entries: dict = ledger.get("meetings") or {}
     before = json.dumps(ledger, sort_keys=True)
+    landed = {mid for mid, entry in entries.items() if entry.get("artifact")}  # evidence already in the Workbench
     horizon = max(since, now - HORIZON)
 
     # Trusted gather: every recording since the horizon, and its readiness.
@@ -680,7 +686,7 @@ def main() -> int:
             summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: not processed after {attempts} attempts")
             continue
 
-        evidence = {"meeting": meeting["id"], "title": meeting["title"], "recorded": utc(meeting["created"]),
+        evidence = {"recording": meeting["id"], "title": meeting["title"], "recorded": utc(meeting["created"]),
                     "source": str(meeting["folder"]), "results": result_names(meeting["results"]), **checked}
         old = json.loads(js.read_text()) if previous else None
         revision = entry.get("revision", 0)
@@ -707,9 +713,12 @@ def main() -> int:
         save_json(ledger_path, ledger)
 
     # Coverage: every recording that began before `through` has evidence, or none to give.
-    unresolved = [m["created"] for m in waiting + held]
+    # A revisit of a recording with landed evidence doesn't hold it: that evidence stands.
+    unresolved = [m["created"] for m in waiting + held if m["id"] not in landed]
     through = min([now, *unresolved])
     previous_through = parse(os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH"))
+    if previous_through and previous_through > through:
+        previous_through = through  # a recording that surfaced late reopens the window, never inverts it
     pending_note = []
     for state in ("recording", "transcript", "results"):
         n = sum(m["waiting_for"] == state for m in waiting)
