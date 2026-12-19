@@ -2854,6 +2854,22 @@ test("yield_turn ends an orchestrator turn with no follow-up response, and only 
   });
 });
 
+test("the Chief of Staff's holder has yield_turn, and its standby copy does not", async () => {
+  const harness = createHarness({ sessionId: "chief-yield" });
+  setChiefRole("chief-yield", "held");
+  try {
+    await harness.startSession();
+    assert.equal(harness.activeTools().includes("yield_turn"), true);
+    assert.equal((await harness.callTool("yield_turn")).terminate, true);
+    setChiefRole("chief-yield", "standby");
+    assert.equal(harness.activeTools().includes("yield_turn"), false);
+    await assert.rejects(harness.callTool("yield_turn"), /not an orchestrator or the Chief of Staff/);
+  } finally {
+    setChiefRole("chief-yield", undefined);
+    await harness.shutdown();
+  }
+});
+
 test("stop_orchestrating returns the session to an ordinary role and keeps only PRs it opted into", async () => {
   const harness = createHarness();
   const names = ["HOME", "PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID"];

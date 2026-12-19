@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve, isAbsolute } from "node:path";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -25,7 +25,9 @@ import {
   setChiefRole,
   type ChiefRole,
 } from "./registry.ts";
+import chiefIntel from "./intel-extension.ts";
 import chiefMail from "./mail-extension.ts";
+import { inWorkbench, workbenchDirectory } from "./paths.ts";
 import {
   chiefOfStaffRoot,
   holdsChiefRole,
@@ -59,15 +61,6 @@ export const MAP_MESSAGE_TYPE = "chief-of-staff-working-map";
 const STATUS_KEY = "chief-of-staff";
 // The holder checks its claim, and a standby copy retries, this often.
 const CHECK_INTERVAL_MS = 5_000;
-
-export function workbenchDirectory(): string {
-  return resolve(process.env.PI_CHIEF_OF_STAFF_WORKBENCH?.trim() || join(homedir(), "code", "workbench"));
-}
-
-export function inWorkbench(cwd: string): boolean {
-  const path = relative(workbenchDirectory(), resolve(cwd));
-  return path === "" || (!path.startsWith("..") && !isAbsolute(path));
-}
 
 export async function chiefOfStaffInstructions(): Promise<string> {
   const skill = await readFile(join(homedir(), ".agents", "skills", "chief-of-staff", "SKILL.md"), "utf8");
@@ -116,13 +109,17 @@ const CHANGE = Type.Object({
   removeLinks: Type.Optional(Type.Array(Type.String())),
 });
 
-// The role, and the mail between the Chief and the sessions it links, which
+// The role; the mail between the Chief and the sessions it links, which
 // runs in every session: the Chief's side in the holder, a linked session's
-// in its own.
+// in its own; and what the Chief hears from the background collectors, with
+// its silent finish.
 export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
   chiefOfStaffRole(pi);
   chiefMail(pi);
+  chiefIntel(pi);
 }
+
+export { inWorkbench, workbenchDirectory };
 
 export function chiefOfStaffRole(pi: ExtensionAPI): void {
   const root = chiefOfStaffRoot();
