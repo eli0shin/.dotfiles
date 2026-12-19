@@ -1558,7 +1558,10 @@ class AgentStatusTests(Harness):
         entry = self.status("agent-status")
         self.assertEqual(entry["state"], "partial")
         self.assertEqual(entry["gaps"], [{"source": "sessions on vps", "state": "failed", "error": "ssh: timed out",
-                                          "since": "2026-12-18T18:05:00Z", "through": None}])
+                                          "since": "2026-12-18T18:05:00Z", "through": "2026-12-18T18:00:00Z"}])
+        # Still down on the next run: still known only through the last run that read it.
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertEqual(self.status("agent-status")["gaps"][0]["through"], "2026-12-18T18:00:00Z")
 
     def test_an_unread_roster_fails_and_the_last_artifact_ages_to_stale(self):
         self.standard_roster()
@@ -1780,6 +1783,58 @@ class AgentStatusTests(Harness):
         self.assertEqual(sorted(self.buckets()), ["synthetic / live", "terminal t8"])
         self.assertIn("Last known state: Pi has exited in that terminal", (self.workbench / "agents/status.md").read_text())
         self.assertEqual(self.status("agent-status")["last_success"]["summary"], "2 need you (2 new)")
+
+    def test_a_failed_reread_keeps_an_open_question_as_last_known(self):
+        row = self.session("aaaaaaaa", "Migration is ready. Should I ship it now?", tab="ship")
+        self.session("bbbbbbbb", "Done. Want me to delete the backup branches?", tab="tidy")
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision"])
+        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
+
+        # Both turns move, so both are read again, and neither transcript can be read.
+        paths = [Path(r["session"]["file"]) for r in self.roster_sessions]
+        for r, path in zip(self.roster_sessions, paths):
+            r["status"]["turn"] = 2
+            path.chmod(0)
+        self.save_fixtures()
+        for minute in ("10", "20"):  # a second failing run keeps the same last-known state
+            result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW=f"2026-12-18T18:{minute}:00Z")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("agent-status: quiet", result.stdout)  # the same question, not news
+            self.assertEqual(self.item("synthetic / ship")["changed"], "2026-12-18T18:00:00Z")
+            ship = self.item("synthetic / ship")
+            self.assertEqual((ship["bucket"], ship["reasons"]), ("needs_you", ["its last message asks for a decision (last known)"]))
+            self.assertEqual(ship["said"]["excerpt"], "Migration is ready. Should I ship it now?")
+            self.assertEqual(ship["unknown"], ["its transcript can't be read since Dec 18 1:10 PM; what it last said is as of Dec 18 1:00 PM"])
+            tidy = self.item("synthetic / tidy")
+            self.assertEqual((tidy["bucket"], tidy["reasons"]), ("parked", ["idle; its transcript can't be read (Permission denied)"]))
+            entry = self.status("agent-status")
+            self.assertEqual(entry["state"], "partial")
+            gaps = {g["source"]: g for g in entry["gaps"]}
+            self.assertEqual(gaps["transcript of synthetic / ship"], {"source": "transcript of synthetic / ship", "state": "failed",
+                                                "error": "its transcript can't be read (Permission denied)",
+                                                "since": "2026-12-18T18:10:00Z", "through": "2026-12-18T18:00:00Z"})
+
+        # The cache is gone too: the last-known state comes from the artifact.
+        (self.state / "collectors/agent-status/state/cache.json").unlink()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:25:00Z")
+        self.assertEqual(self.item("synthetic / ship")["reasons"], ["its last message asks for a decision (last known)"])
+        self.assertEqual({g["source"]: g["through"] for g in self.status("agent-status")["gaps"]},
+                         {"transcript of synthetic / ship": "2026-12-18T18:00:00Z", "transcript of synthetic / tidy": "2026-12-18T18:00:00Z"})
+
+        # Readable again: what it says now replaces the last-known state, and the gaps close.
+        for path in paths:
+            path.chmod(0o644)
+        _, _, _ = self.transcript("aaaaaaaa", "Shipped it.")
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:30:00Z")
+        ship = self.item("synthetic / ship")
+        self.assertEqual((ship["bucket"], ship["said"]["excerpt"]), ("close", "Shipped it."))
+        self.assertNotIn("unknown", ship)
+        self.assertNotIn("last_read", ship)
+        self.assertEqual(self.buckets()["synthetic / tidy"], "close_after_reply")
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
 
     def test_collectors_lists_agent_status(self):
         self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)

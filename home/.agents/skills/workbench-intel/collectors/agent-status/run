@@ -247,6 +247,31 @@ def transcript_evidence(path: str, agent_status) -> dict:
     return evidence
 
 
+EVIDENCE_FIELDS = ("last_assistant_id", "last_activity", "said_at", "excerpt", "asks", "offers_tidy_up", "linked_prs", "linked_runs")
+
+
+def failed_reread(fresh: dict, cached: dict | None, previous_item: dict | None, previous_through: str | None) -> dict:
+    """A transcript that can't be read now keeps what was last read from it, marked
+    last known, so an open question isn't erased and the session never looks closable.
+    `through` is how far that is known: the last landed run that read it, else null."""
+    cached = cached or {}
+    last_read = (previous_item or {}).get("last_read") or {}
+    if cached.get("failed"):
+        prior, through = cached.get("prior"), cached.get("through")
+    elif cached.get("last_assistant_id") or cached.get("excerpt"):
+        prior = {k: cached.get(k) for k in EVIDENCE_FIELDS}
+        # Known through the last landed run when that run's artifact read it, not merely the cache.
+        through = previous_through if previous_item and not previous_item.get("unread") else None
+    else:
+        prior, through = last_read.get("evidence"), last_read.get("through")
+    if prior is None and last_read:
+        prior, through = last_read.get("evidence"), last_read.get("through")
+    out = {**(prior or {}), **fresh, "failed_since": cached.get("failed_since") or last_read.get("since")}
+    if prior:
+        out.update({"prior": prior, "through": through})
+    return out
+
+
 def session_evidence(session: dict, agent_status) -> dict:
     path = session["session"].get("file")
     if not session["machine"].get("local"):
@@ -454,7 +479,7 @@ class Triage:
             if state == "done" and status.get("unseen"):
                 reasons.append("finished a turn nobody has seen")
             if state in IDLE and ev.get("asks"):
-                reasons.append("its last message asks for a decision")
+                reasons.append("its last message asks for a decision" + (LAST_KNOWN if ev.get("failed") else ""))
         if reasons:
             return "needs_you", reasons
         if handoff:
@@ -498,7 +523,7 @@ class Triage:
             open_prs = self.open_prs(s)
             on = f" on {', '.join(pr_label(p['url']) for p in open_prs)}" if open_prs else ""
             return "parked", [f"idle{on}; left to {owner}"]
-        if ev.get("offers_tidy_up"):
+        if ev.get("offers_tidy_up") and not ev.get("failed"):
             return "close_after_reply", ["its last message offers a tidy-up; accept it, then close"]
         open_prs = self.open_prs(s)
         if open_prs:
@@ -535,7 +560,13 @@ class Triage:
             item["orchestrator"] = {"session": s["orchestrator"], "place": place_of(self.by_id[s["orchestrator"]])}
         if ev.get("unread"):
             item["unread"] = ev["unread"]
-        unknown = [n for n in [*map(self.pr_unknown, self.session_prs(s)), *map(self.run_unknown, ev.get("linked_runs") or [])] if n]
+        notes = []
+        if ev.get("failed"):
+            as_of = f"as of {clock(parse(ev['through']))}" if ev.get("through") else "as of an earlier read" if ev.get("prior") else "never read"
+            notes.append(f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; what it last said is {as_of}"
+                         if ev.get("prior") else f"its transcript can't be read since {clock(parse(ev.get('failed_since')))}; it has never been read")
+            item["last_read"] = {"evidence": ev.get("prior"), "through": ev.get("through"), "since": ev.get("failed_since")}
+        unknown = notes + [n for n in [*map(self.pr_unknown, self.session_prs(s)), *map(self.run_unknown, ev.get("linked_runs") or [])] if n]
         if unknown:
             item["unknown"] = unknown
         return item
@@ -589,8 +620,13 @@ class Triage:
 # --- the artifact -----------------------------------------------------------
 
 
+LAST_KNOWN = " (last known)"
+
+
 def signature(item: dict) -> list:
-    return [item.get("reasons"), (item.get("said") or {}).get("at")]
+    # A reason that is now only last known is the same news, not a new item.
+    reasons = [r.removesuffix(LAST_KNOWN) for r in item.get("reasons") or []]
+    return [reasons, (item.get("said") or {}).get("at")]
 
 
 def machines_line(machines: list[dict]) -> str:
@@ -668,12 +704,12 @@ def gaps_of(triage, sessions: list[dict], evidence: dict, roster: dict, prs: dic
         if not m.get("sessions_known"):
             gaps.append({"source": f"sessions on {m.get('name') or m.get('id')}", "state": "failed",
                          "error": bounded(m.get("why") or m.get("state") or "not connected", 200),
-                         "since": iso(from_ms(m.get("since_ms"))), "through": None})
+                         "since": iso(from_ms(m.get("since_ms"))), "through": m.get("read_through")})
     for s in sessions:
         ev = evidence[s["id"]]
         if ev.get("failed"):
             gaps.append({"source": f"transcript of {place_of(s)}", "state": "failed", "error": ev.get("unread"),
-                         "since": ev.get("failed_since"), "through": None})
+                         "since": ev.get("failed_since"), "through": ev.get("through")})
     for kind, label, entries in (("PR", pr_label, prs), ("run", lambda ref: ref, runs)):
         for key, entry in sorted(entries.items()):
             failed = entry.get("failed")
@@ -735,6 +771,7 @@ def main() -> int:
     previous = read_json(artifact_dir / "status.json", {})
     previous_items = {i["key"]: i for i in previous.get("items") or [] if isinstance(i, dict) and i.get("key")}
     chief = chief_session()
+    previous_through = os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH") or None
     sessions = [s for s in roster["sessions"] if not (chief and s["session"].get("id") == chief)]
 
     # Transcripts: only for sessions whose status or turn moved since the last run.
@@ -750,7 +787,11 @@ def main() -> int:
             changed.add(s["id"])
             evidence[s["id"]] = session_evidence(s, agent_status)
             if evidence[s["id"]].get("failed"):
-                evidence[s["id"]]["failed_since"] = (old.get("evidence") or {}).get("failed_since") or iso(now)
+                same_file = (old.get("fingerprint") or [None])[0] == s["session"].get("file")
+                previous_item = next((i for i in previous_items.values() if i.get("session") == s["id"]), None)
+                evidence[s["id"]] = failed_reread(evidence[s["id"]], old.get("evidence") if same_file else None,
+                                                  previous_item, previous_through)
+                evidence[s["id"]]["failed_since"] = evidence[s["id"]].get("failed_since") or iso(now)
         session_cache[s["id"]] = {"fingerprint": fingerprint, "evidence": evidence[s["id"]]}
 
     # PRs: a changed session's, and any still-open one older than PR_REFRESH.
@@ -818,9 +859,16 @@ def main() -> int:
         if item["bucket"] in ATTENTION and not item.get("carried") and moved:
             new += 1
 
+    # An unknown machine's sessions are known through the last landed run that read them.
+    before = {m.get("id"): m for m in (previous.get("coverage") or {}).get("machines") or []}
+    for m in roster["machines"]:
+        if not m.get("sessions_known"):
+            was = before.get(m.get("id")) or {}
+            m["read_through"] = previous_through if was.get("sessions_known") else was.get("read_through")
     coverage = {
         "complete": bool(roster.get("complete")),
         "machines": [{k: m.get(k) for k in ("name", "id", "host", "local", "state", "why", "since_ms", "sessions_known", "layout")}
+                     | ({"read_through": m.get("read_through")} if not m.get("sessions_known") else {})
                      for m in roster["machines"]],
     }
     body = {"version": VERSION, "coverage": coverage, "items": items}
