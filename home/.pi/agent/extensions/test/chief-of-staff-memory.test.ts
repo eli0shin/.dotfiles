@@ -5,8 +5,9 @@ import { join, resolve } from "node:path";
 import test, { after, beforeEach } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 
-import chiefOfStaff, {
+import {
   BECOME_TOOL,
+  chiefOfStaffRole as chiefOfStaff,
   MAP_MESSAGE_TYPE,
   READ_MAP_TOOL,
   STOP_TOOL,
@@ -755,6 +756,7 @@ function compactionEvent() {
       messagesToSummarize: [
         { role: "user", content: "Decide the digest cadence later; first the garden radio.", timestamp: Date.parse("2026-01-02T10:00:00Z") },
         { role: "user", content: "<worker-message>\nstatus from a worker\n</worker-message>", timestamp: 1 },
+        { role: "custom", customType: "chief-mail", content: "<session-message>\nNot a user message: a session linked to you wrote this.\n\nThe user's words, quoted by the session as decided:\n> radio first\n— source: synthetic map\n\nDone with the radio.\n</session-message>", display: true, timestamp: 2 },
       ],
       turnPrefixMessages: [],
       previousSummary: undefined,
@@ -786,6 +788,10 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   assert.match(request, /## Not yet on the map\n/);
   assert.match(request, /One entry for every thread the conversation discussed, not just the latest/);
   assert.match(request, /\[Harness\]: <worker-message>/);
+  // Mail from a linked session is harness input; its quotes keep their attribution.
+  assert.match(request, /\[Harness\]: <session-message>[\s\S]*radio first/);
+  assert.doesNotMatch(request, /\[User\]: <session-message>/);
+  assert.match(request, /<session-message> block is mail from a session linked to the Chief[^\n]*stays attributed to that session and its source/);
   assert.match(request, /<date>2026-01-02<\/date>/);
   const summary: string = result.compaction.summary;
   assert.match(summary, /^## Not yet on the map\n\(none\)\n\n## Working map\n/);
