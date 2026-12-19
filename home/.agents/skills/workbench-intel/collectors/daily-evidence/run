@@ -42,7 +42,7 @@ MAIL_STALE = timedelta(days=1)
 MAX_THREADS = 40  # Slack threads read per run
 RECHECK_RESERVE = 10  # of those, kept for re-checking asks already open
 DEPLOY_LOOKBACK = 3  # deployments per environment checked for a merge
-# Environments read by name as well, so many preview deploys can't crowd them out of the recent list.
+# Production environments read by name, for releases of commits after the merge.
 PRODUCTION_ENVIRONMENTS = ("production", "production-scheduled")
 MAX_SEARCH_PAGES = 5
 COMMAND_TIMEOUT = 120
@@ -283,16 +283,21 @@ def production(env: str) -> bool:
     return bool(re.search(r"prod", env, re.IGNORECASE))
 
 
-def recent_deployments(run: Run, repo: str) -> list[dict]:
+def candidate_deployments(run: Run, repo: str, sha: str) -> list[dict]:
+    """The merge's own deployments, by commit, and the recent production releases, by name.
+
+    Looking the merge up by commit keeps its test-environment deploys in view
+    however many deploys follow; production releases of later commits are
+    found by environment.
+    """
     if repo not in run.deployment_lists:
         found = {}
-        paths = [f"repos/{repo}/deployments?per_page=100"]
-        paths += [f"repos/{repo}/deployments?environment={env}&per_page=30" for env in PRODUCTION_ENVIRONMENTS]
-        for path in paths:
-            for deployment in gh("api", path) or []:
+        for env in PRODUCTION_ENVIRONMENTS:
+            for deployment in gh("api", f"repos/{repo}/deployments?environment={env}&per_page=30") or []:
                 found[int(deployment["id"])] = deployment
         run.deployment_lists[repo] = list(found.values())
-    return run.deployment_lists[repo]
+    own = {int(d["id"]): d for d in gh("api", f"repos/{repo}/deployments?sha={sha}&per_page=30") or []}
+    return list({**{int(d["id"]): d for d in run.deployment_lists[repo]}, **own}.values())
 
 
 def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
@@ -320,7 +325,7 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
     if not REPO.match(str(repo or "")) or not SHA.match(str(sha or "")):
         raise SourceError(f"bad deployment lookup {repo}@{str(sha)[:12]}")
     by_env: dict[str, list[dict]] = {}
-    for deployment in recent_deployments(run, repo):
+    for deployment in candidate_deployments(run, repo, sha):
         created = parse(deployment.get("created_at"))
         if merged_at and created and created < merged_at:
             continue  # deployed before the merge, so it can't include it
@@ -328,7 +333,9 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
     states = {}
     for env, candidates in by_env.items():
         candidates.sort(key=lambda d: str(d.get("created_at")), reverse=True)
-        for deployment in candidates[:DEPLOY_LOOKBACK]:
+        # The newest few production releases, each judged by descent; any other
+        # environment holds only the merge's own deployments, newest first.
+        for deployment in candidates[:DEPLOY_LOOKBACK] if production(env) else candidates[:1]:
             deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
             if deployed != sha:
                 if not (production(env) and base and ref == base and SHA.match(deployed)):
