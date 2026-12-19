@@ -1,6 +1,6 @@
 # Collector contract
 
-A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector for a Workbench skill that needs a model. [`collectors/daily-evidence`](collectors/daily-evidence) is the reference for one that needs none. [`collectors/meetings`](collectors/meetings) is the one to copy when the model's reading must be checked before it lands.
+A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector for a Workbench skill that needs a model. [`collectors/daily-evidence`](collectors/daily-evidence) is the reference for one that needs none, and [`collectors/agent-status`](collectors/agent-status) another. [`collectors/meetings`](collectors/meetings) is the one to copy when the model's reading must be checked before it lands.
 
 ## collector.json
 
@@ -32,6 +32,7 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
    - `WORKBENCH_INTEL_CHECKOUT`: Eli's checkout. Collectors don't touch it.
    - `WORKBENCH_INTEL_COLLECTOR`: the collector's name.
    - `WORKBENCH_INTEL_RUN_DIR`: this run's private directory, for transcripts, dossiers and replies.
+   - `WORKBENCH_INTEL_COLLECTOR_STATE`: the collector's private directory that persists from run to run, for caches it would otherwise rebuild. Nothing in it is committed or pruned.
    - `WORKBENCH_INTEL_RESULT`: where `run` writes its result.
    - `WORKBENCH_INTEL_WRITE_ROOTS`: the owned paths in the worktree plus the run directory, colon-separated.
    - `WORKBENCH_INTEL_PREVIOUS_THROUGH`: the coverage end of the last landed success, empty on the first run.
@@ -104,7 +105,9 @@ When a source's evidence can be gathered and reconciled mechanically, `run` does
 
 - Each source is read with fixed argv read commands (`gh search prs`, `gh pr view`, `gh api` with a GET path built from validated values, `slackcli search messages`, `slackcli conversations read`, `apple mail search`, `apple calendar events`, `apple reminders show-all`). No shell, and nothing from a source becomes an argument except validated IDs, URLs and timestamps.
 - State lives in the collector's owned path, where it lands with the artifacts it explains, so coverage and evidence never drift apart.
+  A cache that only saves reads, which the collector could rebuild by reading again, goes in `WORKBENCH_INTEL_COLLECTOR_STATE` instead, as [`collectors/agent-status`](collectors/agent-status) does with its per-session transcript and PR reads.
 - Judgement stays with the reader. The collector records mechanical facts (answered, merged, failing, overdue) and leaves deciding what matters to whoever reads the artifact.
+- Write owned paths only when their content changes, so a run with nothing new commits nothing.
 
 ## Testing
 

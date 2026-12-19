@@ -1,0 +1,26 @@
+# agent-status collector
+
+Keeps the Workbench's agent triage current all day in `agents/`: every live Pi session [`pi-roster`](../../../../.local/bin/pi-roster) sees, on every machine, in one [agent-status](../../../agent-status/SKILL.md) bucket. The `run` is trusted code with no model: it reads, classifies and writes. It contacts no session and acts on none.
+
+## Reading the artifact
+
+- `agents/status.md` is the triage to read. `agents/status.json` holds the same items with each session's `route` (for `horde do agent.focus --terminal <route.terminal>`), `session_key` and `sources` (transcript path, PR and run URLs).
+- The artifact is rewritten only when the triage changes, so its time says when it last changed. `workbench-intel status agent-status` says how current it is: what it shows holds through `covers through`, and after that is unknown.
+- Buckets, first match wins: **Needs you**, **Check on worker**, **Stalled owner**, **Drive**, **Close after reply**, **Close**, **Parked**, **Working**. The first four are attention items; a new or changed one makes the run material.
+- Each item gives its reasons, the last assistant text when it matters (`said`, its newest 300 characters), and `first_seen`, when it entered that bucket. An item whose `first_seen` is older than your last look is news you already have.
+- **Stalled owner** covers what agent-status leaves to judgment: a worker whose orchestrator is running on no machine, and an idle orchestrator with worker reports queued for 10+ minutes.
+- `its last message asks for a decision` and `offers a tidy-up` come from a text match on the message's close. Read the excerpt before you act on either.
+- Sessions on a machine that couldn't be read keep their last known state, marked `last_known`. The `Machines:` line names each such machine: its sessions are unknown, not gone.
+- The Chief of Staff's own session is left out. A worker's own turns go to its orchestrator, so they surface here only once that link fails.
+
+## What a run reads
+
+- `pi-roster` on every run: its labels give status, role, orchestration, PRs and open questions.
+- A session's transcript tail (up to the last 4 MB) and the PRs and runs its last message links, only when its status, turn or session file changed since the last run.
+- Open PRs, through `ghp` and the cache it shares with PR Watch, also once their last read is 30 minutes old. Merged and closed PRs are read once.
+- A worker's or orchestrator's pr-watch state file, only when its bucket depends on it.
+- Other machines' transcripts and state files aren't read; those items say so.
+
+The per-session cache lives in `$WORKBENCH_INTEL_COLLECTOR_STATE/cache.json`, and each run's roster is saved in its run directory. A run fails, and coverage stops, when `pi-roster` fails or this machine's sessions are unknown.
+
+Tests: `python3 tests/workbench-intel.py AgentStatusTests`, with a stub `pi-roster`, `ghp` and `gh`.
