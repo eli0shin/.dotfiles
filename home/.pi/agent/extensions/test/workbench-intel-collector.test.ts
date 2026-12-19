@@ -20,7 +20,7 @@ const workbench = path.join(base, "workbench");
 const changes = path.join(workbench, "changes");
 const runDir = path.join(base, "run");
 const meetings = path.join(base, "meetings");
-const clone = path.join(base, "ffs-mono-repo");
+const clone = path.join(base, "repo");
 const secret = path.join(base, "secret.txt");
 for (const dir of [changes, runDir, meetings, clone]) fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(workbench, "people.md"), "# People\nAlex\n");
@@ -33,8 +33,9 @@ fs.symlinkSync(base, path.join(changes, "escape"));
 const env = {
   WORKBENCH_INTEL_READ_ROOTS: `${workbench}:${runDir}:${meetings}`,
   WORKBENCH_INTEL_WRITE_ROOTS: changes,
-  WORKBENCH_INTEL_GIT_REPOS: `ffs-mono-repo=${clone}`,
+  WORKBENCH_INTEL_GIT_REPOS: `repo=${clone}`,
   WORKBENCH_INTEL_SLACK_READER: "/skills/slack/scripts/read-conversation",
+  WORKBENCH_INTEL_GITHUB_REPO: "owner/default",
 };
 
 type Call = { command: string; args: string[]; cwd?: string };
@@ -94,11 +95,11 @@ test("write_file and edit_file write only inside the write roots", async () => {
 
 test("service reads use a fixed argv with values after the options", async () => {
   const cases: [string, unknown, Call][] = [
-    ["github_pr", { number: 12 }, { command: "gh", args: ["pr", "view", "12", "--repo", "fanatics-gaming/ffs-mono-repo", "--json",
+    ["github_pr", { number: 12 }, { command: "gh", args: ["pr", "view", "12", "--repo", "owner/default", "--json",
       "number,title,body,author,state,isDraft,createdAt,mergedAt,closedAt,url,baseRefName,headRefName,labels,files,comments"] }],
     ["github_pr", { number: 3, repo: "owner/other", diff: true }, { command: "gh", args: ["pr", "diff", "3", "--repo", "owner/other"] }],
-    ["github_search_prs", { query: "repo:o/r mTLS is:merged" }, { command: "gh", args: ["search", "prs", "--limit", "30", "--json",
-      "number,title,repository,state,url,createdAt,closedAt,author", "--", "repo:o/r mTLS is:merged"] }],
+    ["github_search_prs", { query: "repo:o/r widget is:merged" }, { command: "gh", args: ["search", "prs", "--limit", "30", "--json",
+      "number,title,repository,state,url,createdAt,closedAt,author", "--", "repo:o/r widget is:merged"] }],
     ["git_log", { range: "origin/main~5..origin/main", paths: ["docs/adr"] }, { command: "git", cwd: clone, args: ["--no-pager", "-c",
       "color.ui=never", "log", "--no-decorate", "--date=short", "--format=%h %ad %an %s", "-n", "50", "--end-of-options",
       "origin/main~5..origin/main", "--", "docs/adr"] }],
@@ -106,13 +107,13 @@ test("service reads use a fixed argv with values after the options", async () =>
       "--no-ext-diff", "--no-textconv", "--stat", "--end-of-options", "abc1234", "--"] }],
     ["git_file", { rev: "origin/main", path: "docs/adr/0001.md" }, { command: "git", cwd: clone, args: ["--no-pager", "-c",
       "color.ui=never", "show", "--no-textconv", "--end-of-options", "origin/main:docs/adr/0001.md"] }],
-    ["launchdarkly_flag", { project: "ffs", flag: "ffs-new-page" }, { command: "ldcli", args: ["flags", "get", "--project", "ffs",
-      "--flag", "ffs-new-page", "--env", "production", "--output", "json"] }],
+    ["launchdarkly_flag", { project: "proj", flag: "new-page" }, { command: "ldcli", args: ["flags", "get", "--project", "proj",
+      "--flag", "new-page", "--env", "production", "--output", "json"] }],
     ["slack_conversation", { channel: "C0123ABCD", thread_ts: "1766000000.123456" }, { command:
       "/skills/slack/scripts/read-conversation", args: ["C0123ABCD", "1766000000.123456"] }],
-    ["slack_search", { query: "in:#eng mTLS", limit: 500 }, { command: "slackcli", args: ["search", "messages", "--json", "--limit", "100",
-      "--fields", "ts,user,username,text,channel.name,channel.id,permalink", "--", "in:#eng mTLS"] }],
-    ["jira_issue", { key: "FCC-737" }, { command: "acli", args: ["jira", "workitem", "view", "FCC-737", "--json"] }],
+    ["slack_search", { query: "in:#general widget", limit: 500 }, { command: "slackcli", args: ["search", "messages", "--json", "--limit", "100",
+      "--fields", "ts,user,username,text,channel.name,channel.id,permalink", "--", "in:#general widget"] }],
+    ["jira_issue", { key: "ABC-123" }, { command: "acli", args: ["jira", "workitem", "view", "ABC-123", "--json"] }],
   ];
   for (const [name, params, expected] of cases) {
     const { config, calls } = harness();
@@ -150,7 +151,7 @@ test("values that could become options, hosts or commands are refused", async ()
     ["slack_conversation", { channel: "--token=x" }],
     ["slack_conversation", { channel: "C0123ABCD", thread_ts: "1; x" }],
     ["slack_search", { query: "-h" }],
-    ["jira_issue", { key: "FCC-1 --web" }],
+    ["jira_issue", { key: "ABC-1 --web" }],
   ] as [string, unknown][]) {
     const { config, calls } = harness();
     await assert.rejects(runTool(name, params, config), /invalid|unknown repo/, `${name} ${JSON.stringify(params)}`);
@@ -160,10 +161,12 @@ test("values that could become options, hosts or commands are refused", async ()
 
 test("a failed read reports the program's error and long output is capped", async () => {
   await rejects("github_pr", { number: 1 }, /gh exited 1: HTTP 404/, harness({ code: 1, stdout: "", stderr: "HTTP 404" }).config);
-  const big = await runTool("jira_issue", { key: "FCC-1" }, harness({ code: 0, stdout: "x".repeat(70_000), stderr: "" }).config);
+  const big = await runTool("jira_issue", { key: "ABC-1" }, harness({ code: 0, stdout: "x".repeat(70_000), stderr: "" }).config);
   assert.match(big, /\[truncated at 60000 characters of 70000; narrow the request\]$/);
   const none = configFromEnv({ ...env, WORKBENCH_INTEL_SLACK_READER: "" }, workbench, harness().config.exec);
   await rejects("slack_conversation", { channel: "C0123ABCD" }, /isn't configured/, none);
+  const noRepo = configFromEnv({ ...env, WORKBENCH_INTEL_GITHUB_REPO: "" }, workbench, harness().config.exec);
+  await rejects("github_pr", { number: 1 }, /no default repository/, noRepo);
 });
 
 test("the extension registers its tools, records that it loaded and refuses every other tool", async () => {

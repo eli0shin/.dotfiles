@@ -17,7 +17,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -91,6 +91,13 @@ def extension_path() -> Path:
     return Path(os.environ.get("WORKBENCH_INTEL_EXTENSION") or agent_dir() / "extensions/workbench-intel/collector.ts")
 
 
+def github_repo(clone: Path) -> str | None:
+    """owner/name of the clone's GitHub origin, the default for github_pr."""
+    url = subprocess.run(["git", "-C", str(clone), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+    match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
+    return match.group(1) if match else None
+
+
 def tool_env(workbench: Path, run_dir: Path) -> dict:
     """What the collector tools may reach; the model can't change any of it."""
     home = Path.home()
@@ -102,6 +109,7 @@ def tool_env(workbench: Path, run_dir: Path) -> dict:
         "WORKBENCH_INTEL_WRITE_ROOTS": str(workbench / "changes"),
         "WORKBENCH_INTEL_GIT_REPOS": f"ffs-mono-repo={clone}",
         "WORKBENCH_INTEL_SLACK_READER": str(skills / "slack/scripts/read-conversation"),
+        "WORKBENCH_INTEL_GITHUB_REPO": github_repo(clone) or "",
     }
 
 
@@ -138,6 +146,10 @@ def pi_command(prompt: str, run_dir: Path) -> list[str]:
     return command + [prompt]
 
 
+def write_result(result: dict) -> None:
+    Path(os.environ["WORKBENCH_INTEL_RESULT"]).write_text(json.dumps(result, indent=2) + "\n")
+
+
 def fail(message: str, code: int = 3) -> int:
     print(message, file=sys.stderr)
     return code
@@ -158,7 +170,18 @@ def main() -> int:
     fixed = os.environ.get("WORKBENCH_INTEL_NOW")
     until = (parse(fixed) if fixed else datetime.now(timezone.utc)).replace(second=0, microsecond=0)
     if until <= since:
-        return fail(f"nothing to cover: Covers-Through {utc(since)} is not before {utc(until)}")
+        # A second refresh within the minute: nothing new to cover, which is a success
+        # that changes nothing. A cursor further ahead than that is wrong, not covered.
+        if since - until >= timedelta(minutes=1):
+            return fail(f"Covers-Through {utc(since)} is ahead of now ({utc(until)})")
+        write_result({
+            "outcome": "quiet",
+            "coverage": {"from": utc(since), "through": utc(since)},
+            "summary": f"Already covered through {eastern(since)}",
+            "artifacts": [],
+            "sources": ["changes/efforts.md"],
+        })
+        return 0
 
     # The skill's gather script runs here, with only the window as input.
     dossier = run_dir / "dossier.md"
@@ -202,7 +225,7 @@ def main() -> int:
         "sources": ["changes/efforts.md", *artifacts, str(dossier), str(reply)],
         "commit_message": f"changes: {eastern(since)} – {eastern(until)}",
     }
-    Path(os.environ["WORKBENCH_INTEL_RESULT"]).write_text(json.dumps(result, indent=2) + "\n")
+    write_result(result)
     return 0
 
 

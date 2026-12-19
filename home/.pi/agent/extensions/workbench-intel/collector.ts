@@ -13,6 +13,7 @@
 //   WORKBENCH_INTEL_WRITE_ROOTS   colon-separated directories write_file and edit_file may write
 //   WORKBENCH_INTEL_GIT_REPOS     colon-separated name=path local clones for git_log, git_show and git_file
 //   WORKBENCH_INTEL_SLACK_READER  the Slack skill's read-conversation script
+//   WORKBENCH_INTEL_GITHUB_REPO   owner/name github_pr reads when no repo is given
 //   WORKBENCH_INTEL_RUN_DIR       where the extension records that it loaded
 
 import { execFile } from "node:child_process";
@@ -102,6 +103,7 @@ export type Config = {
   writeRoots: string[];
   gitRepos: Map<string, string>;
   slackReader?: string;
+  githubRepo?: string;
   exec: Exec;
 };
 
@@ -118,6 +120,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv, cwd: string, exec: Exec = 
     writeRoots,
     gitRepos,
     slackReader: env.WORKBENCH_INTEL_SLACK_READER || undefined,
+    githubRepo: env.WORKBENCH_INTEL_GITHUB_REPO || undefined,
     exec,
   };
 }
@@ -183,7 +186,7 @@ type Tool = {
   run: (params: any, config: Config) => Promise<string>;
 };
 
-const repoParam = Type.Optional(Type.String({ description: "Local clone name; defaults to the first configured (ffs-mono-repo)" }));
+const repoParam = Type.Optional(Type.String({ description: "Local clone name; defaults to the first configured clone" }));
 
 export const TOOLS: Tool[] = [
   {
@@ -268,11 +271,13 @@ export const TOOLS: Tool[] = [
     description: "Read one GitHub pull request: title, body, author, state, dates, labels, files and comments; with diff: true, its diff instead.",
     parameters: Type.Object({
       number: Type.Number(),
-      repo: Type.Optional(Type.String({ description: "owner/name; defaults to fanatics-gaming/ffs-mono-repo" })),
+      repo: Type.Optional(Type.String({ description: "owner/name; defaults to the collector's repository" })),
       diff: Type.Optional(Type.Boolean()),
     }),
     async run(params, config) {
-      const repo = check(params.repo ?? "fanatics-gaming/ffs-mono-repo", REPO, "repo");
+      const fallback = config.githubRepo;
+      if (!params.repo && !fallback) throw new ToolError("give repo as owner/name; this collector has no default repository");
+      const repo = check(params.repo ?? fallback, REPO, "repo");
       const number = check(String(params.number), /^[1-9]\d{0,7}$/, "PR number");
       const args = params.diff
         ? ["pr", "diff", number, "--repo", repo]
@@ -283,7 +288,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "github_search_prs",
-    description: "Search GitHub pull requests with GitHub search syntax, such as 'repo:fanatics-gaming/ffs-mono-repo mTLS is:merged'.",
+    description: "Search GitHub pull requests with GitHub search syntax, such as 'repo:owner/name widget is:merged'.",
     parameters: Type.Object({ query: Type.String(), limit: Type.Optional(Type.Number({ description: "Default 30" })) }),
     async run(params, config) {
       const args = ["search", "prs", "--limit", limit(params.limit, 30, 100), "--json",
@@ -358,7 +363,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "slack_search",
-    description: "Search Slack messages with Slack search operators, such as 'in:#ffs-eng mTLS after:2026-12-01'.",
+    description: "Search Slack messages with Slack search operators, such as 'in:#general widget after:2026-01-01'.",
     parameters: Type.Object({ query: Type.String(), limit: Type.Optional(Type.Number({ description: "Default 20" })) }),
     async run(params, config) {
       const args = ["search", "messages", "--json", "--limit", limit(params.limit, 20, 100),
@@ -368,7 +373,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "jira_issue",
-    description: "Read one Jira work item by key, such as FCC-737.",
+    description: "Read one Jira work item by key, such as ABC-123.",
     parameters: Type.Object({ key: Type.String() }),
     async run(params, config) {
       return output(config, "acli", ["jira", "workitem", "view", check(params.key, JIRA_KEY, "key"), "--json"]);

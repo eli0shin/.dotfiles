@@ -61,7 +61,8 @@ EOF
 # Stands in for `pi --print` running the ffs-changes skill, per STUB_PI.
 STUB_PI = """#!/usr/bin/env python3
 import json, os, sys, pathlib
-keys = ("WORKBENCH_INTEL_READ_ROOTS", "WORKBENCH_INTEL_WRITE_ROOTS", "WORKBENCH_INTEL_GIT_REPOS", "WORKBENCH_INTEL_SLACK_READER")
+keys = ("WORKBENCH_INTEL_READ_ROOTS", "WORKBENCH_INTEL_WRITE_ROOTS", "WORKBENCH_INTEL_GIT_REPOS", "WORKBENCH_INTEL_SLACK_READER",
+        "WORKBENCH_INTEL_GITHUB_REPO")
 pathlib.Path(os.environ["PI_ARGS"]).write_text(json.dumps(
     {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in keys},
      "gathered": pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "dossier.md").is_file()}))
@@ -543,6 +544,38 @@ class FfsChangesTests(Harness):
         self.assertEqual(env["WORKBENCH_INTEL_WRITE_ROOTS"], [str(tree / "changes")])
         self.assertEqual(env["WORKBENCH_INTEL_GIT_REPOS"], f"ffs-mono-repo={self.tmp / 'ffs-mono-repo'}")
         self.assertEqual(env["WORKBENCH_INTEL_SLACK_READER"], str(self.skills / "slack/scripts/read-conversation"))
+        self.assertEqual(env["WORKBENCH_INTEL_GITHUB_REPO"], "")  # no clone, so github_pr needs an explicit repo
+
+    def test_github_pr_defaults_to_the_clones_origin(self):
+        clone = self.tmp / "ffs-mono-repo"
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", "git@github.com:owner/name.git"], check=True)
+        self.cli("refresh", "ffs-changes")
+        self.assertEqual(self.pi_call()["env"]["WORKBENCH_INTEL_GITHUB_REPO"], "owner/name")
+
+    def test_a_second_refresh_in_the_same_minute_is_a_quiet_no_op(self):
+        self.cli("refresh", "ffs-changes", STUB_PI="material")
+        commits = self.subjects()
+        Path(self.env["GATHER_ARGS"]).unlink()
+        Path(self.env["PI_ARGS"]).unlink()
+        result = self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_NOW="2026-12-18T18:00:40Z")
+        self.assertEqual((result.returncode, result.stdout),
+                         (0, "ffs-changes: quiet, covers 2026-12-18T18:00:00Z – 2026-12-18T18:00:00Z\n"))
+        self.assertFalse(Path(self.env["GATHER_ARGS"]).exists())
+        self.assertFalse(Path(self.env["PI_ARGS"]).exists())
+        self.assertEqual(self.subjects(), commits)
+        entry = self.status("ffs-changes")
+        self.assertEqual((entry["state"], entry["covers_through"], entry["consecutive_failures"]), ("fresh", "2026-12-18T18:00:00Z", 0))
+        self.assertEqual(entry["latest_material"]["artifacts"], ["changes/2026-12-18-1300.md"])
+        self.assertEqual(entry["last_success"]["summary"], "Already covered through Dec 18 1:00 PM")
+
+    def test_a_cursor_ahead_of_now_is_a_failure_not_a_no_op(self):
+        write(self.workbench / "changes/efforts.md", EFFORTS.replace("2026-12-18T17:00:00Z", "2026-12-18T19:00:00Z"))
+        self.git("commit", "-qam", "changes: by hand")
+        result = self.cli("refresh", "ffs-changes")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Covers-Through 2026-12-18T19:00:00Z is ahead of now (2026-12-18T18:00:00Z)", result.stdout)
+        self.assertEqual(self.status("ffs-changes")["state"], "unavailable")
 
     def test_a_failed_gather_never_starts_the_model(self):
         result = self.cli("refresh", "ffs-changes", STUB_GATHER="fail")
