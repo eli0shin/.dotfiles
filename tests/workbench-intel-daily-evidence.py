@@ -510,23 +510,62 @@ class DailyEvidenceTests(Harness):
         self.assertNotIn("deployments of example-org/secret", self.ledger()["sources"])
         self.assertEqual(self.ledger()["deployments_read"]["example-org/secret"], "2026-12-19T17:00:00Z")
 
-    def test_more_deployments_than_a_run_reads_is_a_gap_from_the_windows_start(self):
+    def test_a_long_backlog_moves_forward_every_run_within_the_page_budget(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.merged_widget()
         self.refresh("2026-12-18T16:00:00Z")
         self.fixtures["merged"] = []
-        for page in range(1, 6):
-            self.fixtures["api"][f"repos/example-org/widgets/deployments?per_page=100&page={page}"] = [
-                {"id": page * 1000 + n, "sha": "9" * 40, "ref": f"b-{n}", "environment": "preview", "created_at": "2026-12-18T16:20:00Z"}
+        api = "repos/example-org/widgets/"
+        for page in range(1, 11):
+            self.fixtures["api"][f"{api}deployments?per_page=100&page={page}"] = [
+                {"id": page * 1000 + n, "sha": "9" * 40, "ref": f"b-{n}", "environment": "preview", "created_at": "2026-12-18T16:05:00Z"}
                 for n in range(100)]
+        self.fixtures["api"][f"{api}deployments?per_page=100&page=11"] = [
+            {"id": 7, "sha": MERGE_SHA, "ref": "main", "environment": "production", "created_at": "2026-12-18T16:01:00Z"}]
+        self.fixtures["api"][f"{api}deployments/7/statuses?per_page=1"] = [{"state": "success"}]
+        read = []
+        for now in ("2026-12-18T16:30:00Z", "2026-12-18T17:00:00Z", "2026-12-18T17:30:00Z"):
+            calls = len(self.calls())
+            self.refresh(now)
+            pages = [int(c[2].rsplit("=", 1)[1]) for c in self.calls()[calls:] if c[:2] == ["gh", "api"] and "deployments?per_page" in c[2]]
+            self.assertLessEqual(len(pages), 5)
+            read.append(pages)
+        self.assertEqual(read, [[1, 2, 3, 4, 5], [1, 6, 7, 8, 9], [1, 10, 11]])
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "production success")
+        self.assertNotIn("deployments of example-org/widgets", self.ledger()["sources"])
+
+    def test_more_deployments_than_a_run_reads_are_read_on_into_by_later_runs_until_the_gap_clears(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.merged_widget()
+        self.refresh("2026-12-18T16:00:00Z")
+        self.fixtures["merged"] = []
+        api = "repos/example-org/widgets/"
+        # Five full pages of other branches' preview deploys, newest first, then this merge's production deploy on page 6.
+        for page in range(1, 6):
+            self.fixtures["api"][f"{api}deployments?per_page=100&page={page}"] = [
+                {"id": page * 1000 + n, "sha": "9" * 40, "ref": f"b-{n}", "environment": "preview", "created_at": "2026-12-18T16:05:00Z"}
+                for n in range(100)]
+        self.fixtures["api"][f"{api}deployments?per_page=100&page=6"] = [
+            {"id": 7, "sha": MERGE_SHA, "ref": "main", "environment": "production", "created_at": "2026-12-18T16:01:00Z"}]
+        self.fixtures["api"][f"{api}deployments/7/statuses?per_page=1"] = [{"state": "success"}]
         self.refresh("2026-12-18T16:30:00Z")
         sources = self.ledger()["sources"]
-        self.assertEqual(sources["github"]["state"], "ok")  # only that repo's deployments were short
+        self.assertEqual(sources["github"]["state"], "ok")  # only that repo's deployments are short
         source = sources["deployments of example-org/widgets"]
-        self.assertEqual((source["state"], source["through"]), ("incomplete", "2026-12-18T16:00:00Z"))
-        self.assertIn("more than 500 deployments since Dec 18 10:45 AM", source["error"])
-        self.assertEqual(self.ledger()["deployments_read"]["example-org/widgets"], "2026-12-18T16:00:00Z")  # read again from there
+        self.assertEqual((source["state"], source["through"]), ("incomplete", "2026-12-18T15:45:00Z"))
+        self.assertIn("deployments from Dec 18 10:45 AM to Dec 18 11:05 AM not read yet; read on from page 6 next run", source["error"])
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "no deployments recorded")  # not marked covered
         self.assertEqual(self.status(NAME)["state"], "partial")
+
+        # The next run reads what's new, then reads on from page 6: the merge's deployment is reached and the gap clears.
+        calls = len(self.calls())
+        self.refresh("2026-12-18T17:00:00Z")
+        pages = [c[2] for c in self.calls()[calls:] if c[:2] == ["gh", "api"] and "deployments?per_page" in c[2]]
+        self.assertEqual(pages, [f"{api}deployments?per_page=100&page=1", f"{api}deployments?per_page=100&page=6"])
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "production success")
+        self.assertNotIn("deployments of example-org/widgets", self.ledger()["sources"])
+        self.assertEqual(self.ledger()["deployment_backlog"], {})
+        self.assertNotIn("deployments of example-org/widgets", [g["source"] for g in self.status(NAME)["gaps"]])
 
     def test_a_merged_blocker_is_recorded_on_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")

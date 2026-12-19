@@ -162,9 +162,9 @@ class Run:
         self.waiting_prs: dict[str, list[str]] = {}  # action item key -> PR keys it waits on
         self.actions_read = False  # whether waiting_prs is whole, so blockers can be judged
         self.pr_views: dict[str, dict] = {}
-        self.deployment_lists: dict[str, list[dict]] = {}
         self.contains: dict[tuple, bool] = {}
-        self.deploy_reads: dict[str, str] = {}  # repo -> this run's end, for each repo whose deployments were read whole
+        self.deploy_reads: dict[str, str] = {}  # repo -> this run's end, once its newest deployments were read
+        self.deploy_backlogs: dict[str, dict | None] = {}  # repo -> its unread older range, or None once read
 
     def window(self, source: str) -> datetime:
         """Where a source's search starts: its own last good read, so a failed read is retried, not skipped."""
@@ -283,23 +283,28 @@ def production(env: str) -> bool:
     return bool(re.search(r"prod", env, re.IGNORECASE))
 
 
-def deployment_list(repo: str, since: datetime) -> tuple[list[dict], bool]:
-    """The repo's deployments created since `since`, newest first, and whether that was all of them."""
+def deployment_pages(repo: str, first: int, floor: datetime, budget: int) -> tuple[list[dict], int, bool]:
+    """The repo's deployments from page `first` on, newest first, down to `floor` or `budget` pages.
+    Returns them, the last page read, and whether `floor` (or the list's end) was reached."""
     if not REPO.match(str(repo or "")):
         raise SourceError(f"bad deployment lookup {str(repo)[:80]}")
-    found = []
-    for page in range(1, MAX_DEPLOYMENT_PAGES + 1):
+    found, page = [], first
+    for page in range(first, first + budget):
         batch = gh("api", f"repos/{repo}/deployments?per_page=100&page={page}") or []
-        older = False
+        reached = False
         for deployment in batch:
             created = parse(deployment.get("created_at"))
-            if created and created < since:
-                older = True
+            if created and created < floor:
+                reached = True
             else:
                 found.append(deployment)
-        if older or len(batch) < 100:
-            return found, True
-    return found, False
+        if reached or len(batch) < 100:
+            return found, page, True
+    return found, page, False
+
+
+def oldest(deployments: list[dict]) -> str | None:
+    return min((str(d.get("created_at")) for d in deployments if d.get("created_at")), default=None)
 
 
 def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
@@ -373,6 +378,7 @@ def collect_deployments(run: Run, merged: dict) -> None:
     # can't be read is that repo's gap alone and is read again from where it stopped.
     window = run.window("github") - OVERLAP
     cursors = run.ledger.get("deployments_read") or {}
+    backlogs = run.ledger.get("deployment_backlog") or {}
     before = run.ledger.get("sources") or {}
 
     def short(source: str, state: str, error: str, through: str | None) -> None:
@@ -396,8 +402,20 @@ def collect_deployments(run: Run, merged: dict) -> None:
                 "activity": merge["facts"].get("merged_at"), "facts": {**merge["facts"], "environments": envs},
             })
 
+        backlog = backlogs.get(repo)
         try:
-            listed, whole = deployment_list(repo, since)
+            # The newest first, down to the cursor. A list longer than the page budget leaves an unread
+            # older range; later runs read on into it from the page they stopped at, with what budget is
+            # left. Pages only move down as deployments arrive, so resuming there skips nothing.
+            listed, last, whole = deployment_pages(repo, 1, since, MAX_DEPLOYMENT_PAGES)
+            if not whole:
+                backlog = {"from": iso(min(since, parse(backlog["from"])) if backlog else since),
+                           "to": oldest(listed), "page": last + 1}
+            elif backlog and last < MAX_DEPLOYMENT_PAGES:
+                more, end, reached = deployment_pages(repo, max(backlog["page"], last + 1), parse(backlog["from"]),
+                                                      MAX_DEPLOYMENT_PAGES - last)
+                listed += more
+                backlog = None if reached else {**backlog, "to": oldest(more) or backlog["to"], "page": end + 1}
             for key, merge in mine.items():
                 envs = observe(run, repo, merge["facts"], listed)
                 if merge.get("new") or envs != merge["facts"].get("environments"):
@@ -410,11 +428,12 @@ def collect_deployments(run: Run, merged: dict) -> None:
                     record(key, merge, {})
             short(source, "failed", str(err), cursors.get(repo))
             continue
-        if whole:
-            run.deploy_reads[repo] = iso(run.now)
-        else:
-            short(source, "incomplete", f"more than {MAX_DEPLOYMENT_PAGES * 100} deployments since {eastern(since)}; "
-                  "the oldest of them weren't read", cursors.get(repo))
+        run.deploy_reads[repo] = iso(run.now)
+        run.deploy_backlogs[repo] = backlog
+        if backlog:
+            to = f" to {eastern(parse(backlog['to']))}" if backlog.get("to") else ""
+            short(source, "incomplete", f"deployments from {eastern(parse(backlog['from']))}{to} not read yet; "
+                  f"read on from page {backlog['page']} next run", backlog["from"])
 
 
 def collect_github(run: Run) -> None:
@@ -1001,6 +1020,8 @@ def main() -> int:
     ledger["sources"] = run.sources
     if run.sources["github"]["state"] == "ok":
         ledger["deployments_read"] = {**ledger.get("deployments_read", {}), **run.deploy_reads}
+        backlog = {**ledger.get("deployment_backlog", {}), **run.deploy_backlogs}
+        ledger["deployment_backlog"] = {repo: b for repo, b in backlog.items() if b}
 
     digest = out / f"{now.astimezone(EASTERN).date().isoformat()}.md"
     covers_from = iso(run.since)
