@@ -301,72 +301,130 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T21:30:00Z")
         self.assertEqual(self.events_at("2026-12-18T21:30:00Z"), [("reminder:rem-1", "resolved")])
 
-    # --- follow-through --------------------------------------------------
+    # --- deployments -----------------------------------------------------
 
-    def test_a_merged_pr_is_followed_to_production(self):
+    DEPLOYS = "repos/example-org/widgets/deployments?per_page=100&page=1"
+
+    def merged_widget(self, body=""):
+        self.fixtures["open"] = []
+        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
+                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
+        self.fixtures["views"][PR] = {"body": body, "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+
+    def deploy_events(self, now):
+        return [(e["key"], e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == now and e["key"].startswith("deploy:")]
+
+    def test_a_merges_deployments_are_observed_as_they_happen_with_no_open_or_resolved_state(self):
         self.refresh("2026-12-18T15:30:00Z")
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "Adds it.\n\n- [x] tests\n- [ ] set WIDGET_TOKEN in prod\n",
-                                      "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
-        self.fixtures["api"] = {
-            f"repos/example-org/widgets/deployments?sha={MERGE_SHA}&per_page=30": [
-                {"id": 1, "sha": MERGE_SHA, "ref": "main", "environment": "staging", "created_at": "2026-12-18T15:52:00Z"}],
-            "repos/example-org/widgets/deployments?environment=production&per_page=30": [
-                {"id": 2, "sha": MERGE_SHA, "ref": "main", "environment": "production", "created_at": "2026-12-18T15:55:00Z"}],
-            "repos/example-org/widgets/deployments/1/statuses?per_page=1": [{"state": "success"}],
-            "repos/example-org/widgets/deployments/2/statuses?per_page=1": [{"state": "failure"}],
-        }
-        self.refresh("2026-12-18T16:00:00Z")
-        self.assertEqual(sorted(self.events_at("2026-12-18T16:00:00Z")), [
-            ("deploy:example-org/widgets#12", "new"), ("pr:example-org/widgets#12", "resolved")])
-        follow = self.section("Merged PR follow-through")
-        self.assertIn("production failure, staging success; unchecked in its body: set WIDGET_TOKEN in prod", follow)
-        self.assertIn("merged Dec 18 10:50 AM", self.section("Closed today"))
-
-        self.fixtures["merged"] = []
-        self.fixtures["api"]["repos/example-org/widgets/deployments/2/statuses?per_page=1"] = [{"state": "success"}]
-        self.refresh("2026-12-18T16:30:00Z")
-        self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production")
-        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [("deploy:example-org/widgets#12", "resolved")])
-
-    def test_a_scheduled_release_of_a_later_commit_counts_as_deploying_the_merge(self):
-        later, unrelated, older = "b" * 40, "c" * 40, "d" * 40
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.merged_widget("Adds it.\n\n- [x] tests\n- [ ] set WIDGET_TOKEN in prod\n")
         api = "repos/example-org/widgets/"
         self.fixtures["api"] = {
-            f"{api}deployments?environment=production-scheduled&per_page=30": [
-                {"id": 11, "sha": older, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T14:00:00Z"},
-                {"id": 12, "sha": later, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:10:00Z"}],
+            self.DEPLOYS: [
+                {"id": 2, "sha": MERGE_SHA, "ref": "main", "environment": "production", "created_at": "2026-12-18T15:55:00Z"},
+                {"id": 1, "sha": MERGE_SHA, "ref": "main", "environment": "staging", "created_at": "2026-12-18T15:52:00Z"}],
+            f"{api}deployments/1/statuses?per_page=1": [{"state": "success"}],
+            f"{api}deployments/2/statuses?per_page=1": [{"state": "in_progress"}],
+        }
+        self.refresh("2026-12-18T16:00:00Z")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual((item["state"], item.get("resolution")), ("observed", None))
+        self.assertEqual(item["facts"]["environments"]["production"],
+                         {"deployment": 2, "sha": MERGE_SHA, "at": "2026-12-18T15:55:00Z", "state": "in_progress"})
+        self.assertEqual(self.deploy_events("2026-12-18T16:00:00Z"),
+                         [("deploy:example-org/widgets#12", "new", "production in_progress, staging success")])
+        section = self.section("Merged PR deployments")
+        self.assertIn("merged Dec 18 10:50 AM; production in_progress, deployed Dec 18 10:55 AM; staging success, deployed Dec 18 10:52 AM", section)
+        self.assertIn("unchecked in its body: set WIDGET_TOKEN in prod", section)
+        self.assertNotIn("Deployments of", self.section("Closed today"))
+
+        # An in-flight deployment's status is read again until it is final; that change is recorded once.
+        self.fixtures["merged"] = []
+        self.fixtures["api"][f"{api}deployments/2/statuses?per_page=1"] = [{"state": "success"}]
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.deploy_events("2026-12-18T16:30:00Z"),
+                         [("deploy:example-org/widgets#12", "changed", "production in_progress, staging success → production success, staging success")])
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["state"], "observed")
+        calls = len(self.calls())
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(self.deploy_events("2026-12-18T17:00:00Z"), [])
+        self.assertFalse(any("/statuses" in c[2] for c in self.calls()[calls:] if c[:2] == ["gh", "api"]))  # final: not read again
+
+    def test_a_repo_with_no_deployments_is_one_read_a_run_with_no_gap_and_nothing_owed(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.merged_widget()
+        self.refresh("2026-12-18T16:00:00Z")
+        self.fixtures["merged"] = []
+        for now in ("2026-12-18T16:30:00Z", "2026-12-28T16:30:00Z"):
+            calls = len(self.calls())
+            self.refresh(now)
+            api_calls = [c[2] for c in self.calls()[calls:] if c[:2] == ["gh", "api"]]
+            self.assertEqual(api_calls, [self.DEPLOYS])
+            self.assertEqual(self.deploy_events(now), [])
+            self.assertEqual(self.ledger()["sources"]["github"]["state"], "ok")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual((item["state"], item["phase"]), ("observed", "no deployments recorded"))
+        self.assertNotIn("github", [g["source"] for g in self.status(NAME)["gaps"]])
+        self.assertNotIn("Merged PR deployments", self.digest("2026-12-28"))  # nothing about it today
+
+    def test_a_later_deployment_of_an_old_merge_is_found_in_the_window_it_happens(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.merged_widget()
+        self.refresh("2026-12-18T16:00:00Z")
+        self.fixtures["merged"] = []
+        self.refresh("2027-01-19T16:00:00Z")
+        later = "b" * 40
+        api = "repos/example-org/widgets/"
+        self.fixtures["api"] = {
+            self.DEPLOYS: [
+                {"id": 7, "sha": later, "ref": "main", "environment": "production", "created_at": "2027-01-20T15:00:00Z"},
+                {"id": 6, "sha": "c" * 40, "ref": "main", "environment": "production", "created_at": "2027-01-10T15:00:00Z"}],
+            f"{api}compare/{MERGE_SHA}...{later}": {"status": "ahead"},
+            f"{api}deployments/7/statuses?per_page=1": [{"state": "success"}],
+        }
+        self.refresh("2027-01-20T16:00:00Z")
+        self.assertEqual(self.deploy_events("2027-01-20T16:00:00Z"),
+                         [("deploy:example-org/widgets#12", "changed", "no deployments recorded → production success")])
+        self.assertFalse(any(f"...{'c' * 40}" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))  # before the window
+        self.assertIn("production success, deployed Jan 20 10:00 AM", self.section("Merged PR deployments", day="2027-01-20"))
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["state"], "observed")
+
+    def test_a_scheduled_release_of_a_later_commit_counts_as_deploying_the_merge(self):
+        later, older = "b" * 40, "d" * 40
+        self.merged_widget()
+        api = "repos/example-org/widgets/"
+        self.fixtures["api"] = {
+            self.DEPLOYS: [
+                {"id": 12, "sha": later, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:10:00Z"},
+                {"id": 11, "sha": older, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T14:00:00Z"}],
             f"{api}compare/{MERGE_SHA}...{later}": {"status": "ahead"},
             f"{api}deployments/12/statuses?per_page=1": [{"state": "failure"}],
         }
         self.refresh("2026-12-18T16:30:00Z")
         item = self.item("deploy:example-org/widgets#12")
-        self.assertEqual(item["facts"]["environments"], {"production-scheduled": "failure"})
-        self.assertIn("production-scheduled failure", self.section("Merged PR follow-through"))
+        self.assertEqual(item["facts"]["environments"]["production-scheduled"]["state"], "failure")
+        self.assertIn("production-scheduled failure", self.section("Merged PR deployments"))
         compared = [c[2] for c in self.calls() if c[:2] == ["gh", "api"] and "/compare/" in c[2]]
         self.assertNotIn(f"{api}compare/{MERGE_SHA}...{older}", compared)  # deployed before the merge
 
+        # A later release that includes it succeeds: a new deployment replaces the failed one.
         self.fixtures["merged"] = []
-        self.fixtures["api"][f"{api}deployments/12/statuses?per_page=1"] = [{"state": "success"}]
+        newer = "e" * 40
+        self.fixtures["api"][self.DEPLOYS] = [
+            {"id": 13, "sha": newer, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:50:00Z"}]
+        self.fixtures["api"][f"{api}compare/{MERGE_SHA}...{newer}"] = {"status": "ahead"}
+        self.fixtures["api"][f"{api}deployments/13/statuses?per_page=1"] = [{"state": "success"}]
         self.refresh("2026-12-18T17:00:00Z")
-        self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production-scheduled")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual((item["state"], item["facts"]["environments"]["production-scheduled"]["deployment"]), ("observed", 13))
+        self.assertEqual(item["phase"], "production-scheduled success")
 
     def test_another_prs_deploy_built_on_the_merge_is_not_this_prs_deploy(self):
         branch_ci, release = "e" * 40, "f" * 40
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.merged_widget()
         api = "repos/example-org/widgets/"
         self.fixtures["api"] = {
             # A later PR's CI merge commit, on a newer main, so it descends from this merge too.
-            f"{api}deployments?environment=production&per_page=30": [
+            self.DEPLOYS: [
                 {"id": 20, "sha": branch_ci, "ref": "later-feature", "environment": "production", "created_at": "2026-12-18T16:15:00Z"},
                 {"id": 21, "sha": release, "ref": "main", "environment": "production", "created_at": "2026-12-18T16:10:00Z"}],
             f"{api}compare/{MERGE_SHA}...{branch_ci}": {"status": "ahead"},
@@ -376,26 +434,20 @@ class DailyEvidenceTests(Harness):
         }
         self.refresh("2026-12-18T16:30:00Z")
         item = self.item("deploy:example-org/widgets#12")
-        self.assertEqual(item["facts"]["environments"], {"production": "success"})
-        self.assertEqual(item["resolution"], "reached production")
+        self.assertEqual(item["phase"], "production success")
         self.assertFalse(any("deployments/20/" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
         self.assertFalse(any(f"compare/{MERGE_SHA}...{branch_ci}" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
 
     def test_later_ci_on_main_in_a_test_environment_is_not_this_prs_deploy(self):
         main_ci, release = "1" * 40, "2" * 40
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.merged_widget()
         api = "repos/example-org/widgets/"
         self.fixtures["api"] = {
-            # This PR's own push to main ran its tests in development and passed.
-            f"{api}deployments?sha={MERGE_SHA}&per_page=30": [
-                {"id": 30, "sha": MERGE_SHA, "ref": "main", "environment": "development", "created_at": "2026-12-18T15:52:00Z"}],
-            # A later push to main failed its tests there; it isn't this merge's deployment.
-            f"{api}deployments?environment=development&per_page=30": [
-                {"id": 31, "sha": main_ci, "ref": "main", "environment": "development", "created_at": "2026-12-18T16:15:00Z"}],
-            f"{api}deployments?environment=production-scheduled&per_page=30": [
+            self.DEPLOYS: [
+                # This PR's own push to main ran its tests in development and passed.
+                {"id": 30, "sha": MERGE_SHA, "ref": "main", "environment": "development", "created_at": "2026-12-18T15:52:00Z"},
+                # A later push to main failed its tests there; it isn't this merge's deployment.
+                {"id": 31, "sha": main_ci, "ref": "main", "environment": "development", "created_at": "2026-12-18T16:15:00Z"},
                 {"id": 32, "sha": release, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:20:00Z"}],
             f"{api}compare/{MERGE_SHA}...{main_ci}": {"status": "ahead"},
             f"{api}compare/{MERGE_SHA}...{release}": {"status": "ahead"},
@@ -404,32 +456,41 @@ class DailyEvidenceTests(Harness):
             f"{api}deployments/32/statuses?per_page=1": [{"state": "success"}],
         }
         self.refresh("2026-12-18T16:30:00Z")
-        item = self.item("deploy:example-org/widgets#12")
-        self.assertEqual(item["facts"]["environments"], {"development": "success", "production-scheduled": "success"})
-        self.assertEqual(item["resolution"], "reached production-scheduled")
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "development success, production-scheduled success")
 
     def test_the_merges_own_test_deploy_stays_in_view_however_many_deploys_follow(self):
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.merged_widget()
         api = "repos/example-org/widgets/"
         self.fixtures["api"] = {
-            f"{api}deployments?sha={MERGE_SHA}&per_page=30": [
-                {"id": 40, "sha": MERGE_SHA, "ref": "main", "environment": "development", "created_at": "2026-12-18T15:52:00Z"}],
+            self.DEPLOYS: [{"id": 40, "sha": MERGE_SHA, "ref": "main", "environment": "development", "created_at": "2026-12-18T15:52:00Z"}],
             f"{api}deployments/40/statuses?per_page=1": [{"state": "failure"}],
         }
         self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("development failure", self.section("Merged PR follow-through"))
+        self.assertIn("development failure", self.section("Merged PR deployments"))
         self.fixtures["merged"] = []
-        # Hundreds of later deploys from other pushes and branches change nothing for this merge.
-        self.fixtures["api"][f"{api}deployments?environment=production&per_page=30"] = [
+        # Dozens of later deploys from other branches change nothing for this merge.
+        self.fixtures["api"][self.DEPLOYS] = [
             {"id": 100 + n, "sha": f"{n:040x}", "ref": f"branch-{n}", "environment": "production", "created_at": f"2026-12-18T16:{n % 60:02d}:00Z"}
             for n in range(30)]
         self.refresh("2026-12-18T16:30:00Z")
         self.refresh("2026-12-18T17:00:00Z")
-        self.assertEqual(self.events_at("2026-12-18T16:30:00Z") + self.events_at("2026-12-18T17:00:00Z"), [])
+        self.assertEqual(self.deploy_events("2026-12-18T16:30:00Z") + self.deploy_events("2026-12-18T17:00:00Z"), [])
         self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "development failure")
+
+    def test_more_deployments_than_a_run_reads_is_a_gap_from_the_windows_start(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.merged_widget()
+        self.refresh("2026-12-18T16:00:00Z")
+        self.fixtures["merged"] = []
+        for page in range(1, 6):
+            self.fixtures["api"][f"repos/example-org/widgets/deployments?per_page=100&page={page}"] = [
+                {"id": page * 1000 + n, "sha": "9" * 40, "ref": f"b-{n}", "environment": "preview", "created_at": "2026-12-18T16:20:00Z"}
+                for n in range(100)]
+        self.refresh("2026-12-18T16:30:00Z")
+        source = self.ledger()["sources"]["github"]
+        self.assertEqual((source["state"], source["through"]), ("incomplete", "2026-12-18T15:45:00Z"))
+        self.assertIn("example-org/widgets has more than 500 deployments since Dec 18 10:45 AM", source["error"])
+        self.assertEqual(self.status(NAME)["state"], "partial")
 
     def test_a_merged_blocker_is_recorded_on_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")
@@ -575,59 +636,19 @@ class DailyEvidenceTests(Harness):
         self.assertEqual([k for k, v in items.items() if v["facts"]["checked"] < "2026-12-18T17:00:00Z"], [])
         self.assertIn("weren't re-checked", self.ledger()["sources"]["slack"]["error"])  # 75 open asks stay incomplete
 
-    def merge(self, number):
-        url = f"https://github.com/example-org/widgets/pull/{number}"
-        self.fixtures["merged"].append({"number": number, "title": f"Change {number}", "url": url,
-                                        "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"})
-        self.fixtures["views"][url] = {"body": "", "mergeCommit": {"oid": f"{number:040x}"}, "mergedAt": "2026-12-18T15:50:00Z",
-                                       "baseRefName": "main"}
-
-    def test_an_old_open_mention_and_follow_through_are_still_read_and_close_on_a_later_reply_and_deploy(self):
+    def test_an_old_open_mention_is_still_read_and_records_a_later_reply(self):
         self.refresh("2026-12-18T15:30:00Z")
-        self.fixtures["open"], self.fixtures["merged"] = [], []
-        self.merge(12)
-        self.refresh("2026-12-18T16:00:00Z")
-        self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "no deployments recorded")
-        # Ten days on, with no new search hits: both are still re-read, and nothing closes for its age.
-        self.fixtures["merged"], self.fixtures["mentions"] = [], []
+        # Ten days on, with no new search hits: it is still re-read, and nothing closes for its age.
+        self.fixtures["mentions"] = []
         calls = len(self.calls())
         self.refresh("2026-12-28T16:00:00Z")
-        new_calls = self.calls()[calls:]
-        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"], new_calls)
-        self.assertTrue(any(c[:2] == ["gh", "api"] and "deployments?sha=" in c[2] for c in new_calls))
-        self.assertEqual((self.item(f"slack:{THREAD}")["state"], self.item("deploy:example-org/widgets#12")["state"]), ("open", "open"))
-        self.assertEqual(self.events_at("2026-12-28T16:00:00Z"), [])
-        # A reply and a production deploy, later still.
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
+                      self.calls()[calls:])
+        self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
+        self.assertEqual([e for e in self.events_at("2026-12-28T16:00:00Z") if e[0].startswith("slack:")], [])
         self.fixtures["threads"][THREAD].append({"ts": "1798473600.000100", "user": "U0ELI0001", "text": "finally done"})
-        sha = f"{12:040x}"
-        self.fixtures["api"] = {
-            f"repos/example-org/widgets/deployments?sha={sha}&per_page=30": [
-                {"id": 9, "sha": sha, "ref": "main", "environment": "production", "created_at": "2026-12-29T15:00:00Z"}],
-            "repos/example-org/widgets/deployments/9/statuses?per_page=1": [{"state": "success"}],
-        }
         self.refresh("2026-12-29T16:00:00Z")
-        self.assertEqual(sorted(e for e in self.events_at("2026-12-29T16:00:00Z") if e[0].startswith(("slack:", "deploy:"))),
-                         [("deploy:example-org/widgets#12", "resolved"), (f"slack:{THREAD}", "replied")])
-        self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production")
-
-    def test_follow_throughs_beyond_a_runs_bound_are_read_in_turn_and_say_when_they_were_last_read(self):
-        self.refresh("2026-12-18T15:30:00Z")
-        self.fixtures["open"], self.fixtures["merged"] = [], []
-        for number in range(40, 52):
-            self.merge(number)
-        self.refresh("2026-12-18T16:00:00Z")  # new merges are all read
-        self.assertEqual(self.ledger()["sources"]["github"]["state"], "ok")
-        self.fixtures["merged"] = []
-        self.refresh("2026-12-18T16:30:00Z")
-        source = self.ledger()["sources"]["github"]
-        self.assertEqual(source["state"], "incomplete")
-        self.assertEqual(source["through"], "2026-12-18T16:30:00Z")  # only re-reads were short
-        self.assertIn("2 merged PRs' deployments weren't re-read this run; they stay as last read", source["error"])
-        follow = self.section("Merged PR follow-through")
-        self.assertEqual(follow.count("deployments last read Dec 18 11:00 AM"), 2)
-        self.refresh("2026-12-18T17:00:00Z")
-        checked = [i["facts"]["checked"] for k, i in self.ledger()["items"].items() if k.startswith("deploy:")]
-        self.assertEqual(sorted(checked)[0], "2026-12-18T16:30:00Z")  # the two left over were read first
+        self.assertIn((f"slack:{THREAD}", "replied"), self.events_at("2026-12-29T16:00:00Z"))
 
     def test_no_readable_source_lands_nothing(self):
         self.fixtures["fail"] = {"gh": "gh: HTTP 401", "slackcli": "invalid_auth", "apple": "no Full Disk Access"}

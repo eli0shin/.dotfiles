@@ -37,15 +37,13 @@ OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmle
 KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
-# Per-run read bounds. Open items beyond a bound are re-read on later runs, least recently read
-# first, so every one is revisited; until then it stays as last read and says when that was.
+# Per-run read bounds. Open mentions beyond the bound are re-read on later runs, least recently
+# read first, so every one is revisited; until then it stays as last read and says when that was.
 MAX_THREADS = 40  # Slack threads read per run
 RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
-MAX_FOLLOWS = 10  # merged PRs' deployments re-read per run, beside the run's new merges
-DEPLOY_LOOKBACK = 3  # deployments per environment checked for a merge
-# Production environments read by name, for releases of commits after the merge.
-PRODUCTION_ENVIRONMENTS = ("production", "production-scheduled")
 MAX_SEARCH_PAGES = 5
+MAX_DEPLOYMENT_PAGES = 5  # of 100 deployments, per repo per run
+FINAL_STATUSES = {"success", "failure", "error", "inactive"}  # a deployment in any other status is read again
 COMMAND_TIMEOUT = 120
 
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -284,21 +282,27 @@ def production(env: str) -> bool:
     return bool(re.search(r"prod", env, re.IGNORECASE))
 
 
-def candidate_deployments(run: Run, repo: str, sha: str) -> list[dict]:
-    """The merge's own deployments, by commit, and the recent production releases, by name.
-
-    Looking the merge up by commit keeps its test-environment deploys in view
-    however many deploys follow; production releases of later commits are
-    found by environment.
-    """
-    if repo not in run.deployment_lists:
-        found = {}
-        for env in PRODUCTION_ENVIRONMENTS:
-            for deployment in gh("api", f"repos/{repo}/deployments?environment={env}&per_page=30") or []:
-                found[int(deployment["id"])] = deployment
-        run.deployment_lists[repo] = list(found.values())
-    own = {int(d["id"]): d for d in gh("api", f"repos/{repo}/deployments?sha={sha}&per_page=30") or []}
-    return list({**{int(d["id"]): d for d in run.deployment_lists[repo]}, **own}.values())
+def deployment_list(run: Run, repo: str, since: datetime) -> list[dict]:
+    """The repo's deployments created since `since`: the deployment source's window, newest first."""
+    if not REPO.match(str(repo or "")):
+        raise SourceError(f"bad deployment lookup {str(repo)[:80]}")
+    found = []
+    for page in range(1, MAX_DEPLOYMENT_PAGES + 1):
+        batch = gh("api", f"repos/{repo}/deployments?per_page=100&page={page}") or []
+        older = False
+        for deployment in batch:
+            created = parse(deployment.get("created_at"))
+            if created and created < since:
+                older = True
+            else:
+                found.append(deployment)
+        if older or len(batch) < 100:
+            return found
+    note = f"{repo} has more than {MAX_DEPLOYMENT_PAGES * 100} deployments since {eastern(since)}; the oldest of them weren't read"
+    prior = run.sources.get("github") or {}
+    run.sources["github"] = {"state": "incomplete", "through": iso(since),
+                             "error": "; ".join(x for x in (prior.get("error"), note) if x)}
+    return found
 
 
 def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
@@ -311,8 +315,13 @@ def contains(run: Run, repo: str, merge: str, deployed: str) -> bool:
     return run.contains[(repo, merge, deployed)]
 
 
-def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base: str) -> dict[str, str]:
-    """Per environment, the state of the newest deployment that includes the merge.
+def deployment_status(repo: str, ident) -> str:
+    statuses = gh("api", f"repos/{repo}/deployments/{int(ident)}/statuses?per_page=1") or []
+    return str(statuses[0].get("state")) if statuses else "pending"
+
+
+def observe(run: Run, repo: str, facts: dict, listed: list[dict]) -> dict:
+    """Per environment, the newest deployment that includes the merge, up to the first that succeeded there.
 
     A repo that releases on a schedule deploys a later commit, not the merge
     itself, so a deployment counts when its commit descends from the merge.
@@ -323,55 +332,62 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
     `ref`). Any other environment counts only a deployment of the merge commit
     itself.
     """
-    if not REPO.match(str(repo or "")) or not SHA.match(str(sha or "")):
-        raise SourceError(f"bad deployment lookup {repo}@{str(sha)[:12]}")
-    by_env: dict[str, list[dict]] = {}
-    for deployment in candidate_deployments(run, repo, sha):
+    sha, base, merged_at = facts.get("sha") or "", facts.get("base") or "", parse(facts.get("merged_at"))
+    envs = copy.deepcopy(facts.get("environments") or {})
+    for record in envs.values():
+        if record.get("state") not in FINAL_STATUSES:
+            record["state"] = deployment_status(repo, record["deployment"])
+    if not SHA.match(sha):
+        return envs
+    for deployment in sorted(listed, key=lambda d: str(d.get("created_at"))):
         created = parse(deployment.get("created_at"))
-        if merged_at and created and created < merged_at:
-            continue  # deployed before the merge, so it can't include it
-        by_env.setdefault(str(deployment.get("environment") or "unknown"), []).append(deployment)
-    states = {}
-    for env, candidates in by_env.items():
-        candidates.sort(key=lambda d: str(d.get("created_at")), reverse=True)
-        # The newest few production releases, each judged by descent; any other
-        # environment holds only the merge's own deployments, newest first.
-        for deployment in candidates[:DEPLOY_LOOKBACK] if production(env) else candidates[:1]:
-            deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
-            if deployed != sha:
-                if not (production(env) and base and ref == base and SHA.match(deployed)):
-                    continue  # another line of work: a PR branch's deploy, or CI for a later push
-                if not contains(run, repo, sha, deployed):
-                    continue
-            statuses = gh("api", f"repos/{repo}/deployments/{int(deployment['id'])}/statuses?per_page=1") or []
-            states[env] = str(statuses[0].get("state")) if statuses else "pending"
-            break
-    return states
+        env = str(deployment.get("environment") or "unknown")
+        record = envs.get(env) or {}
+        if (merged_at and created and created < merged_at) or record.get("state") == "success":
+            continue
+        if record.get("at") and created and parse(record["at"]) >= created:
+            continue
+        deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
+        if deployed != sha:
+            if not (production(env) and base and ref == base and SHA.match(deployed)):
+                continue  # another line of work: a PR branch's deploy, or CI for a later push
+            if not contains(run, repo, sha, deployed):
+                continue
+        envs[env] = {"deployment": int(deployment["id"]), "sha": deployed, "at": iso(created),
+                     "state": deployment_status(repo, deployment["id"])}
+    return envs
 
 
-def follow_through(run: Run, repo: str, number: int, url: str, title: str, merged_at: datetime | None) -> None:
-    key = f"deploy:{repo}#{number}"
-    previous = run.previous.get(key)
-    if previous and previous.get("state") != "open":
-        return
-    view = pr_view(run, url, "body,mergeCommit,mergedAt,baseRefName")
-    merged_at = merged_at or parse(view.get("mergedAt"))
-    sha = (view.get("mergeCommit") or {}).get("oid") or ""
-    envs = deployments(run, repo, sha, merged_at, str(view.get("baseRefName") or "")) if sha else {}
-    unchecked = [snippet(line, 140) for line in UNCHECKED.findall(view.get("body") or "")][:8]
-    update = {
-        "key": key, "kind": "deploy", "title": f"Follow-through: {title}", "url": url, "state": "open",
-        "phase": ", ".join(f"{env} {state}" for env, state in sorted(envs.items())) or "no deployments recorded",
-        "activity": iso(merged_at),
-        "facts": {"repo": repo, "number": number, "merged_at": iso(merged_at), "environments": envs, "unchecked": unchecked,
-                  "checked": iso(run.now)},
-    }
-    failed = [env for env, state in sorted(envs.items()) if state in ("failure", "error")]
-    reached = [env for env, state in envs.items() if production(env) and state == "success"]
-    if reached and not failed:
-        update["state"] = "resolved"
-        update["resolution"] = f"reached {', '.join(sorted(reached))}"
-    run.updates.append(update)
+def collect_deployments(run: Run, merged: dict) -> None:
+    """Deployment observations for Eli's merged PRs: each repo's deployments in the window, matched to the
+    merges they include. A merge is a fact, not a task, so nothing here is open or resolved."""
+    merges = {k: copy.deepcopy(i) for k, i in run.previous.items() if i.get("kind") == "deploy" and i.get("facts", {}).get("repo")}
+    for key, (repo, number, url, title, moment) in merged.items():
+        dkey = f"deploy:{repo}#{number}"
+        if dkey in merges:
+            continue
+        view = pr_view(run, url, "body,mergeCommit,mergedAt,baseRefName")
+        merges[dkey] = {"new": True, "title": f"Deployments of {title}", "url": url, "facts": {
+            "repo": repo, "number": number, "merged_at": iso(moment or parse(view.get("mergedAt"))),
+            "sha": (view.get("mergeCommit") or {}).get("oid") or "", "base": str(view.get("baseRefName") or ""),
+            "unchecked": [snippet(line, 140) for line in UNCHECKED.findall(view.get("body") or "")][:8],
+            "environments": {}}}
+    window = run.window("github") - OVERLAP
+    for repo in sorted({m["facts"]["repo"] for m in merges.values()}):
+        mine = {k: m for k, m in merges.items() if m["facts"]["repo"] == repo}
+        # A merge first seen now may predate the window; its deployments since the merge are read too.
+        since = min([window] + [parse(m["facts"].get("merged_at")) or window for m in mine.values() if m.get("new")])
+        listed = deployment_list(run, repo, since)
+        for key, merge in mine.items():
+            facts = merge["facts"]
+            envs = observe(run, repo, facts, listed)
+            if not merge.get("new") and envs == facts.get("environments"):
+                continue
+            run.updates.append({
+                "key": key, "kind": "deploy", "title": merge["title"], "url": merge["url"], "state": "observed",
+                "phase": ", ".join(f"{env} {r['state']}" for env, r in sorted(envs.items())) or "no deployments recorded",
+                "activity": facts.get("merged_at"), "facts": {**facts, "environments": envs},
+            })
 
 
 def collect_github(run: Run) -> None:
@@ -425,20 +441,7 @@ def collect_github(run: Run) -> None:
             "resolution": f"merged {eastern(moment)}" if merged_pr and moment else ("merged" if merged_pr else "closed without merging"),
             "facts": {"repo": repo, "number": number},
         })
-        if merged_pr:
-            follow_through(run, repo, number, url, title, moment)
-    # Open follow-throughs, least recently read first, up to MAX_FOLLOWS a run.
-    read_now = {u["key"] for u in run.updates}
-    pending = sorted(((k, i) for k, i in run.open_previous("deploy").items() if k not in read_now),
-                     key=lambda kv: kv[1].get("facts", {}).get("checked") or "")
-    for key, item in pending[:MAX_FOLLOWS]:
-        facts = item.get("facts", {})
-        title = item.get("title", "").removeprefix("Follow-through: ")
-        follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
-    if len(pending) > MAX_FOLLOWS:
-        # Only re-reads are short, so everything new was read and `through` stays at the run's end.
-        run.sources["github"] = {"state": "incomplete", "error": f"{len(pending) - MAX_FOLLOWS} merged PRs' deployments weren't "
-                                 "re-read this run; they stay as last read"}
+    collect_deployments(run, {k: v[:5] for k, v in finished.items() if v[5] == "MERGED"})
 
     # Action items waiting on a PR: each PR's state. Without a whole read of the action
     # items, their blocker evidence stays as it was.
@@ -774,10 +777,10 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         before = base.get(key)
         changes = []
         if before is None:
-            if item["state"] == "open":
+            if item["state"] in ("open", "observed"):
                 tracked = f"already tracked by action item {item['tracked_by']}" if item.get("tracked_by") else None
                 changes.append(("new", tracked or item.get("phase")))
-            elif item.get("kind") in ("pr", "deploy"):
+            elif item.get("kind") == "pr":
                 changes.append((item["state"], item.get("resolution")))
         else:
             if before.get("state") != item["state"]:
@@ -798,12 +801,13 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         for change, detail in changes:
             events.append({"at": now, "key": key, "kind": item.get("kind"), "title": item.get("title"), "change": change, "detail": detail})
 
-    # Calendar items expire once their day is over; everything else leaves only after it closed.
+    # Calendar items expire once their day is over; everything else leaves only after it closed. Deployment
+    # observations stay, so a later deployment of an old merge is still matched to it.
     keep = run.now - timedelta(days=KEEP_DAYS)
     for key in list(items):
         item = items[key]
         expires = parse(item.get("expires"))
-        if (expires and expires < run.now) or (item.get("state") != "open" and (parse(item.get("updated") or item.get("first_seen")) or run.now) < keep):
+        if (expires and expires < run.now) or (item.get("state") not in ("open", "observed") and (parse(item.get("updated") or item.get("first_seen")) or run.now) < keep):
             del items[key]
     run.ledger["items"] = dict(sorted(items.items()))
     horizon = run.now - timedelta(days=EVENT_DAYS)
@@ -875,10 +879,20 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
     section("Open PRs", [
         f"- {line_for(i)}: {i.get('phase')}" for i in sorted(by_kind("pr"), key=lambda i: i["key"])
     ])
-    section("Merged PR follow-through", [
-        f"- {line_for(i)}: {i.get('phase')}" + (f"; unchecked in its body: {'; '.join(i['facts']['unchecked'])}" if i["facts"].get("unchecked") else "")
-        + last_read(i, run.now, "deployments")
-        for i in sorted(by_kind("deploy"), key=lambda i: i["key"])
+    def deployed(item: dict) -> str:
+        envs = item["facts"].get("environments") or {}
+        return "; ".join(f"{env} {r['state']}" + (f", deployed {eastern(parse(r['at']))}" if parse(r.get("at")) else "")
+                         for env, r in sorted(envs.items())) \
+            or "no deployment of it seen"
+
+    # Merges and deployment observations from today; every earlier one is in the ledger.
+    on_today = lambda moment: bool(moment) and moment.astimezone(EASTERN).date() == today
+    section("Merged PR deployments", [
+        f"- {line_for(i)}: merged" + (f" {eastern(parse(i['facts']['merged_at']))}" if parse(i["facts"].get("merged_at")) else "")
+        + f"; {deployed(i)}"
+        + (f"; unchecked in its body: {'; '.join(i['facts']['unchecked'])}" if i["facts"].get("unchecked") else "")
+        for i in sorted(items, key=lambda i: i["key"])
+        if i.get("kind") == "deploy" and (on_today(parse(i.get("first_seen"))) or on_today(parse(i.get("updated"))))
     ])
     section("Waiting on others", [
         f"- {line_for(i)}: waiting on {', '.join(i['facts'].get('waiting_on') or ['(nothing listed)'])}"

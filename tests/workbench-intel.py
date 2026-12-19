@@ -1116,6 +1116,29 @@ class MeetingsTests(Harness):
         self.assertNotIn("gaps", self.last_result())
         self.assertNotIn("stale_since", self.ledger()[mid])
 
+    def test_adding_or_removing_a_stale_note_is_a_change_and_repeating_it_is_not(self):
+        mid = "ACAC5555-0000"
+        self.recording(mid)
+        self.evidence_for(mid, [DECISION])
+        self.refresh("2026-12-18T18:00:00Z")
+        name = self.ledger()[mid]["artifact"]
+        # The results change and the model saves nothing: the published evidence gains a stale note.
+        self.recording(mid, results=(("02-Summary.md", SUMMARY + "\nMore.\n"),), updated="2026-12-18T18:10:00Z")
+        result = self.refresh("2026-12-18T18:30:00Z", STUB_MEETINGS_PI="nothing")
+        self.assertIn("meetings: changed", result.stdout)
+        self.assertEqual(self.last_result()["artifacts"], [name])
+        self.assertIn("**Stale.**", self.artifact(mid))
+        # The same note again: nothing published changed.
+        result = self.refresh("2026-12-18T19:00:00Z", STUB_MEETINGS_PI="nothing")
+        self.assertIn("meetings: unchanged", result.stdout)
+        self.assertEqual(self.last_result()["artifacts"], [])
+        # The same evidence from the changed results: the note comes off, which is a change, once.
+        result = self.refresh("2026-12-18T19:30:00Z")
+        self.assertIn("meetings: changed", result.stdout)
+        self.assertEqual(self.last_result()["artifacts"], [name])
+        self.assertNotIn("**Stale.**", self.artifact(mid))
+        self.assertIn("meetings: unchanged", self.refresh("2026-12-18T20:00:00Z").stdout)
+
     def test_a_revision_queued_behind_others_is_stale_until_it_lands(self):
         self.recording("AD000000-0000", created="2026-12-18T10:00:00Z", title="Old sync")
         self.evidence_for("AD000000-0000", [IDEA])
@@ -1482,7 +1505,7 @@ class AgentStatusTests(Harness):
         self.assertIn("as of Dec 18 1:00 PM", markdown)
         self.assertIn("Machines: this machine read. GitHub login: me.", markdown)
         self.assertIn("- **synthetic / ask** (independent, idle since Dec 18 12:55 PM): open question since Dec 18 12:45 PM: Which cache size?", markdown)
-        self.assertIn("orchestrator synthetic / orchestrate (idle); its last turn isn't recorded as reaching its orchestrator; PRs o/r#7", markdown)
+        self.assertIn("orchestrator synthetic / orchestrate (idle); its last turn isn't recorded as reaching its orchestrator; orchestration orch-1; PRs o/r#7", markdown)
         self.assertIn("- **o/r#7** (open; by someone; no human reviews), in synthetic / worker.", markdown)
         self.assertNotIn("Needs you", markdown)
         self.assertNotIn("chief", markdown)
@@ -1546,6 +1569,22 @@ class AgentStatusTests(Harness):
         # An hour later with nothing new: no threshold turns waiting into news.
         result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T19:00:00Z")
         self.assertIn("agent-status: unchanged", result.stdout)
+
+    def test_a_worker_without_a_roster_link_says_only_what_the_roster_says(self):
+        standby = "several terminals label its orchestration as orchestrator; one is on standby"
+        self.session("dddddddd", "Done.", role="worker", orchestration="orch-1", tab="standby", warnings=[standby])
+        self.session("eeeeeeee", "Done.", role="worker", orchestration="orch-2", tab="remote-owner")
+        self.machines = [{"name": "vps", "id": "vps", "host": "vps-host", "local": False, "state": "unreachable", "why": "ssh: timed out",
+                          "since_ms": NOW_MS, "sessions_known": False, "layout": None}]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        for place in ("synthetic / standby", "synthetic / remote-owner"):
+            self.assertNotIn("orchestrator", self.item(place))  # the link is unknown, not absent
+        self.assertEqual(self.item("synthetic / standby")["warnings"], [standby])
+        markdown = (self.workbench / "agents/status.md").read_text()
+        self.assertIn(f"orchestration orch-1; {standby}", markdown)
+        self.assertNotIn("no live orchestrator", markdown)
+        self.assertNotIn("orchestrator isn't running", markdown)
 
     def test_a_linked_run_is_recorded_with_its_waiting_jobs(self):
         self.session("aaaaaaaa", "Deploy started: https://github.com/o/r/actions/runs/55", tab="deploy")

@@ -758,6 +758,7 @@ def main() -> int:
             md = out_dir / f"{name}.md"
             if md.read_text() != render(old):
                 md.write_text(render(old))
+                artifacts.append(f"meetings/{name}.md")  # its stale note is gone
             entries[mid] = {**base, "state": "processed", "artifact": entry["artifact"], "revision": revision,
                             "processed": entry["processed"]}
             continue
@@ -789,6 +790,8 @@ def main() -> int:
             stale_text = render(json.loads(js.read_text()), note)
             if md.read_text() != stale_text:
                 md.write_text(stale_text)
+                if f"meetings/{md.name}" not in artifacts:
+                    artifacts.append(f"meetings/{md.name}")  # its stale note is new or reworded
             gaps.append({"source": f"recording {meeting['id']}", "state": "stale", "error": f"{label}: {why}",
                          "since": changed, "through": entry["processed"]})
         elif entry.get("artifact"):

@@ -542,8 +542,6 @@ def session_line(i: dict) -> str:
     orchestrator = i.get("orchestrator")
     if orchestrator:
         parts.append(f"orchestrator {orchestrator['place']} ({orchestrator.get('state') or 'no status'})")
-    elif i.get("role") == "worker":
-        parts.append("no live orchestrator")
     delivery = i.get("delivery") or {}
     if "last_turn_reached_orchestrator" in delivery:
         reached = delivery["last_turn_reached_orchestrator"]
@@ -556,7 +554,9 @@ def session_line(i: dict) -> str:
         parts.append(f"{i['workers']} live worker{'s' if i['workers'] != 1 else ''}")
     if i.get("paused"):
         parts.append("paused")
-    parts += list(i.get("warnings") or [])
+    if i.get("orchestration"):
+        parts.append(f"orchestration {i['orchestration']}")
+    parts += list(i.get("warnings") or [])  # pi-roster's own words
     if i.get("prs"):
         parts.append(f"PRs {', '.join(i['prs'])}")
     for run in i.get("runs") or []:
