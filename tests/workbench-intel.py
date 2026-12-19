@@ -1184,6 +1184,19 @@ class MeetingsTests(Harness):
         self.assertIn("covers 2026-12-18T16:00:00Z – 2026-12-18T16:30:00Z", self.refresh("2026-12-18T16:30:00Z").stdout)
         self.assertEqual(self.subjects(), commits)
 
+    def test_a_stalled_recording_whose_transcript_arrives_weeks_later_is_still_processed(self):
+        mid = "ADAD1111-0000"
+        self.recording(mid, created="2026-12-17T15:00:00Z", turns=None, results=None)
+        self.refresh("2026-12-17T16:00:00Z")
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(self.ledger()[mid]["state"], "stalled")
+        self.recording(mid, created="2026-12-17T15:00:00Z", updated="2027-01-30T15:00:00Z")
+        self.evidence_for(mid, [DECISION])
+        result = self.refresh("2027-01-30T16:00:00Z")  # past the 30-day horizon for finished recordings
+        self.assertIn("meetings: changed", result.stdout)
+        self.assertEqual(self.ledger()[mid]["state"], "processed")
+        self.assertIn("## Decisions", self.artifact(mid))
+
     def test_pi_crash_lands_nothing(self):
         self.recording("AEAE0000-0000")
         result = self.refresh(STUB_MEETINGS_PI="crash")

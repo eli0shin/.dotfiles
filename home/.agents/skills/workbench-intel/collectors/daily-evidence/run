@@ -34,14 +34,14 @@ EASTERN = ZoneInfo("America/New_York")
 OUT = "daily-evidence"
 FIRST_WINDOW = timedelta(days=7)  # the daily update reads a week of stated work
 OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmless
-# Read windows. An item past its window isn't read again and keeps its last read, with when that was.
-RECHECK_DAYS = 7  # a Slack ask with no reply is re-read for replies this long after its latest mention
-FOLLOW_DAYS = 3  # a merged PR's deploys are read this long after the merge
 KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
+# Per-run read bounds. Open items beyond a bound are re-read on later runs, least recently read
+# first, so every one is revisited; until then it stays as last read and says when that was.
 MAX_THREADS = 40  # Slack threads read per run
-RECHECK_RESERVE = 10  # of those, kept for re-checking asks already open
+RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
+MAX_FOLLOWS = 10  # merged PRs' deployments re-read per run, beside the run's new merges
 DEPLOY_LOOKBACK = 3  # deployments per environment checked for a merge
 # Production environments read by name, for releases of commits after the merge.
 PRODUCTION_ENVIRONMENTS = ("production", "production-scheduled")
@@ -59,7 +59,7 @@ CORRECTION = re.compile(r"^- (\S+) `([^`]+)` (resolved|mute|not-urgent)(?:\s+(?:
 OOO = re.compile(r"\b(OOO|out of (the )?office|PTO|vacation)\b", re.IGNORECASE)
 # What the daily update reads elsewhere or skips: notifications, invites, on-call notices.
 AUTOMATED = re.compile(r"github\.com|atlassian|jira|confluence|slack\.com|pagerduty|opsgenie|no-?reply|notifications?@|mailer-daemon", re.IGNORECASE)
-WANTED_AUTOMATED = re.compile(r"greenhouse", re.IGNORECASE)  # scorecards and other asks come only by mail
+WANTED_AUTOMATED = re.compile(r"greenhouse", re.IGNORECASE)  # its scorecards come only by mail
 INVITE = re.compile(r"^(updated )?(invitation|accepted|declined|tentatively accepted|canceled|cancelled)( event)?:", re.IGNORECASE)
 FAILED_CHECK = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
 SKIP_RSVP = {"pending", "declined", "needs_action", "needs-action"}
@@ -354,8 +354,6 @@ def follow_through(run: Run, repo: str, number: int, url: str, title: str, merge
     previous = run.previous.get(key)
     if previous and previous.get("state") != "open":
         return
-    if merged_at and run.now - merged_at > timedelta(days=FOLLOW_DAYS):
-        return
     view = pr_view(run, url, "body,mergeCommit,mergedAt,baseRefName")
     merged_at = merged_at or parse(view.get("mergedAt"))
     sha = (view.get("mergeCommit") or {}).get("oid") or ""
@@ -429,11 +427,18 @@ def collect_github(run: Run) -> None:
         })
         if merged_pr:
             follow_through(run, repo, number, url, title, moment)
-    for key, item in run.open_previous("deploy").items():
-        if not any(u["key"] == key for u in run.updates):
-            facts = item.get("facts", {})
-            title = item.get("title", "").removeprefix("Follow-through: ")
-            follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
+    # Open follow-throughs, least recently read first, up to MAX_FOLLOWS a run.
+    read_now = {u["key"] for u in run.updates}
+    pending = sorted(((k, i) for k, i in run.open_previous("deploy").items() if k not in read_now),
+                     key=lambda kv: kv[1].get("facts", {}).get("checked") or "")
+    for key, item in pending[:MAX_FOLLOWS]:
+        facts = item.get("facts", {})
+        title = item.get("title", "").removeprefix("Follow-through: ")
+        follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
+    if len(pending) > MAX_FOLLOWS:
+        # Only re-reads are short, so everything new was read and `through` stays at the run's end.
+        run.sources["github"] = {"state": "incomplete", "error": f"{len(pending) - MAX_FOLLOWS} merged PRs' deployments weren't "
+                                 "re-read this run; they stay as last read"}
 
     # Action items waiting on a PR: each PR's state. Without a whole read of the action
     # items, their blocker evidence stays as it was.
@@ -506,15 +511,14 @@ def collect_slack(run: Run) -> None:
             cut = last
             notes.append(f"more than {MAX_SEARCH_PAGES} pages of mentions; those after {eastern(datetime.fromtimestamp(last, timezone.utc))} are read next run")
 
-    cutoff = run.now - timedelta(days=RECHECK_DAYS)
     known = {}
     for key, item in run.open_previous("slack").items():
         facts = item.get("facts", {})
-        if key not in asks and (parse(facts.get("asked_at")) or run.now) > cutoff:
-            known[key] = {"ts": facts.get("ask_ts") or "0", "root": facts.get("root"), "channel": facts.get("channel"),
+        if key not in asks:
+            known[key] = {"ts": facts.get("mention_ts") or "0", "root": facts.get("root"), "channel": facts.get("channel"),
                           "direct": facts.get("direct", False), "where": facts.get("where"), "from": facts.get("from"),
                           "permalink": item.get("url"), "text": facts.get("text"), "checked": facts.get("checked") or ""}
-    # New asks oldest first, so the ones left over are the newest and the next run starts at them.
+    # New mentions oldest first, so the ones left over are the newest and the next run starts at them.
     fresh = sorted(asks.items(), key=lambda kv: kv[1]["first"])
     read = fresh[: MAX_THREADS - min(len(known), RECHECK_RESERVE)]
     if len(read) < len(fresh):
@@ -522,10 +526,10 @@ def collect_slack(run: Run) -> None:
         start = min(ask["first"] for _, ask in left)
         cut = min(cut, start) if cut else start
         notes.append(f"read {len(read)} of {len(fresh)} new mention threads; the rest, from {eastern(datetime.fromtimestamp(start, timezone.utc))}, are read next run")
-    # Open asks least recently checked first, so each is re-checked in turn.
+    # Open mentions least recently checked first, so each is re-checked in turn, however old.
     rechecks = sorted(known.items(), key=lambda kv: kv[1]["checked"])[: MAX_THREADS - len(read)]
     if len(rechecks) < len(known):
-        notes.append(f"{len(known) - len(rechecks)} open asks weren't re-checked this run; they stay as last read")
+        notes.append(f"{len(known) - len(rechecks)} open mentions weren't re-checked this run; they stay as last read")
     if notes:
         run.sources["slack"] = {"state": "incomplete", "error": "; ".join(notes)}
         if cut:
@@ -533,14 +537,14 @@ def collect_slack(run: Run) -> None:
 
     for key, ask in read + rechecks:
         previous = run.previous.get(key, {}).get("facts", {})
-        latest = max(float(ask["ts"]), float(previous.get("ask_ts") or 0))
+        latest = max(float(ask["ts"]), float(previous.get("mention_ts") or 0))
         messages = slack_thread(ask["channel"], ask["root"], ask["direct"], ask["ts"])
         replies = [m for m in messages if m.get("user") == me and SLACK_TS.match(str(m.get("ts"))) and float(m["ts"]) > latest]
-        asked_at = datetime.fromtimestamp(latest, timezone.utc)
+        mentioned_at = datetime.fromtimestamp(latest, timezone.utc)
         update = {
-            "key": key, "kind": "slack", "title": f"Slack ask from {ask['from']} in {ask['where']}",
-            "url": ask["permalink"], "state": "open", "activity": iso(asked_at),
-            "facts": {"channel": ask["channel"], "root": ask["root"], "ask_ts": f"{latest:.6f}", "asked_at": iso(asked_at),
+            "key": key, "kind": "slack", "title": f"Slack mention from {ask['from']} in {ask['where']}",
+            "url": ask["permalink"], "state": "open", "activity": iso(mentioned_at),
+            "facts": {"channel": ask["channel"], "root": ask["root"], "mention_ts": f"{latest:.6f}", "mentioned_at": iso(mentioned_at),
                       "direct": ask["direct"], "where": ask["where"], "from": ask["from"], "text": ask["text"],
                       "checked": iso(run.now)},
         }
@@ -819,7 +823,7 @@ def line_for(item: dict) -> str:
 
 
 def last_read(item: dict, now: datetime, what: str) -> str:
-    """When an item past its read window was last read; nothing after that is known."""
+    """When an item not re-read this run was last read; nothing after that is known."""
     checked = parse(item.get("facts", {}).get("checked"))
     return f"; {what} last read {eastern(checked)}" if checked and checked < now else ""
 
@@ -856,9 +860,9 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         if lines:
             out.extend(["", f"## {title}", "", *lines])
 
-    # An ask an action item already tracks is covered by that item, not listed twice.
+    # A thread an action item already tracks is covered by that item, not listed twice.
     asks = sorted((i for i in by_kind("slack", "mail") if not i.get("tracked_by")), key=lambda i: i.get("activity") or "")
-    section("Asks with no reply from Eli seen", [
+    section("Mentions and mail with no reply from Eli seen", [
         f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" + (f': "{i["facts"]["text"]}"' if i.get("facts", {}).get("text") else "")
         + (f" ({i['correction']['superseded']})" if (i.get("correction") or {}).get("superseded") else "")
         + last_read(i, run.now, "replies")

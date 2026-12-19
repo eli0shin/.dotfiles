@@ -27,9 +27,9 @@ Coverage is evidence only up to its `covers through` time, and a gap's source on
 
 ## Daily evidence
 
-The `daily-evidence` collector keeps the daily update's sources current all day: action items, Slack asks and whether Eli answered them, his open and merged PRs and their deploys, today's calendar and OOO, mail asks, and reminders due. It runs no model. Everything it records is under `daily-evidence/` in the Workbench:
+The `daily-evidence` collector keeps the daily update's sources current all day: action items, Slack mentions and whether Eli replied, his open and merged PRs and their deploys, today's calendar and OOO, mail and whether he replied, and reminders due. It runs no model. Everything it records is under `daily-evidence/` in the Workbench:
 
-- `YYYY-MM-DD.md`: the day's evidence. Its frontmatter gives coverage and the state of each source. Then come any gaps, asks with no reply from Eli seen, today's calendar, open PRs, merged-PR follow-through, waiting items, what closed today, and a timestamped list of the day's changes. An item past its read window (a Slack ask a week after its latest mention, a merged PR's deploys three days after the merge) stays as last read and says when that was.
+- `YYYY-MM-DD.md`: the day's evidence. Its frontmatter gives coverage and the state of each source. Then come any gaps, mentions and mail with no reply from Eli seen, today's calendar, open PRs, merged-PR follow-through, waiting items, what closed today, and a timestamped list of the day's changes. Open mentions and merged PRs' deploys are re-read in turn, a bounded number a run, until a reply or a production deploy closes them; one not re-read this run says when it was last read.
 - `ledger.json`: every item by key (`slack:<channel>:<thread>`, `pr:<owner/name>#<n>`, `deploy:…`, `mail:…`, `event:…`, `ooo:…`, `reminder:…`, `action:<id>`), with its evidence, facts, `first_seen` and `updated`, plus each source's coverage and the last three days of changes.
 - `corrections.md`: Eli's corrections, which the collector reads and never writes.
 

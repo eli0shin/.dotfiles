@@ -199,8 +199,8 @@ class DailyEvidenceTests(Harness):
         self.assertIn("Covers-From: 2026-12-11T15:30:00Z\nCovers-Through: 2026-12-18T15:30:00Z\n", digest)
         self.assertIn("Sources: action items ok, github ok, slack ok, mail ok, calendar ok, reminders ok", digest)
         self.assertIn("nothing here has been sent anywhere", digest)
-        self.assertIn('**Slack ask from alex in #widgets**', self.section("Asks with no reply from Eli seen"))
-        self.assertIn('"<@U0ELI0001> can you review the widget schema?"', self.section("Asks with no reply from Eli seen"))
+        self.assertIn('**Slack mention from alex in #widgets**', self.section("Mentions and mail with no reply from Eli seen"))
+        self.assertIn('"<@U0ELI0001> can you review the widget schema?"', self.section("Mentions and mail with no reply from Eli seen"))
         calendar = self.section("Today's calendar")
         self.assertIn("10:00 AM – 10:15 AM **Standup**", calendar)
         self.assertIn("2:00 PM – 3:00 PM **Design review**", calendar)
@@ -240,7 +240,7 @@ class DailyEvidenceTests(Harness):
         self.assertIn("changed", result.stdout)
         self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [(f"slack:{THREAD}", "replied")])
         self.assertEqual(self.item(f"slack:{THREAD}")["resolution"], "Eli replied Dec 18 10:40 AM")
-        self.assertNotIn("widget schema", self.section("Asks with no reply from Eli seen"))
+        self.assertNotIn("widget schema", self.section("Mentions and mail with no reply from Eli seen"))
         self.assertIn("Eli replied Dec 18 10:40 AM", self.section("Closed today"))
         self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
 
@@ -266,7 +266,7 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(sorted(slack), sorted([f"slack:{TRACKED_THREAD}", f"slack:{THREAD}"]))
         self.assertEqual(slack[f"slack:{THREAD}"]["facts"]["text"], "<@U0ELI0001> bump")
         self.assertEqual(slack[f"slack:{TRACKED_THREAD}"]["tracked_by"], "001")
-        self.assertNotIn("guide?", self.section("Asks with no reply from Eli seen"))
+        self.assertNotIn("guide?", self.section("Mentions and mail with no reply from Eli seen"))
         self.assertIn(("new", "already tracked by action item 001"),
                       [(e["change"], e["detail"]) for e in self.ledger()["events"] if e["key"] == f"slack:{TRACKED_THREAD}"])
         self.assertEqual(sum(e["key"] == f"slack:{THREAD}" for e in self.ledger()["events"]), 1)
@@ -538,7 +538,7 @@ class DailyEvidenceTests(Harness):
         source = self.ledger()["sources"]["slack"]
         self.assertEqual(source["through"], "2026-12-18T16:00:00Z")  # every mention read; only re-checks were short
         self.assertNotIn("new mention threads", source["error"])
-        self.assertIn("5 open asks weren't re-checked", source["error"])
+        self.assertIn("5 open mentions weren't re-checked", source["error"])
         self.assertEqual(source["since"], "2026-12-18T15:30:00Z")  # short since the first short run
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.ledger()["sources"]["slack"]["state"], "incomplete")  # 45 open asks, 40 a run
@@ -564,7 +564,7 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:30:00Z")
         error = self.ledger()["sources"]["slack"]["error"]
         self.assertIn("read 30 of 35 new mention threads", error)  # 10 of 40 kept for re-checks
-        self.assertIn("30 open asks weren't re-checked this run; they stay as last read", error)
+        self.assertIn("30 open mentions weren't re-checked this run; they stay as last read", error)
         checked = [v["facts"]["checked"] for k, v in self.ledger()["items"].items() if k.startswith("slack:")]
         self.assertEqual(checked.count("2026-12-18T16:30:00Z"), 40)
         self.refresh("2026-12-18T17:00:00Z")
@@ -575,27 +575,59 @@ class DailyEvidenceTests(Harness):
         self.assertEqual([k for k, v in items.items() if v["facts"]["checked"] < "2026-12-18T17:00:00Z"], [])
         self.assertIn("weren't re-checked", self.ledger()["sources"]["slack"]["error"])  # 75 open asks stay incomplete
 
-    def test_items_past_their_read_window_stay_open_with_their_last_read(self):
+    def merge(self, number):
+        url = f"https://github.com/example-org/widgets/pull/{number}"
+        self.fixtures["merged"].append({"number": number, "title": f"Change {number}", "url": url,
+                                        "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"})
+        self.fixtures["views"][url] = {"body": "", "mergeCommit": {"oid": f"{number:040x}"}, "mergedAt": "2026-12-18T15:50:00Z",
+                                       "baseRefName": "main"}
+
+    def test_an_old_open_mention_and_follow_through_are_still_read_and_close_on_a_later_reply_and_deploy(self):
         self.refresh("2026-12-18T15:30:00Z")
-        self.fixtures["open"] = []
-        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
-                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
-        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        self.fixtures["open"], self.fixtures["merged"] = [], []
+        self.merge(12)
         self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(self.item("deploy:example-org/widgets#12")["phase"], "no deployments recorded")
-        # Days later, past both read windows: nothing is dropped or closed for its age.
-        self.fixtures["merged"] = []
+        # Ten days on, with no new search hits: both are still re-read, and nothing closes for its age.
+        self.fixtures["merged"], self.fixtures["mentions"] = [], []
         calls = len(self.calls())
-        self.refresh("2026-12-26T16:00:00Z")
-        self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
-        self.assertEqual(self.item("deploy:example-org/widgets#12")["state"], "open")
-        self.assertEqual(self.events_at("2026-12-26T16:00:00Z"), [])
+        self.refresh("2026-12-28T16:00:00Z")
         new_calls = self.calls()[calls:]
-        self.assertFalse(any(c[:3] == ["slackcli", "conversations", "read"] for c in new_calls))  # not re-read
-        self.assertFalse(any(c[:2] == ["gh", "api"] for c in new_calls))
-        self.assertIn("replies last read Dec 18 11:00 AM", self.section("Asks with no reply from Eli seen", day="2026-12-26"))
-        self.assertIn("no deployments recorded; deployments last read Dec 18 11:00 AM",
-                      self.section("Merged PR follow-through", day="2026-12-26"))
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"], new_calls)
+        self.assertTrue(any(c[:2] == ["gh", "api"] and "deployments?sha=" in c[2] for c in new_calls))
+        self.assertEqual((self.item(f"slack:{THREAD}")["state"], self.item("deploy:example-org/widgets#12")["state"]), ("open", "open"))
+        self.assertEqual(self.events_at("2026-12-28T16:00:00Z"), [])
+        # A reply and a production deploy, later still.
+        self.fixtures["threads"][THREAD].append({"ts": "1798473600.000100", "user": "U0ELI0001", "text": "finally done"})
+        sha = f"{12:040x}"
+        self.fixtures["api"] = {
+            f"repos/example-org/widgets/deployments?sha={sha}&per_page=30": [
+                {"id": 9, "sha": sha, "ref": "main", "environment": "production", "created_at": "2026-12-29T15:00:00Z"}],
+            "repos/example-org/widgets/deployments/9/statuses?per_page=1": [{"state": "success"}],
+        }
+        self.refresh("2026-12-29T16:00:00Z")
+        self.assertEqual(sorted(e for e in self.events_at("2026-12-29T16:00:00Z") if e[0].startswith(("slack:", "deploy:"))),
+                         [("deploy:example-org/widgets#12", "resolved"), (f"slack:{THREAD}", "replied")])
+        self.assertEqual(self.item("deploy:example-org/widgets#12")["resolution"], "reached production")
+
+    def test_follow_throughs_beyond_a_runs_bound_are_read_in_turn_and_say_when_they_were_last_read(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["open"], self.fixtures["merged"] = [], []
+        for number in range(40, 52):
+            self.merge(number)
+        self.refresh("2026-12-18T16:00:00Z")  # new merges are all read
+        self.assertEqual(self.ledger()["sources"]["github"]["state"], "ok")
+        self.fixtures["merged"] = []
+        self.refresh("2026-12-18T16:30:00Z")
+        source = self.ledger()["sources"]["github"]
+        self.assertEqual(source["state"], "incomplete")
+        self.assertEqual(source["through"], "2026-12-18T16:30:00Z")  # only re-reads were short
+        self.assertIn("2 merged PRs' deployments weren't re-read this run; they stay as last read", source["error"])
+        follow = self.section("Merged PR follow-through")
+        self.assertEqual(follow.count("deployments last read Dec 18 11:00 AM"), 2)
+        self.refresh("2026-12-18T17:00:00Z")
+        checked = [i["facts"]["checked"] for k, i in self.ledger()["items"].items() if k.startswith("deploy:")]
+        self.assertEqual(sorted(checked)[0], "2026-12-18T16:30:00Z")  # the two left over were read first
 
     def test_no_readable_source_lands_nothing(self):
         self.fixtures["fail"] = {"gh": "gh: HTTP 401", "slackcli": "invalid_auth", "apple": "no Full Disk Access"}
@@ -619,7 +651,7 @@ class DailyEvidenceTests(Harness):
         self.assertEqual((self.workbench / NAME / "corrections.md").read_text(), text)
         self.assertEqual(self.item(f"slack:{THREAD}")["state"], "resolved")
         self.assertEqual(self.item(f"slack:{THREAD}")["evidence"]["state"], "open")
-        self.assertNotIn("widget schema", self.section("Asks with no reply from Eli seen"))
+        self.assertNotIn("widget schema", self.section("Mentions and mail with no reply from Eli seen"))
         # not-urgent changes no fact; it is Eli's word, kept beside the item.
         self.assertEqual(self.item("pr:example-org/widgets#12")["correction"]["verb"], "not-urgent")
         self.assertIn("Eli: not urgent (known flake)", self.section("Open PRs"))
@@ -630,7 +662,7 @@ class DailyEvidenceTests(Harness):
                                       "permalink": "https://example.slack.com/archives/C0SYNTH01/p1797610200000600?thread_ts=1797606000.000100"}]
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [(f"slack:{THREAD}", "reopened")])
-        self.assertIn("new activity Dec 18 11:10 AM, after the correction", self.section("Asks with no reply from Eli seen"))
+        self.assertIn("new activity Dec 18 11:10 AM, after the correction", self.section("Mentions and mail with no reply from Eli seen"))
         self.assertEqual((self.workbench / NAME / "corrections.md").read_text(), text)
 
     def test_a_muted_item_stays_out_entirely(self):
