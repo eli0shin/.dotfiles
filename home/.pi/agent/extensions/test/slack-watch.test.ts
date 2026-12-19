@@ -177,6 +177,9 @@ test("a thread watch delivers new replies once, skipping your own", async (t) =>
   assert.match(delivery.content, /New messages in thread 1793225566\.021329 in C0B7X5NRH08 \(Sparky FCC-1303\)/);
   assert.match(delivery.content, /\[1793225666\.545569\] Sparky:\nBefore I write the spec…/);
   assert.doesNotMatch(delivery.content, /mine/);
+  // A watch wakes the session; it never offers or authorizes a reply.
+  assert.match(delivery.content, /Watching grants no authority to post here, not even a thanks\./);
+  assert.doesNotMatch(delivery.content, /messages send/);
   assert.deepEqual(delivery.options, { triggerTurn: true });
 
   await harness.tick();

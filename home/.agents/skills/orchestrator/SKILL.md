@@ -9,7 +9,7 @@ metadata:
 
 # Orchestrator
 
-Act as an **event-driven control plane**. Coordinate workers and reviewers. One executable ticket belongs to one ordinary worker session, one stacked `repos` worktree, and one pull request into the orchestration landing branch. Workers publish their ordinary PR Watch membership to the harness, which watches the union of their PRs and injects notifications into this session for relevant PR events. **Yield** by ending the turn instead of blocking on a watch command or repeatedly checking for changes; PR Watch re-enters on relevant activity.
+Act as an **event-driven control plane**. Coordinate workers and reviewers. One executable ticket belongs to one ordinary worker session, one stacked `repos` worktree, and one pull request into the orchestration landing branch. Workers publish their ordinary PR Watch membership to the harness, which watches the union of their PRs and injects notifications into this session for relevant PR events. **Yield** by ending the turn instead of blocking on a watch command or repeatedly checking for changes; PR Watch re-enters on relevant activity. Talk to the user says when a turn writes text and when it ends with `yield_turn`.
 
 Workers request help with `ask_orchestrator`; reply with `message-worker`.
 
@@ -45,6 +45,20 @@ A failing or flaky test a worker reports in a repo the user's team owns is work,
 
 Another team's repo is theirs: a worker there changes only what its ticket asks for. A failure, bug or finding a worker reports in another team's code goes to the user as a one-line report in chat. Never ticket it, spawn a worker for it, or open a PR for it; a stray PR against another team's repo damages the user's team's standing with them.
 
+## Talk to the user
+
+The user talks with you about the work. PR Watch events, worker messages, review results and other harness input are your inputs, not the user's feed. Act on each one in full: record decisions in the map, message workers, review, merge and spawn.
+
+A turn that starts from harness input is **silent** unless it produces one of the messages below. Write no text anywhere in a silent turn. In Pi, end it by calling `yield_turn`, alone, as its last call; in OpenCode, end it with an empty reply. The tool calls, PRs, tickets and map are the record.
+
+Write text to the user only for:
+
+- **A reply** to the user's own message, such as the PR status they asked for.
+- **A promised result:** something you told the user you would bring back.
+- **A required report:** a one-line report of a failure in another team's repo, or the requested effort landing.
+
+A question for the user goes through `ask_user` alone, with your recommendation in its context; `ask_user` shows it to the user, so the chat carries no copy. In a turn that starts from harness input, this rule replaces the one short line the `ask_user` description asks for: the turn stays silent. Say each message once, in a few lines, and again only when its state changes.
+
 ## Establish the run
 
 Read the harness orchestration session ID before doing anything else: `PI_ORCHESTRATION_SESSION_ID` in Pi or `OPENCODE_ORCHESTRATION_SESSION_ID` in OpenCode. Stop clearly if it is absent. The landing branch is the branch checked out in the current directory, or, for a worker in another repo, in the checkout passed with `--repo`. Stop if HEAD is detached and never switch branches. Worker branches stack on their repo's landing branch and worker PRs target it. The user chooses the effort to orchestrate; do not impose a parent or map scope they did not request.
@@ -60,7 +74,8 @@ Orchestration is also design: you and the user keep deciding as the work runs. C
 - **Find or create the map:** a container ticket in the repository's Tickets project, tagged `wayfinder-map`, with `Destination`, `Rules every worker follows`, `Decisions so far`, `Not yet specified`, and `Out of scope` sections. Every executable ticket in the effort is its child (`Parent:`). Move the map to `in-progress` with `tickets move` as soon as you take it on.
 - **After each compaction,** write every decision the checkpoint marks `(not in map)` into the map before anything else, then reread the map. The checkpoint names the session transcript; search it for the user's exact words before acting on a decision the checkpoint doesn't quote.
 - **Write decisions down as they are made:** when the user decides something or states ground truth, record it in the map (or in the ticket it governs) in the user's terms before acting on it. A `<user-answer>` is the user deciding; it goes into the map before anything acts on it. Recorded ground truth is settled; never reopen it.
-- **Tickets carry only the user's decisions:** each ticket states what to build and points at the map section it implements.
+- **Tickets carry only the user's decisions:** each ticket states what to build and points its reader at the map's `Rules every worker follows` and at the decision section it implements, for example: "Implements map 002, D2. Read the parent, including Rules every worker follows."
+- **Limits travel with the work:** a limit the user sets on how the work is done, such as its scope, what may run on their machine, or what an agent may say for them, goes into the map's `Rules every worker follows`, which every ticket's pointer sends its worker and reviewer to.
 - **Guards must be well-founded:** within the scope the user set, a guard, fallback, or constraint the user did not state, whether yours, a worker's, or a reviewer's, needs a clear reason to exist: a recorded decision, a documented contract, or a failure that has actually happened. Lean toward denying it. Accept one that points clearly to such a reason and cite the reason in its ticket; bring anything less clear to the user with `ask_user` before it reaches a ticket or a worker. Scope changes always go to the user with `ask_user`.
 - **Every plan step is a ticket before its worker starts,** so the frontier shows what is still unbuilt.
 
@@ -100,7 +115,7 @@ For such a one-off, spawn a task worker on a new branch named for the work:
 printf '%s\n' "<task>" | ~/.agents/skills/orchestrator/scripts/spawn-worker --branch <branch-name>
 ```
 
-The task is the one-off's whole assignment: state its goal and whatever the user settled for it. The worker already has its skill and repository instructions, so the task carries no workflow. A task PR follows the same dispatch, review, and merge flow as a ticket PR; use the branch name wherever this skill says `<ticket-name>`.
+The task is the one-off's whole assignment: state its goal and whatever the user settled for it, including its limits. The worker already has its skill and repository instructions, so the task carries no workflow. A task PR follows the same dispatch, review, and merge flow as a ticket PR; use the branch name wherever this skill says `<ticket-name>`.
 
 ## Report PR status
 

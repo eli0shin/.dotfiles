@@ -621,7 +621,7 @@ function createHarness(options: {
       assert.ok(command, `/${name} must be registered`);
       await withFakeTimer(() => command.handler(args, ctx));
     },
-    async callTool(name: "watch_pr" | "unwatch_pr" | "orchestrate" | "stop_orchestrating" | "ask_orchestrator", value?: string, context?: string) {
+    async callTool(name: "watch_pr" | "unwatch_pr" | "orchestrate" | "stop_orchestrating" | "yield_turn" | "ask_orchestrator", value?: string, context?: string) {
       const tool = tools.get(name);
       assert.ok(tool, `${name} must be registered`);
       const params = name === "ask_orchestrator" ? { request: value, context } : value === undefined ? {} : { pr: value };
@@ -2813,6 +2813,30 @@ test("only the coordination tools that fit the session role are declared to the 
     // Tree navigation restores an older loadout; the role decides again.
     parent.handlers.get("session_tree")?.({}, undefined);
     assert.deepEqual(roleTools(parent), ["stop_orchestrating"]);
+  });
+});
+
+test("yield_turn ends an orchestrator turn with no follow-up response, and only orchestrators have it", async () => {
+  const original = process.env.PI_ORCHESTRATION_SESSION_ID;
+  delete process.env.PI_ORCHESTRATION_SESSION_ID;
+  const ordinary = createHarness();
+  try {
+    await ordinary.startSession();
+    assert.equal(ordinary.activeTools().includes("yield_turn"), false);
+    await assert.rejects(ordinary.callTool("yield_turn"), /not an orchestrator/);
+  } finally {
+    await ordinary.shutdown();
+    if (original === undefined) delete process.env.PI_ORCHESTRATION_SESSION_ID;
+    else process.env.PI_ORCHESTRATION_SESSION_ID = original;
+  }
+  await withWorker(async (worker) => {
+    assert.equal(worker.activeTools().includes("yield_turn"), false);
+  });
+  await withOrchestrator(async (parent) => {
+    assert.equal(parent.activeTools().includes("yield_turn"), true);
+    // Pi skips the model call that would follow, so the turn ends without reply text.
+    const result = await parent.callTool("yield_turn");
+    assert.equal(result.terminate, true);
   });
 });
 
