@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""Workbench background intelligence: collectors that refresh Workbench
+artifacts outside any Pi conversation, on an opt-in schedule or on demand.
+
+  workbench-intel status [<collector>] [--json]   freshness, coverage, latest material result
+  workbench-intel refresh <collector>              run one now and print one line
+  workbench-intel enable <collector> [--every N]   opt in to running it every N minutes
+  workbench-intel disable <collector>              take it off the schedule
+  workbench-intel stop                             take every collector off and remove the schedule
+  workbench-intel collectors                       list the collectors that exist
+  workbench-intel tick                             run the due collectors (the LaunchAgent calls this)
+
+A collector is a directory under collectors/ holding collector.json and an
+executable `run`; COLLECTORS.md is the contract. Runs are serialized by one
+Workbench lock. Private state (schedule, status, run logs and transcripts)
+lives under ${XDG_STATE_HOME:-~/.local/state}/workbench-intel, never in git.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path.home()
+SKILL_DIR = Path(__file__).resolve().parent.parent
+LABEL = "com.elioshinsky.workbench-intel"
+TICK_SECONDS = 300
+KEEP_RUNS = 20
+DEFAULTS = {"every_minutes": 60, "timeout_minutes": 45, "owned_paths": [], "requires": []}
+PATH_DIRS = [
+    str(HOME / ".pi/agent/bin"),
+    str(HOME / ".local/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+]
+
+
+class Fail(Exception):
+    pass
+
+
+# --- paths and time ---------------------------------------------------------
+
+
+def env_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    return Path(value).expanduser() if value else default
+
+
+def state_dir() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    return env_path("WORKBENCH_INTEL_STATE_DIR", Path(xdg) / "workbench-intel" if xdg else HOME / ".local/state/workbench-intel")
+
+
+def workbench_dir() -> Path:
+    return env_path("WORKBENCH_DIR", HOME / "code/workbench")
+
+
+def collectors_dir() -> Path:
+    return env_path("WORKBENCH_INTEL_COLLECTORS_DIR", SKILL_DIR / "collectors")
+
+
+def now() -> datetime:
+    fixed = os.environ.get("WORKBENCH_INTEL_NOW")
+    return parse_time(fixed) if fixed else datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def iso(moment: datetime | None) -> str | None:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if moment else None
+
+
+def parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def ago(moment: datetime | None, reference: datetime) -> str:
+    if not moment:
+        return "never"
+    minutes = int((reference - moment).total_seconds() // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 120:
+        return f"{minutes}m ago"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // 1440}d ago"
+
+
+# --- files ------------------------------------------------------------------
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# --- collectors -------------------------------------------------------------
+
+
+def collector_names() -> list[str]:
+    root = collectors_dir()
+    if not root.is_dir():
+        return []
+    return sorted(p.name for p in root.iterdir() if (p / "collector.json").is_file())
+
+
+def load_collector(name: str) -> dict:
+    directory = collectors_dir() / name
+    spec_path = directory / "collector.json"
+    if not spec_path.is_file():
+        known = ", ".join(collector_names()) or "none"
+        raise Fail(f"unknown collector {name!r} (collectors: {known})")
+    spec = {**DEFAULTS, **json.loads(spec_path.read_text())}
+    spec["name"] = name
+    spec["run"] = directory / "run"
+    return spec
+
+
+def status_path(name: str) -> Path:
+    return state_dir() / "collectors" / name / "status.json"
+
+
+def load_status(name: str) -> dict:
+    return read_json(status_path(name), {"collector": name})
+
+
+def save_status(name: str, status: dict) -> None:
+    write_json(status_path(name), status)
+
+
+def load_schedule() -> dict:
+    return read_json(state_dir() / "schedule.json", {"collectors": {}})
+
+
+def save_schedule(schedule: dict) -> None:
+    write_json(state_dir() / "schedule.json", schedule)
+
+
+# --- workbench git ----------------------------------------------------------
+#
+# A run never edits Eli's Workbench checkout. It works in a private worktree
+# at the checkout's HEAD; the runner commits the collector's owned paths there
+# and lands the commit with `git merge --ff-only`, which keeps every
+# uncommitted edit in the checkout and refuses rather than overwrite one.
+
+
+def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
+    result = subprocess.run(["git", "-C", str(cwd or workbench_dir()), *args], capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise Fail(f"git {' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout
+
+
+def try_git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cwd or workbench_dir()), *args], capture_output=True, text=True)
+
+
+def dirty(paths: list[str], cwd: Path | None = None) -> list[str]:
+    if not paths:
+        return []
+    out = git("status", "--porcelain", "--untracked-files=all", "--", *paths, cwd=cwd)
+    return [line[3:] for line in out.splitlines() if line.strip()]
+
+
+def head(cwd: Path | None = None) -> str:
+    return git("rev-parse", "HEAD", cwd=cwd).strip()
+
+
+def worktree_path(name: str) -> Path:
+    return state_dir() / "collectors" / name / "worktree"
+
+
+def remove_worktree(name: str) -> None:
+    path = worktree_path(name)
+    try_git("worktree", "remove", "--force", str(path))
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)  # our private directory, never Eli's checkout
+    try_git("worktree", "prune")
+
+
+def add_worktree(name: str, commit: str) -> Path:
+    remove_worktree(name)
+    path = worktree_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--detach", "--quiet", str(path), commit)
+    return path
+
+
+def keep_commit(name: str, run_id: str, sha: str) -> str:
+    # A private ref, so a commit that didn't land can't be garbage-collected.
+    ref = f"refs/workbench-intel/{name}/{run_id}"
+    git("update-ref", ref, sha)
+    return ref
+
+
+def save_partial(name: str, paths: list[str], run_dir: Path) -> bool:
+    """Copy a run's uncommitted edits to owned paths from its worktree into its run dir."""
+    tree = worktree_path(name)
+    if not (tree / ".git").exists() or not paths:
+        return False
+    changed = dirty(paths, cwd=tree)
+    if not changed:
+        return False
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "partial.patch").write_text(git("diff", "HEAD", "--", *paths, cwd=tree, check=False))
+    for rel in git("ls-files", "--others", "--exclude-standard", "--", *paths, cwd=tree).splitlines():
+        target = run_dir / "partial-untracked" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tree / rel, target)
+    return True
+
+
+def commit_in(tree: Path, paths: list[str], message: str) -> str | None:
+    if not dirty(paths, cwd=tree):
+        return None
+    for path in paths:
+        if next((tree / path).rglob(".git"), None) is not None:
+            raise Fail(f"{path} holds a .git entry; refusing to commit it")
+    git("add", "-A", "--", *paths, cwd=tree)
+    git("commit", "-q", "-m", message, "--", *paths, cwd=tree)
+    return head(cwd=tree)
+
+
+def land(name: str, run_id: str, sha: str) -> tuple[str, str | None, str]:
+    """Bring a collector commit into the checkout.
+
+    Returns (result, error, sha): `landed`; `waiting` when uncommitted edits in
+    the checkout stand in the way (nothing is touched; retried later); or
+    `conflict` when someone else changed the same files (the commit is kept on
+    a private ref).
+    """
+    tree = worktree_path(name)
+    if not (tree / ".git").exists() or head(cwd=tree) != sha:
+        tree = add_worktree(name, sha)
+    for _ in range(3):
+        target = head()
+        if try_git("merge-base", "--is-ancestor", target, sha).returncode != 0:
+            rebased = try_git("rebase", "--quiet", target, cwd=tree)
+            if rebased.returncode != 0:
+                try_git("rebase", "--abort", cwd=tree)
+                ref = keep_commit(name, run_id, sha)
+                detail = " ".join((rebased.stderr or rebased.stdout).split())[:300]
+                return "conflict", f"couldn't replay the run onto the Workbench's newer commits ({detail}); the run's commit is kept as {ref}", sha
+            sha = head(cwd=tree)
+        merged = try_git("merge", "--ff-only", "--quiet", sha)
+        if merged.returncode == 0:
+            return "landed", None, sha
+        if head() != target:
+            continue  # someone committed between our rebase and merge
+        keep_commit(name, run_id, sha)
+        detail = " ".join(merged.stderr.split())[:300]
+        return "waiting", f"uncommitted Workbench edits stand in the way: {detail}", sha
+    keep_commit(name, run_id, sha)
+    return "waiting", "the Workbench kept moving while landing", sha
+
+
+# --- the Workbench lock -----------------------------------------------------
+
+
+def lock_dir() -> Path:
+    return state_dir() / "workbench.lock"
+
+
+def lock_owner() -> dict | None:
+    owner = read_json(lock_dir() / "owner.json", None)
+    if owner is None and lock_dir().exists():
+        return {}  # being created or left without an owner
+    return owner
+
+
+def holder_alive(record: dict) -> bool:
+    # A PID alone can outlive its process across a reboot, so a record also expires.
+    expires = parse_time(record.get("expires"))
+    return pid_alive(record.get("pid")) and not (expires and now() > expires)
+
+
+def acquire_lock(name: str, run_id: str, expires: datetime) -> bool:
+    root = lock_dir()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            root.mkdir()
+        except FileExistsError:
+            owner = lock_owner() or {}
+            if holder_alive(owner):
+                return False
+            age = time.time() - root.stat().st_mtime if root.exists() else 0
+            if not owner and age < 60:
+                return False
+            shutil.rmtree(root, ignore_errors=True)  # its holder exited without releasing it
+            continue
+        write_json(
+            root / "owner.json",
+            {"pid": os.getpid(), "collector": name, "run_id": run_id, "started": iso(now()), "expires": iso(expires)},
+        )
+        return True
+    return False
+
+
+def release_lock() -> None:
+    owner = lock_owner() or {}
+    if owner.get("pid") == os.getpid():
+        shutil.rmtree(lock_dir(), ignore_errors=True)
+
+
+# --- running a collector ----------------------------------------------------
+
+
+def kill_group(pid: int | None) -> None:
+    if not pid:
+        return
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.time() + wait
+        while time.time() < deadline and pid_alive(pid):
+            time.sleep(0.2)
+
+
+def run_dir_for(name: str, run_id: str) -> Path:
+    return state_dir() / "collectors" / name / "runs" / run_id
+
+
+def boot_time() -> datetime | None:
+    fixed = os.environ.get("WORKBENCH_INTEL_BOOT_TIME")
+    if fixed:
+        return parse_time(fixed)
+    result = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True)
+    found = re.search(r"sec = (\d+)", result.stdout)
+    return datetime.fromtimestamp(int(found.group(1)), timezone.utc) if found else None
+
+
+def recover_interrupted(spec: dict, status: dict) -> None:
+    """A run whose runner died (crash, logout, reboot) is finished as interrupted."""
+    running = status.get("running")
+    if not running or holder_alive(running):
+        return
+    # After a reboot the run's processes are gone and its group ID may belong to
+    # something else; only a run started since boot can still have a live group.
+    booted = boot_time()
+    started = parse_time(running.get("started"))
+    if booted and started and started > booted:
+        kill_group(running.get("child_pid"))
+    run_dir = run_dir_for(spec["name"], running["run_id"])
+    note = "interrupted before it finished"
+    if save_partial(spec["name"], spec["owned_paths"], run_dir):
+        note += f"; its partial edits are saved in {run_dir}"
+    if not status.get("pending"):
+        remove_worktree(spec["name"])
+    record_attempt(spec["name"], status, running, "interrupted", error=note)
+
+
+def record_attempt(name: str, status: dict, running: dict, result: str, error: str | None = None, **extra) -> dict:
+    attempt = {
+        "run_id": running["run_id"],
+        "trigger": running.get("trigger"),
+        "started": running["started"],
+        "finished": iso(now()),
+        "result": result,
+    }
+    if error:
+        attempt["error"] = error
+    attempt.update(extra)
+    status.pop("running", None)
+    status["last_attempt"] = attempt
+    if result in ("material", "quiet"):
+        status["consecutive_failures"] = 0
+    elif result not in ("deferred", "waiting"):
+        status["consecutive_failures"] = status.get("consecutive_failures", 0) + 1
+    if result not in ("deferred", "waiting"):
+        status["last_counted_attempt"] = attempt
+    save_status(name, status)
+    return attempt
+
+
+def prune_runs(name: str) -> None:
+    runs = state_dir() / "collectors" / name / "runs"
+    if not runs.is_dir():
+        return
+    for old in sorted(p for p in runs.iterdir() if p.is_dir())[:-KEEP_RUNS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def pi_model(name: str) -> str | None:
+    return load_schedule()["collectors"].get(name, {}).get("model")
+
+
+def finish_landing(name: str, status: dict, running: dict, pending: dict) -> dict:
+    """Land a committed result; only a landed result counts as coverage."""
+    result, error, sha = land(name, pending["run_id"], pending["sha"])
+    if result == "waiting":
+        status["pending"] = {**pending, "sha": sha, "error": error}
+        return record_attempt(name, status, running, "waiting", error=error)
+    status.pop("pending", None)
+    remove_worktree(name)
+    if result == "conflict":
+        return record_attempt(name, status, running, "conflict", error=error)
+    success = {**pending["success"], "commit": sha, "landed": iso(now())}
+    status["last_success"] = success
+    if success["outcome"] == "material":
+        status["latest_material"] = success
+    extra = {"coverage": success["coverage"]}
+    if pending["run_id"] != running["run_id"]:
+        extra["landed_run"] = pending["run_id"]
+    return record_attempt(name, status, running, success["outcome"], **extra)
+
+
+def run_collector(name: str, trigger: str, wait_for_lock: bool = False) -> dict:
+    spec = load_collector(name)
+    status = load_status(name)
+    started = now()
+    run_id = base = started.strftime("%Y%m%dT%H%M%SZ")
+    suffix = 0
+    while run_dir_for(name, run_id).exists():
+        suffix += 1
+        run_id = f"{base}-{suffix}"
+    running = {"run_id": run_id, "trigger": trigger, "started": iso(started)}
+
+    if not (workbench_dir() / ".git").exists():
+        return record_attempt(name, status, running, "unavailable", error=f"missing {workbench_dir()} (a git checkout)")
+    missing = [p for p in spec["requires"] if try_git("cat-file", "-e", f"HEAD:{p}").returncode != 0]
+    if missing:
+        return record_attempt(name, status, running, "unavailable", error="missing committed " + ", ".join(missing))
+
+    deadline = time.time() + float(os.environ.get("WORKBENCH_INTEL_LOCK_WAIT_SECONDS", 1800))
+    while True:
+        # The lock and run expire relative to when the lock is taken, not when we started waiting.
+        expires = now() + timedelta(minutes=float(spec["timeout_minutes"]) + 15)
+        if acquire_lock(name, run_id, expires):
+            break
+        owner = lock_owner() or {}
+        if owner.get("collector") == name or not wait_for_lock or time.time() > deadline:
+            return {"run_id": run_id, "result": "busy", "holder": owner}
+        time.sleep(5)
+    running.update({"started": iso(now()), "expires": iso(expires)})
+
+    try:
+        recover_interrupted(spec, load_status(name))
+        status = load_status(name)
+        if status.get("pending"):
+            # Land the last result before collecting again from a newer cursor.
+            attempt = finish_landing(name, status, running, status["pending"])
+            if attempt["result"] == "waiting" or trigger == "schedule":
+                return attempt
+            status = load_status(name)
+            running["run_id"] = run_id = f"{run_id}-next"
+        busy = dirty(spec["owned_paths"])
+        if busy:
+            return record_attempt(
+                name, status, running, "deferred",
+                error="uncommitted Workbench edits in " + ", ".join(busy[:5]) + "; collecting resumes once they are committed",
+            )
+        return execute(spec, status, running)
+    finally:
+        release_lock()
+        prune_runs(name)
+
+
+def execute(spec: dict, status: dict, running: dict) -> dict:
+    name = spec["name"]
+    owned = spec["owned_paths"]
+    run_dir = run_dir_for(name, running["run_id"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result_path = run_dir / "result.json"
+    previous = status.get("last_success") or {}
+    base = head()
+    tree = add_worktree(name, base)
+    env = {
+        **os.environ,
+        # The LaunchAgent's PATH is PATH_DIRS; a refresh keeps the caller's PATH first.
+        "PATH": os.pathsep.join([p for p in os.environ.get("PATH", "").split(os.pathsep) if p] + PATH_DIRS),
+        "WORKBENCH_DIR": str(tree),
+        "WORKBENCH_INTEL_CHECKOUT": str(workbench_dir()),
+        "WORKBENCH_INTEL_COLLECTOR": name,
+        "WORKBENCH_INTEL_RUN_DIR": str(run_dir),
+        "WORKBENCH_INTEL_RESULT": str(result_path),
+        "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(tree / p) for p in owned] + [str(run_dir)]),
+        "WORKBENCH_INTEL_PREVIOUS_THROUGH": (previous.get("coverage") or {}).get("through") or "",
+    }
+    env.pop("WORKBENCH_INTEL_MODEL", None)
+    model = pi_model(name)
+    if model:
+        env["WORKBENCH_INTEL_MODEL"] = model
+    for key in ("PI_ORCHESTRATION_SESSION_ID", "PI_PARENT_ORCHESTRATION_SESSION_ID", "HC_TERMINAL_ID"):
+        env.pop(key, None)  # a collector is nobody's worker and lives in no terminal
+
+    with open(run_dir / "output.log", "wb") as out:
+        try:
+            child = subprocess.Popen(
+                [str(spec["run"])],
+                cwd=tree,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as err:
+            remove_worktree(name)
+            return record_attempt(name, status, running, "unavailable", error=f"can't start {spec['run']}: {err}")
+        running.update({"pid": os.getpid(), "child_pid": child.pid})
+        status["running"] = running
+        save_status(name, status)
+        try:
+            code = child.wait(timeout=float(spec["timeout_minutes"]) * 60)
+        except subprocess.TimeoutExpired:
+            kill_group(child.pid)
+            code = None
+
+    def failed(result: str, error: str) -> dict:
+        if save_partial(name, owned, run_dir):
+            error += f"; partial edits saved in {run_dir}"
+        remove_worktree(name)
+        return record_attempt(name, status, running, result, error=error, log=str(run_dir / "output.log"))
+
+    if code is None:
+        return failed("timeout", f"ran past {spec['timeout_minutes']} minutes and was stopped")
+    if code != 0:
+        tail = (run_dir / "output.log").read_text(errors="replace").strip().splitlines()[-3:]
+        return failed("failed", f"exit {code}: " + " | ".join(tail))
+    try:
+        result = json.loads(result_path.read_text())
+        assert result.get("outcome") in ("material", "quiet")
+    except (FileNotFoundError, json.JSONDecodeError, AssertionError):
+        return failed("failed", "finished without a valid result.json")
+
+    success = {
+        "run_id": running["run_id"],
+        "finished": iso(now()),
+        "outcome": result["outcome"],
+        "coverage": result.get("coverage") or {},
+        "summary": result.get("summary"),
+        "artifacts": result.get("artifacts") or [],
+        "sources": result.get("sources") or [],
+    }
+    try:
+        sha = commit_in(tree, owned, result.get("commit_message") or f"{name}: {running['started']}")
+    except Fail as err:
+        return failed("failed", f"couldn't commit the results: {err}")
+    if sha is None:
+        remove_worktree(name)
+        status["last_success"] = {**success, "commit": None}
+        return record_attempt(name, status, running, result["outcome"], coverage=success["coverage"])
+    return finish_landing(name, status, running, {"run_id": running["run_id"], "sha": sha, "success": success})
+
+
+# --- freshness --------------------------------------------------------------
+
+
+def every_minutes(name: str, spec: dict, schedule: dict) -> int:
+    return int(schedule["collectors"].get(name, {}).get("every_minutes") or spec["every_minutes"])
+
+
+def describe(name: str, reference: datetime) -> dict:
+    spec = load_collector(name)
+    schedule = load_schedule()
+    status = load_status(name)
+    every = every_minutes(name, spec, schedule)
+    stale_after = int(spec.get("stale_after_minutes") or every * 2)
+    success = status.get("last_success") or {}
+    attempt = status.get("last_attempt") or {}
+    through = parse_time((success.get("coverage") or {}).get("through")) or parse_time(success.get("finished"))
+    running = status.get("running")
+
+    pending = status.get("pending")
+    if running and holder_alive(running):
+        state = "running"
+    elif pending:
+        state = "waiting"
+    elif not success:
+        state = "unavailable"
+    elif through and reference - through > timedelta(minutes=stale_after):
+        state = "stale"
+    elif attempt.get("result") not in (None, "material", "quiet", "deferred", "waiting"):
+        state = "failing"
+    else:
+        state = "fresh"
+
+    entry = {
+        "collector": name,
+        "description": spec.get("description"),
+        "state": state,
+        "scheduled": name in schedule["collectors"],
+        "every_minutes": every,
+        "covers_through": iso(through),
+        "last_success": success or None,
+        "last_attempt": attempt or None,
+        "latest_material": status.get("latest_material"),
+        "consecutive_failures": status.get("consecutive_failures", 0),
+    }
+    if running:
+        entry["running"] = running
+    if pending:
+        entry["pending"] = {k: pending.get(k) for k in ("run_id", "sha", "error")}
+    return entry
+
+
+def status_line(entry: dict, reference: datetime) -> str:
+    name = entry["collector"]
+    through = parse_time(entry["covers_through"])
+    parts = [f"{name}: {entry['state']}"]
+    if through:
+        parts.append(f"covers through {entry['covers_through']} ({ago(through, reference)})")
+    else:
+        parts.append("no coverage yet")
+    attempt = entry.get("last_attempt") or {}
+    if attempt and attempt.get("result") not in ("material", "quiet", "waiting"):
+        parts.append(f"last attempt {attempt.get('result')} {ago(parse_time(attempt.get('finished')), reference)}: {attempt.get('error', '')}".rstrip(": "))
+    pending = entry.get("pending")
+    if pending:
+        parts.append(f"run {pending['run_id']} finished but hasn't landed in the Workbench: {pending['error']}")
+    if entry["state"] in ("stale", "failing", "unavailable", "waiting"):
+        parts.append("nothing after that is known, which is not the same as nothing happening")
+    material = entry.get("latest_material")
+    if material:
+        artifacts = ", ".join(material.get("artifacts") or []) or "no artifact"
+        parts.append(f"latest material: {material.get('summary') or artifacts} [{artifacts}] ({ago(parse_time(material.get('finished')), reference)})")
+    parts.append(f"scheduled every {entry['every_minutes']}m" if entry["scheduled"] else "not scheduled")
+    return "; ".join(parts)
+
+
+# --- the LaunchAgent --------------------------------------------------------
+
+
+def launch_agents_dir() -> Path:
+    return env_path("WORKBENCH_INTEL_LAUNCH_AGENTS_DIR", HOME / "Library/LaunchAgents")
+
+
+def plist_path() -> Path:
+    return launch_agents_dir() / f"{LABEL}.plist"
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([os.environ.get("WORKBENCH_INTEL_LAUNCHCTL", "launchctl"), *args], capture_output=True, text=True)
+
+
+def program_path() -> str:
+    stable = HOME / ".agents/skills/workbench-intel/scripts/workbench-intel"
+    return os.environ.get("WORKBENCH_INTEL_PROGRAM") or str(stable if stable.exists() else Path(__file__).absolute())
+
+
+def install_schedule() -> None:
+    logs = HOME / "Library/Logs/dotfiles"
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": [program_path(), "tick"],
+        "StartInterval": TICK_SECONDS,
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "Nice": 10,
+        "EnvironmentVariables": {"PATH": os.pathsep.join(PATH_DIRS)},
+        "StandardOutPath": str(logs / "workbench-intel.log"),
+        "StandardErrorPath": str(logs / "workbench-intel.err.log"),
+    }
+    for key in ("WORKBENCH_DIR", "WORKBENCH_INTEL_STATE_DIR", "WORKBENCH_INTEL_COLLECTORS_DIR"):
+        if os.environ.get(key):
+            plist["EnvironmentVariables"][key] = os.environ[key]
+    path = plist_path()
+    data = plistlib.dumps(plist, sort_keys=False)
+    if path.exists() and path.read_bytes() == data:
+        if launchctl("print", f"gui/{os.getuid()}/{LABEL}").returncode == 0:
+            return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+    result = launchctl("bootstrap", f"gui/{os.getuid()}", str(path))
+    if result.returncode != 0:
+        raise Fail(f"launchctl bootstrap {path}: {result.stderr.strip()}")
+
+
+def remove_schedule() -> bool:
+    path = plist_path()
+    launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+    if path.exists():
+        path.unlink()
+        return True
+    return False
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def cmd_status(args) -> int:
+    reference = now()
+    names = [args.collector] if args.collector else collector_names()
+    entries = [describe(name, reference) for name in names]
+    if args.json:
+        print(json.dumps({"now": iso(reference), "schedule_installed": plist_path().exists(), "collectors": entries}, indent=2))
+    else:
+        for entry in entries:
+            print(status_line(entry, reference))
+    return 0
+
+
+def summarize(name: str, attempt: dict) -> str:
+    result = attempt.get("result")
+    if result == "busy":
+        holder = attempt.get("holder") or {}
+        return f"{name}: already running ({holder.get('collector', 'another collector')} run {holder.get('run_id', '?')})"
+    coverage = attempt.get("coverage") or {}
+    if result in ("material", "quiet"):
+        line = f"{name}: {result}, covers {coverage.get('from', '?')} – {coverage.get('through', '?')}"
+        if result == "material":
+            material = load_status(name).get("latest_material") or {}
+            line += f"; {', '.join(material.get('artifacts') or [])}"
+        return line
+    return f"{name}: {result}: {attempt.get('error', '')}".rstrip(": ")
+
+
+def cmd_refresh(args) -> int:
+    attempt = run_collector(args.collector, "refresh", wait_for_lock=True)
+    print(summarize(args.collector, attempt))
+    return 0 if attempt.get("result") in ("material", "quiet", "busy", "deferred", "waiting") else 1
+
+
+def cmd_enable(args) -> int:
+    spec = load_collector(args.collector)
+    schedule = load_schedule()
+    entry = schedule["collectors"].get(args.collector, {})
+    entry["every_minutes"] = int(args.every or entry.get("every_minutes") or spec["every_minutes"])
+    if entry["every_minutes"] < 5:
+        raise Fail("collectors run at most every 5 minutes")
+    if args.model:
+        entry["model"] = args.model
+    entry.setdefault("enabled_at", iso(now()))
+    schedule["collectors"][args.collector] = entry
+    save_schedule(schedule)
+    install_schedule()
+    print(f"{args.collector}: scheduled every {entry['every_minutes']}m")
+    return 0
+
+
+def cmd_disable(args) -> int:
+    schedule = load_schedule()
+    was = schedule["collectors"].pop(args.collector, None)
+    save_schedule(schedule)
+    if not schedule["collectors"]:
+        remove_schedule()
+    print(f"{args.collector}: {'taken off the schedule' if was else 'was not scheduled'}")
+    return 0
+
+
+def cmd_stop(_args) -> int:
+    schedule = load_schedule()
+    names = sorted(schedule["collectors"])
+    schedule["collectors"] = {}
+    save_schedule(schedule)
+    removed = remove_schedule()
+    if names or removed:
+        print(f"schedule stopped ({', '.join(names) or 'no collectors'})")
+    else:
+        print("no schedule was running")
+    return 0
+
+
+def cmd_collectors(_args) -> int:
+    for name in collector_names():
+        spec = load_collector(name)
+        print(f"{name}: {spec.get('description', '')} (default every {spec['every_minutes']}m)")
+    return 0
+
+
+def cmd_tick(_args) -> int:
+    schedule = load_schedule()
+    reference = now()
+    code = 0
+    for name in sorted(schedule["collectors"]):
+        try:
+            spec = load_collector(name)
+        except Fail as err:
+            print(f"{iso(reference)} {err}", file=sys.stderr)
+            continue
+        last = parse_time((load_status(name).get("last_counted_attempt") or {}).get("started"))
+        if last and reference - last < timedelta(minutes=every_minutes(name, spec, schedule)):
+            continue
+        attempt = run_collector(name, "schedule")
+        if attempt.get("result") not in ("material", "quiet", "busy", "deferred", "waiting"):
+            print(f"{iso(now())} {summarize(name, attempt)}", file=sys.stderr)
+            code = 1
+    return code
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="workbench-intel", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("collector", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("refresh")
+    p.add_argument("collector")
+    p.set_defaults(func=cmd_refresh)
+    p = sub.add_parser("enable")
+    p.add_argument("collector")
+    p.add_argument("--every", type=int, metavar="MINUTES")
+    p.add_argument("--model", help="Pi model for this collector; the Pi default otherwise")
+    p.set_defaults(func=cmd_enable)
+    p = sub.add_parser("disable")
+    p.add_argument("collector")
+    p.set_defaults(func=cmd_disable)
+    sub.add_parser("stop").set_defaults(func=cmd_stop)
+    sub.add_parser("collectors").set_defaults(func=cmd_collectors)
+    sub.add_parser("tick").set_defaults(func=cmd_tick)
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Fail as err:
+        print(f"workbench-intel: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
