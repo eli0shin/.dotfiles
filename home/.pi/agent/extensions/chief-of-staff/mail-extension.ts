@@ -933,8 +933,12 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
           }
           // It reports while its session is not an orchestrator, as at
           // dispatch: one made an orchestrator since writes only on purpose,
-          // and one that stopped orchestrating reports again.
-          const reports = assignment.kind !== "orchestrator" && !copies.some((session) => session.role === "orchestrator");
+          // and one that stopped orchestrating reports again. A role the
+          // roster can't read says neither.
+          const known = copies.filter((session) => session.role !== "unknown");
+          const reports = known.length === 0
+            ? assignment.reports
+            : assignment.kind !== "orchestrator" && !known.some((session) => session.role === "orchestrator");
           if (assignment.reports !== reports) {
             assignment.reports = reports;
             changed = true;

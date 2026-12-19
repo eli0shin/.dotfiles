@@ -779,12 +779,18 @@ test("a session made an orchestrator sends no exit report, even before the Chief
     await chief.tick();
     setCoordinationRole("quick-peer", "orchestrator");
     await peer.tick();
-    // PR Watch's shutdown clears the role before the mail's runs.
+    await peer.run("Spawned a synthetic worker.");
+    await peer.tick();
+    assert.equal(chief.sent.filter((item) => /Report: automatic/.test(item.message.content as string)).length, 0);
+    // PR Watch's shutdown clears the role before the mail's runs, with the
+    // mail's claim still held and no roster check since the promotion.
     setCoordinationRole("quick-peer", undefined);
     setPrWatchHolds("quick-peer", undefined);
     await peer.shutdown();
     await chief.tick();
-    assert.doesNotMatch(chief.sent.map((item) => item.message.content as string).join("\n"), /Report: automatic|exited \(quit\)/);
+    await chief.tick();
+    assert.doesNotMatch(chief.sent.map((item) => item.message.content as string).join("\n"), /Report: automatic|exited \(quit\)|Spawned a synthetic worker/);
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the Chief never saw the promotion");
   } finally {
     await chief.shutdown();
     setChiefRole("chief-promoted-exit", undefined);
@@ -829,6 +835,17 @@ test("an assigned session that stops orchestrating reports its runs again", asyn
     await chief.tick();
     assert.equal(reports(), 1);
     assert.match(lastText(chief), /Report: automatic[\s\S]*It needs a map\./);
+
+    // A role the roster can't read leaves the recorded one: promoted again, then read as unknown.
+    setCoordinationRole("demo-peer", "orchestrator");
+    listing.sessions[0]!.role = "orchestrator";
+    await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Orchestrate it after all.", assignment: "a1" });
+    await deliver();
+    assert.equal((await readAssignment(root, "a1"))?.reports, false);
+    listing.sessions[0]!.role = "unknown";
+    await chief.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.reports, false, "unknown is not evidence it stopped orchestrating");
   } finally {
     await chief.shutdown();
     await peer.shutdown();
