@@ -290,6 +290,23 @@ def record_read(kept: dict | None, value: dict, now: datetime) -> dict:
             "failed": {"since": since, "error": error}}
 
 
+def hands_on(row: dict) -> dict | None:
+    """pi-roster's `hands_on` (ticket 011): Eli is directing this session himself, and it
+    goes back to `from` when he hands it back. Absent or null: no handoff."""
+    value = row.get("hands_on")
+    return value if isinstance(value, dict) else None
+
+
+def handoff_reason(value: dict, destination: str) -> str:
+    since = from_ms(value.get("since_ms"))
+    assignments = [a for a in value.get("assignments") or [] if isinstance(a, str)]
+    reason = f"hands-on since {clock(since)}; hand it back to {destination}{',' if ',' in destination else ''} when you're done"
+    if assignments:
+        reason += f" (assignment{'s' if len(assignments) != 1 else ''} {', '.join(bounded(a, 60) for a in assignments[:3])}" \
+                  + (f" and {len(assignments) - 3} more" if len(assignments) > 3 else "") + ")"
+    return reason
+
+
 def pr_label(url: str) -> str:
     """owner/repo#N: one Workbench reads PRs from every repository."""
     match = PR_URL.match(url)
@@ -365,6 +382,40 @@ class Triage:
         """Open PRs, and those whose state was never read."""
         return [p for p in map(self.pr, self.session_prs(session)) if p.get("state") in (None, "OPEN")]
 
+    def destination(self, session: dict, handoff: dict) -> str:
+        """Where a hands-on session goes back to."""
+        if handoff.get("from") == "chief-of-staff":
+            return "the Chief of Staff"
+        orchestrator = self.by_id.get(session.get("orchestrator") or "")
+        return f"its orchestrator, {place_of(orchestrator)}" if orchestrator else "its orchestrator"
+
+    def unconfirmed_items(self) -> list[dict]:
+        """Handoffs whose Pi has exited: the terminal's labels are their last known state."""
+        live = {s["session"].get("file") for s in self.roster["sessions"]}
+        items = []
+        for row in self.roster.get("unconfirmed") or []:
+            handoff = hands_on(row)
+            if not handoff or (row.get("session_file") and row["session_file"] in live):
+                continue  # no handoff, or the same session runs live elsewhere and speaks for itself
+            machine = row.get("machine") or {}
+            where = f"terminal {row.get('terminal')}" + ("" if machine.get("local") else f" (on {machine.get('name') or machine.get('id')})")
+            items.append({
+                "key": f"needs_you:{row.get('id')}",
+                "bucket": "needs_you",
+                "session": row.get("id"),
+                "machine": machine.get("name"),
+                "machine_id": machine.get("id"),
+                "place": where,
+                "role": "exited",
+                "reasons": [handoff_reason(handoff, "the Chief of Staff" if handoff.get("from") == "chief-of-staff" else "its orchestrator")],
+                "said": None,
+                "prs": [],
+                "route": {"terminal": row.get("terminal")},
+                "sources": [x for x in [row.get("session_file")] if x],
+                "last_known": "Pi has exited in that terminal; its labels still say hands-on",
+            })
+        return items
+
     def reaches_orchestrator(self, session: dict) -> bool | None:
         """Whether PR Watch recorded the worker's last turn, which forwards it."""
         last = self.evidence[session["id"]].get("last_assistant_id")
@@ -382,6 +433,7 @@ class Triage:
         since = from_ms(status.get("since_ms"))
         idle_for = self.now - since if since and state in IDLE else timedelta(0)
 
+        handoff = hands_on(s)
         reasons = []
         if state == "blocked":
             reasons.append(f"waiting on a dialog: {bounded(status['message'], QUESTION_CHARS)}" if status.get("message") else "waiting on a dialog")
@@ -393,14 +445,21 @@ class Triage:
             run = (self.runs.get(ref) or {}).get("value") or {}
             if run.get("waiting_jobs"):
                 reasons.append(f"{run.get('workflow') or 'a run'} waits for approval ({', '.join(run['waiting_jobs'])})")
-        # A worker's turns go to its orchestrator, which owns its questions.
-        if role != "worker":
+        # A forgotten handoff: Eli took the session hands-on and it has stopped. Nobody else
+        # directs it now, so nothing below (Close, Check on worker, Stalled owner) applies.
+        if handoff and state in IDLE:
+            reasons.insert(0, handoff_reason(handoff, self.destination(s, handoff)))
+        # A worker's turns go to its orchestrator, which owns its questions, unless Eli is directing it.
+        if role != "worker" or handoff:
             if state == "done" and status.get("unseen"):
                 reasons.append("finished a turn nobody has seen")
             if state in IDLE and ev.get("asks"):
                 reasons.append("its last message asks for a decision")
         if reasons:
             return "needs_you", reasons
+        if handoff:
+            return ("working", [bounded(s.get("title") or "working", QUESTION_CHARS)]) if state == "working" \
+                else ("parked", [f"hands-on; Pi reports {state or 'no status'}"])
 
         if role == "worker" and state in IDLE:
             orchestrator = self.by_id.get(s.get("orchestrator") or "")
@@ -415,6 +474,7 @@ class Triage:
                 return "check_on_worker", [reason]
 
         standby = any("one is on standby" in w for w in s.get("warnings") or [])
+        # (A hands-on session returned above: Eli directs it, so no owner of it can stall.)
         if role == "worker" and s.get("orchestration") and not s.get("orchestrator") and not standby and self.roster.get("complete"):
             return "stalled", ["its orchestrator isn't running on any machine"]
         if role == "orchestrator" and state in IDLE and not s.get("paused") and idle_for >= DELIVERY_STALL:
@@ -727,7 +787,7 @@ def main() -> int:
         return agent_status.saved_watch_state(session["session"]["id"])
 
     triage = Triage(roster, now, evidence, prs, runs, watch, chief, self_login() if prs else None)
-    items = [triage.session_item(s) for s in sessions] + triage.drive_items(sessions)
+    items = [triage.session_item(s) for s in sessions] + triage.unconfirmed_items() + triage.drive_items(sessions)
 
     # Sessions on machines that can't be read keep their last known state.
     unknown = {m.get("id"): m for m in roster["machines"] if not m.get("sessions_known")}
@@ -738,12 +798,13 @@ def main() -> int:
         machine = unknown.get(old.get("machine_id"))
         if machine and old.get("session") not in live and key not in present:
             since = f" since {clock(from_ms(machine.get('since_ms')))}" if machine.get("since_ms") else ""
-            items.append({**old, "last_known": f"{machine.get('name') or machine.get('id')} has been {machine.get('state')}{since}"})
+            items.append({**old, "carried": True,
+                          "last_known": f"{machine.get('name') or machine.get('id')} has been {machine.get('state')}{since}"})
             carried.add(old.get("session"))
     for key, old in previous_items.items():
         owners = old.get("owner_sessions") or []
         if old.get("bucket") == "drive" and key not in present and owners and all(o in carried for o in owners):
-            items.append(old)
+            items.append({**old, "carried": True})
 
     order = {bucket: n for n, (bucket, _) in enumerate(BUCKETS)}
     items.sort(key=lambda i: (order[i["bucket"]], i.get("place") or i.get("pr") or "", i["key"]))
@@ -754,7 +815,7 @@ def main() -> int:
         # first_seen: when it entered this bucket. changed: when its reasons or last words last changed.
         item["first_seen"] = (old or {}).get("first_seen") or iso(now)
         item["changed"] = iso(now) if moved else old.get("changed") or old.get("first_seen") or iso(now)
-        if item["bucket"] in ATTENTION and not item.get("last_known") and moved:
+        if item["bucket"] in ATTENTION and not item.get("carried") and moved:
             new += 1
 
     coverage = {

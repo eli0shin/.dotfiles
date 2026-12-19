@@ -1299,6 +1299,7 @@ class AgentStatusTests(Harness):
         self.machines = []
         self.roster_sessions = []
         self.next_id = 0
+        self.unconfirmed = []
 
     # --- fixture builders ---
 
@@ -1320,7 +1321,7 @@ class AgentStatusTests(Harness):
 
     def session(self, name, *texts, role="independent", state="idle", turn=1, idle_minutes=5, unseen=False, tab=None,
                 prs=(), questions=(), orchestration=None, orchestrator=None, workers=(), machine=None, title=None,
-                settled=None, pending_reports=0, warnings=()):
+                settled=None, pending_reports=0, warnings=(), hands_on=None):
         session_id, path, last = self.transcript(name, *texts)
         terminal = f"t{len(self.roster_sessions) + 1}"
         local = machine is None
@@ -1348,6 +1349,8 @@ class AgentStatusTests(Harness):
             "questions": [{"id": f"q-{name}", "question": q, "asked_ms": NOW_MS - 15 * MINUTE_MS, "store": "s"} for q in questions],
             "warnings": list(warnings),
         }
+        if hands_on is not None:
+            row["hands_on"] = hands_on
         self.roster_sessions.append(row)
         state_file = {}
         if role == "worker":
@@ -1365,7 +1368,7 @@ class AgentStatusTests(Harness):
         roster = {"version": 1, "generated_ms": NOW_MS, "machines": machines,
                   "complete": all(m["sessions_known"] for m in machines) if complete is None else complete,
                   "sessions": [s for s in self.roster_sessions if s["machine"]["id"] in known],
-                  "orchestrations": {}, "unconfirmed": []}
+                  "orchestrations": {}, "unconfirmed": self.unconfirmed}
         write(self.fixtures / "roster.json", json.dumps(roster))
         write(self.fixtures / "prs.json", json.dumps(self.prs))
         write(self.fixtures / "runs.json", json.dumps(self.runs_fixture))
@@ -1697,6 +1700,64 @@ class AgentStatusTests(Harness):
         self.cli("refresh", "agent-status", GHP_LOGIN="", WORKBENCH_INTEL_NOW="2026-12-18T18:40:00Z")
         self.assertEqual([i for i in self.artifact()["items"] if i["bucket"] == "drive"], [])
         self.assertEqual([g["source"] for g in self.result()["gaps"]], ["GitHub login"])
+
+    def test_a_forgotten_handoff_needs_you_with_where_it_goes_back(self):
+        self.prs = {"https://github.com/o/r/pull/7": pr(7)}
+        orchestrator = self.session("cccccccc", "Worker started.", role="orchestrator", orchestration="orch-1", idle_minutes=40,
+                                    tab="orchestrate")
+        took = NOW_MS - 50 * MINUTE_MS
+        # A worker Eli took hands-on 50 minutes ago, idle 45 minutes, whose last turn never reached its orchestrator.
+        self.session("dddddddd", "Prototype is up. Which layout do you prefer?", role="worker", orchestration="orch-1",
+                     orchestrator=orchestrator["id"], idle_minutes=45, tab="prototype", prs=["o/r#7"], settled=False,
+                     hands_on={"since_ms": took, "from": "orchestrator"})
+        # A Chief assignment, finished and unseen.
+        self.session("aaaaaaaa", "Draft is ready.", state="done", unseen=True, tab="form",
+                     hands_on={"since_ms": took, "from": "chief-of-staff", "assignments": ["a-1"]})
+        # A hands-on worker whose orchestrator is gone, still working: no stalled-owner inference.
+        self.session("bbbbbbbb", "Trying it.", role="worker", orchestration="orch-gone", state="working", tab="detour",
+                     title="Try the idea", hands_on={"since_ms": took, "from": "orchestrator"})
+        self.session("eeeeeeee", "Done.", tab="plain", hands_on=None)  # null: no handoff
+        self.save_fixtures()
+        result = self.cli("refresh", "agent-status")
+        self.assertIn("agent-status: material", result.stdout)
+        prototype = self.item("synthetic / prototype")
+        self.assertEqual((prototype["bucket"], prototype["reasons"]), ("needs_you", [
+            "hands-on since Dec 18 12:10 PM; hand it back to its orchestrator, synthetic / orchestrate, when you're done",
+            "its last message asks for a decision"]))
+        form = self.item("synthetic / form")
+        self.assertEqual(form["reasons"], ["hands-on since Dec 18 12:10 PM; hand it back to the Chief of Staff when you're done (assignment a-1)",
+                                           "finished a turn nobody has seen"])
+        self.assertEqual(self.buckets()["synthetic / detour"], "working")
+        self.assertEqual(self.buckets()["synthetic / plain"], "close")
+        self.assertIn("o/r#7", self.buckets())  # its PR's own news is not hidden
+        # Unchanged: no second alert.
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertIn("agent-status: quiet", result.stdout)
+        # Handed back: the worker is its orchestrator's again, and its missed escalation shows.
+        del self.roster_sessions[1]["hands_on"]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertEqual(self.buckets()["synthetic / prototype"], "check_on_worker")
+
+    def test_an_exited_handoff_is_last_known_only(self):
+        live = self.session("aaaaaaaa", "Still here.", tab="live", hands_on={"since_ms": NOW_MS, "from": "chief-of-staff"})
+        handoff = {"since_ms": NOW_MS - 30 * MINUTE_MS, "from": "orchestrator"}
+        machine = {"name": None, "id": CORE, "local": True}
+        self.unconfirmed = [
+            {"id": f"{CORE}/t8", "terminal": "t8", "machine": machine, "session_file": "/s/old.jsonl", "reason": "exited", "hands_on": handoff},
+            {"id": f"{CORE}/t9", "terminal": "t9", "machine": machine, "session_file": live["session"]["file"], "reason": "exited",
+             "hands_on": handoff},  # the same session runs live in t1
+            {"id": f"{CORE}/t10", "terminal": "t10", "machine": machine, "session_file": "/s/other.jsonl", "reason": "exited"},
+        ]
+        self.save_fixtures()
+        self.cli("refresh", "agent-status")
+        exited = self.item("terminal t8")
+        self.assertEqual((exited["bucket"], exited["reasons"], exited["route"]), ("needs_you", [
+            "hands-on since Dec 18 12:30 PM; hand it back to its orchestrator when you're done"], {"terminal": "t8"}))
+        self.assertEqual(exited["last_known"], "Pi has exited in that terminal; its labels still say hands-on")
+        self.assertEqual(sorted(self.buckets()), ["synthetic / live", "terminal t8"])
+        self.assertIn("Last known state: Pi has exited in that terminal", (self.workbench / "agents/status.md").read_text())
+        self.assertEqual(self.status("agent-status")["last_success"]["summary"], "2 need you (2 new)")
 
     def test_collectors_lists_agent_status(self):
         self.assertIn("agent-status: Agent triage all day", self.cli("collectors").stdout)
