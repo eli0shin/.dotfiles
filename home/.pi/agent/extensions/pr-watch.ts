@@ -1076,9 +1076,6 @@ export function commandDirectory(
   return segmentDirectories(command, cwd).filter(({ tokens }) => matches(tokens)).at(-1)?.directory;
 }
 
-// Returns the positional arguments of each `gh <group> <subcommand>` in a shell
-// command, with `-R owner/repo` applied to bare PR numbers. Flag values are
-// skipped so `--json number` or `--remote origin` never reads as a target.
 // The positional arguments after `gh <group> <subcommand>` and its -R repo.
 // Flag values are skipped, and a redirect (2>&1, > file) ends the command.
 function subcommandArguments(args: string[]): { repo?: string; positional: string[] } {
@@ -1106,6 +1103,9 @@ function subcommandArguments(args: string[]): { repo?: string; positional: strin
   return { repo, positional };
 }
 
+// Returns the positional arguments of each `gh <group> <subcommand>` in a shell
+// command, with `-R owner/repo` applied to bare PR numbers. Flag values are
+// skipped so `--json number` or `--remote origin` never reads as a target.
 export function commandTargets(command: string, group: "pr" | "stack", subcommands: string[]): string[] {
   const targets: string[] = [];
   for (const tokens of commandSegments(command)) {
