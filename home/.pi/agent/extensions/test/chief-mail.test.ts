@@ -233,10 +233,13 @@ test("the sender is told no when it replies to a message that asked for no reply
   const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-3", local: true, label: { role: "orchestrator" } });
   const notice = await queueToSession(root, state, link.key, { text: "FYI: the map has a new decision." });
   const again = await queueToSession(root, state, link.key, { text: "FYI: the map has a new decision." });
-  assert.equal(again.duplicateOf?.id, notice.record.id);
+  assert.equal(again.duplicateOf?.id, notice.record.id, "a retry before delivery is not queued twice");
   assert.equal(state.outgoing.length, 1);
   await writeChiefMailState(root, state);
   await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  // On its machine but unread: still a retry.
+  const onMachine = await readChiefMailState(root);
+  assert.equal((await queueToSession(root, onMachine, link.key, { text: "FYI: the map has a new decision." })).duplicateOf?.id, notice.record.id);
   await assert.rejects(queueToChief(root, "peer-3", { text: "Thanks!", replyTo: notice.record.id }), /asked for no reply/);
   const ack = await queueToChief(root, "peer-3", { text: "Recorded it in the map." });
   await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
@@ -821,4 +824,37 @@ test("a courier round whose holder let go meanwhile records nothing, and the nex
   assert.deepEqual(current.outgoing, []);
   assert.deepEqual(current.awaiting, [record.id]);
   assert.equal(readdirSync(join(sessionMailDirectory(root, "peer-stale"), "inbox")).length, 1);
+});
+
+test("the same words sent after the first copy was delivered and answered are a new request", async () => {
+  const root = machineRoot("repeat-request");
+  const transport = fakeTransport({ [HERE]: root });
+  const state = await readChiefMailState(root);
+  const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-repeat", local: true, label: { role: "orchestrator" } });
+  const first = await queueToSession(root, state, link.key, { text: "What changed?", expectsReply: true });
+  await writeChiefMailState(root, state);
+  await runCourier(root, transport, { lock: unlocked });
+  const peerDir = sessionMailDirectory(root, "peer-repeat");
+  mkdirSync(join(peerDir, "delivered"), { recursive: true });
+  writeFileSync(join(peerDir, "delivered", `${first.record.id}.json`), JSON.stringify({ id: first.record.id, delivered_ms: 5 }));
+  await queueToChief(root, "peer-repeat", { text: "The parser moved.", replyTo: first.record.id });
+  await runCourier(root, transport, { lock: unlocked });
+
+  // Asked again right after the reply: queued as its own message.
+  const current = await readChiefMailState(root);
+  const second = await queueToSession(root, current, link.key, { text: "What changed?", expectsReply: true });
+  assert.equal(second.duplicateOf, undefined);
+  assert.notEqual(second.record.id, first.record.id);
+  await writeChiefMailState(root, current);
+  await runCourier(root, transport, { lock: unlocked });
+  assert.equal(readdirSync(join(peerDir, "inbox")).length, 2);
+  const history = await mailHistory(root, link.key);
+  assert.equal(history.find((item) => item.id === first.record.id)?.status, "answered");
+  assert.equal(history.find((item) => item.id === second.record.id)?.status, "on-its-machine");
+
+  // Delivered but unanswered counts too: a deliberate repeat is sent.
+  writeFileSync(join(peerDir, "delivered", `${second.record.id}.json`), JSON.stringify({ id: second.record.id, delivered_ms: 6 }));
+  await runCourier(root, transport, { lock: unlocked });
+  const later = await readChiefMailState(root);
+  assert.equal((await queueToSession(root, later, link.key, { text: "What changed?", expectsReply: true })).duplicateOf, undefined);
 });

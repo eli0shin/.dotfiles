@@ -730,7 +730,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         const state = await readChiefMailState(root);
         const { record, duplicateOf } = await queueToSession(root, state, target.key, inputOf(params));
         if (duplicateOf) {
-          return `Message ${record.id} with the same words is already ${record.deliveredAt ? "delivered" : "on its way"} to ${describePeer(target)}; not sent again.`;
+          return `Message ${record.id} with the same words is still on its way to ${describePeer(target)} and has not reached it, so this one was not queued again. Once it is delivered, the same words send a new message.`;
         }
         await writeChiefMailState(root, state);
         lastContact.delete(target.machineId);

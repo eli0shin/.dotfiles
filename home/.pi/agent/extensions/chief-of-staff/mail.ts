@@ -623,13 +623,15 @@ export async function queueToSession(
       throw new Error(`Message ${envelope.replyTo} asked for no reply. Send something new without reply_to, or nothing.`);
     }
   }
-  // The same words to the same session, still on their way or just
-  // delivered, are not sent twice.
+  // A retry: the same words to the same session while the first copy has
+  // not reached its transcript yet. Once that one is delivered, the same
+  // words are a new request ("what changed?" asked again) and are sent.
   const duplicateOf = records.find((record) =>
-    record.direction === "to-session" && record.peer === key && record.linkId === link.linkId && !record.cancelledAt &&
+    record.direction === "to-session" && record.peer === key && record.linkId === link.linkId &&
+    !record.cancelledAt && !record.deliveredAt &&
     record.text === envelope.text && record.replyTo === envelope.replyTo &&
-    JSON.stringify(record.quotes) === JSON.stringify(envelope.quotes) &&
-    (!record.deliveredAt || now - record.deliveredAt < 10 * 60_000));
+    record.expectsReply === envelope.expectsReply &&
+    JSON.stringify(record.quotes) === JSON.stringify(envelope.quotes));
   if (duplicateOf) return { record: duplicateOf, duplicateOf };
   const record: MailRecord = { ...envelope, direction: "to-session", peer: key };
   await writeMailRecord(root, record);
