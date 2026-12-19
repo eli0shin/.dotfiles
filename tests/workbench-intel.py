@@ -751,6 +751,21 @@ class MeetingsTests(Harness):
     def refresh(self, now="2026-12-18T18:00:00Z", **env):
         return self.cli("refresh", "meetings", WORKBENCH_INTEL_NOW=now, **env)
 
+    def assert_reported_once(self, gap, refresh_line):
+        """The runner shows a meeting's gap: status is partial, and each line names it exactly once."""
+        entry = self.status("meetings")
+        self.assertEqual((entry["state"], entry["gaps"]), ("partial", [gap]))
+        line = self.cli("status", "meetings").stdout
+        self.assertTrue(line.startswith("meetings: partial;"), line)
+        for text in (line, refresh_line):
+            self.assertEqual(text.count(gap["error"]), 1, text)
+            self.assertEqual(text.count("gaps:"), 1, text)
+
+    def assert_no_gaps(self, refresh_line):
+        entry = self.status("meetings")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
+        self.assertNotIn("gaps:", refresh_line + self.cli("status", "meetings").stdout)
+
     def last_result(self):
         runs = sorted((self.state / "collectors/meetings/runs").iterdir())
         return json.loads((runs[-1] / "result.json").read_text())
@@ -1033,6 +1048,7 @@ class MeetingsTests(Harness):
         gap = {"source": f"recording {mid}", "state": "failed", "since": "2026-12-18T19:00:00Z", "through": None,
                "error": "Widget report sync, Dec 18 10:00 AM: saved evidence that isn't a JSON object"}
         self.assertEqual(self.last_result()["gaps"], [gap])
+        self.assert_reported_once(gap, result.stdout)
         # The runner prints gaps itself, so the summary doesn't repeat them.
         self.assertEqual(self.status("meetings")["last_success"]["summary"],
                          "Widget report sync, Dec 18 10:00 AM: not processed after 3 attempts")
@@ -1052,7 +1068,8 @@ class MeetingsTests(Harness):
         self.refresh("2026-12-18T21:00:00Z")
         self.assertEqual(len(self.calls()), 4)
         self.evidence_for(mid, [DECISION])
-        self.refresh("2026-12-18T22:00:00Z")
+        result = self.refresh("2026-12-18T22:00:00Z")
+        self.assert_no_gaps(result.stdout)
         self.assertEqual(len(self.calls()), 5)
         self.assertEqual(self.ledger()[mid]["state"], "processed")
         self.assertIn("- **D1. The widget report exports CSV and drops JSON.**", self.artifact(mid))
@@ -1066,11 +1083,12 @@ class MeetingsTests(Harness):
         report, data = self.artifact(mid), self.artifact(mid, ".json")
         self.recording(mid, results=(("02-Summary.md", "# Summary\n\nRegenerated.\n"),), updated="2026-12-18T18:10:00Z")
         why = "revising it failed (saved no evidence (transcript.md: permission denied)); the collector retries"
+        gap = {"source": f"recording {mid}", "state": "stale", "since": "2026-12-18T18:10:00Z", "through": "2026-12-18T18:00:00Z",
+               "error": f"Widget report sync, Dec 18 10:00 AM: {why}"}
         for now in ("2026-12-18T18:30:00Z", "2026-12-18T19:00:00Z", "2026-12-18T19:30:00Z"):
-            self.refresh(now, STUB_MEETINGS_PI="nothing")
-            self.assertEqual(self.last_result()["gaps"], [{
-                "source": f"recording {mid}", "state": "stale", "since": "2026-12-18T18:10:00Z", "through": "2026-12-18T18:00:00Z",
-                "error": f"Widget report sync, Dec 18 10:00 AM: {why}"}])
+            result = self.refresh(now, STUB_MEETINGS_PI="nothing")
+            self.assertEqual(self.last_result()["gaps"], [gap])
+            self.assert_reported_once(gap, result.stdout)
         entry = self.ledger()[mid]
         self.assertEqual((entry["state"], entry["revision"], entry["attempts"]), ("failed", 1, 3))
         # The earlier evidence stands, under a note saying it's stale and why.
@@ -1089,8 +1107,9 @@ class MeetingsTests(Harness):
         self.evidence_for(mid, [DECISION, IDEA])
         self.refresh("2026-12-18T20:00:00Z")
         self.assertEqual(len(self.calls()), 4)  # backing off until 20:30
-        self.refresh("2026-12-18T20:30:00Z")
+        result = self.refresh("2026-12-18T20:30:00Z")
         self.assertEqual(len(self.calls()), 5)
+        self.assert_no_gaps(result.stdout)
         revised = self.artifact(mid)
         self.assertIn("Revision: 2", revised)
         self.assertNotIn("Stale", revised)

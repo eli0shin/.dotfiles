@@ -36,7 +36,7 @@ The collector checks the evidence mechanically. It keeps a passage only when tho
 
 `covers through` is the time before which every recording has evidence or a final state. A recording with no artifact yet that is still pending, retrying or queued holds coverage at its start.
 
-A recording that has an artifact but whose newest material isn't in it is a **gap** instead: stale evidence, or a `failed` or `stalled` artifact. Each run's result lists every gap in `gaps` (`source`, `state` `stale` or `failed`, `error`, `since`, and `through`, the time of the evidence that stands, or null), which `workbench-intel status` shows. Coverage doesn't move back for a gap, so check `gaps` before treating a meeting's evidence as current. The collector sees only recordings: a meeting nobody recorded is a gap it can't report. The daily update's calendar check finds those.
+A recording that has an artifact but whose newest material isn't in it is a **gap** instead: stale evidence, or a `failed` or `stalled` artifact. Each run's result lists every gap in `gaps` (`source`, `state` `stale` or `failed`, `error`, `since`, and `through`, the time of the evidence that stands, or null), and `workbench-intel status` shows the collector as `partial` with each gap. Coverage doesn't move back for a gap, so check `gaps` before treating a meeting's evidence as current. The collector sees only recordings: a meeting nobody recorded is a gap it can't report. The daily update's calendar check finds those.
 
 ## How a run works
 
