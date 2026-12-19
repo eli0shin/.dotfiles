@@ -109,7 +109,10 @@ export async function readWorkingMemory(options: {
     const cp: DialogueCheckpoint | undefined = own ? { entryId: checkpoint!.entryId, timestamp: checkpoint!.timestamp } : undefined;
     let dialogue: RecentDialogue;
     try {
-      dialogue = await read({ sessionFile: tenure.sessionFile, sessionId: tenure.sessionId, checkpoint: cp, budgetTokens: Math.max(1, remaining) });
+      // Only the tenure: what the session said after leaving the role is not the Chief's.
+      dialogue = await read({
+        sessionFile: tenure.sessionFile, sessionId: tenure.sessionId, checkpoint: cp, until: tenure.until, budgetTokens: Math.max(1, remaining),
+      });
       if (checkpoint && !own) labelByTime(dialogue, checkpoint.timestamp);
     } catch (error) {
       memory.incomplete.push(`session ${tenure.sessionId}: its dialogue could not be read (${message(error)}).`);
@@ -121,9 +124,11 @@ export async function readWorkingMemory(options: {
     if (dialogue.status === "ok" && dialogue.start !== "root") break;
     if (reachedCheckpoint(dialogue) || remaining <= 0) break;
   }
-  // The checkpoint in this session's own history is already in its context.
+  // A checkpoint in this session's own history is already in its context, and
+  // a read of the checkpoint's session reports for itself how far it got.
   const reached = memory.dialogues.some(({ dialogue }) => reachedCheckpoint(dialogue));
-  if (checkpoint && memory.dialogues.length > 0 && !reached && checkpoint.sessionId !== options.sessionId && memory.incomplete.length === 0) {
+  const readCheckpointSession = memory.dialogues.some(({ tenure }) => tenure.sessionId === checkpoint?.sessionId);
+  if (checkpoint && memory.dialogues.length > 0 && !reached && checkpoint.sessionId !== options.sessionId && !readCheckpointSession) {
     memory.incomplete.push(`The dialogue read did not reach the map's checkpoint (${describeCheckpoint(checkpoint)}): what was said between it and the first turn shown is not here.`);
   }
   return memory;
@@ -133,9 +138,12 @@ function iso(ms: number | undefined): string {
   return ms === undefined ? "now" : new Date(ms).toISOString();
 }
 
-function tenureLine(tenure: ChiefTenure): string {
+function tenureLine(tenure: ChiefTenure, dialogue: RecentDialogue): string {
   const ended = tenure.ended === "replaced" ? ", until another session took over" : tenure.ended === "stopped" ? ", until it gave the role up" : "";
-  return `Chief of Staff session ${tenure.sessionId}, from ${iso(tenure.since)} to ${iso(tenure.until)}${ended}.`;
+  const later = dialogue.skipped?.afterUntil
+    ? ` Its ${dialogue.skipped.afterUntil} later message(s), after it left the role, are not Chief dialogue and are not shown.`
+    : "";
+  return `Chief of Staff session ${tenure.sessionId}, from ${iso(tenure.since)} to ${iso(tenure.until)}${ended}.${later}`;
 }
 
 /** The restore a new Chief reads in the result of taking up the role. */
@@ -177,7 +185,7 @@ export function renderWorkingMemory(memory: WorkingMemory): string {
   } else {
     if (!hasDialogue) lines.push("No dialogue was recovered from the earlier Chief of Staff sessions; the map and its sources are what survives.", "");
     for (const { tenure, dialogue } of memory.dialogues) {
-      lines.push(tenureLine(tenure), renderRecentDialogue(dialogue), "");
+      lines.push(tenureLine(tenure, dialogue), renderRecentDialogue(dialogue), "");
     }
   }
   return lines.join("\n").trimEnd();

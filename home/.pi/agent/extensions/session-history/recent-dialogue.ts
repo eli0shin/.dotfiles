@@ -54,6 +54,11 @@ export interface ReadRecentDialogueOptions {
   /** When given, a header with another ID makes the result `mismatch`. */
   sessionId?: string;
   checkpoint?: DialogueCheckpoint;
+  /**
+   * ISO time or Unix milliseconds. Path entries written after it are followed but not recovered, so the window
+   * fills from what came before, such as a role's tenure that ended while the session went on.
+   */
+  until?: string | number;
   /** Approximate dialogue tokens to recover (chars / 4, as Pi estimates). Defaults to Pi's keepRecentTokens. */
   budgetTokens?: number;
   maxScanBytes?: number;
@@ -143,6 +148,8 @@ export interface RecentDialogue {
     toolResults: number;
     assistantWithoutText: number;
     omittedFromContext: number;
+    /** User or assistant messages on the path written after `until`. */
+    afterUntil: number;
     malformedLines: number;
     oversizedEntries: number;
   };
@@ -444,7 +451,7 @@ function emptyResult(sessionFile: string): RecentDialogue {
     tokens: 0,
     start: "root",
     partialTail: false,
-    skipped: { harness: 0, toolResults: 0, assistantWithoutText: 0, omittedFromContext: 0, malformedLines: 0, oversizedEntries: 0 },
+    skipped: { harness: 0, toolResults: 0, assistantWithoutText: 0, omittedFromContext: 0, afterUntil: 0, malformedLines: 0, oversizedEntries: 0 },
     scannedBytes: 0,
     fileBytes: 0,
   };
@@ -511,6 +518,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
     const givenMs = options.checkpoint?.timestamp !== undefined ? toMs(options.checkpoint.timestamp) : NaN;
     const checkpointMs = Number.isNaN(givenMs) ? undefined : givenMs;
     const byTime = checkpointId === undefined && checkpointMs !== undefined;
+    const untilMs = options.until !== undefined ? toMs(options.until) : NaN;
     const checkpoint: CheckpointResult | undefined =
       checkpointId !== undefined || byTime
         ? { status: "not-found", by: byTime ? "time" : "entry", omittedTurns: 0, omittedTokens: 0 }
@@ -529,7 +537,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
     // Passed over since the previous (newer) path entry.
     let discardedMessages = 0;
     let malformedBetween = 0;
-    let previous: { ref: SourceRef; branch?: Extract<DialogueMarker, { type: "branch" }> } | undefined;
+    let previous: { ref: SourceRef; branch?: Extract<DialogueMarker, { type: "branch" }>; beyond?: boolean } | undefined;
     const state: ScanState = { scanned: 0, limitReached: false };
 
     const add = <T extends DialogueItem>(item: T): T => {
@@ -540,7 +548,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
 
     // Report what lay between the previous path entry and the one about to be handled.
     const closeInterval = (): void => {
-      if (collecting && previous) {
+      if (collecting && previous && !previous.beyond) {
         if (malformedBetween > 0) add({ type: "gap", ref: previous.ref, reason: "malformed-lines", count: malformedBetween });
         if (discardedMessages > 0) {
           if (previous.branch) previous.branch.discardedMessages = discardedMessages;
@@ -612,7 +620,12 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
       }
 
       const oversized = line.full === undefined;
-      if (linked.type === "message" && (linked.role === "toolResult" || linked.role === "bashExecution")) {
+      // Written after `until`: it links the path and nothing more, except that a context edit still
+      // removes an earlier attempt.
+      const beyond = !Number.isNaN(untilMs) && linked.type !== "context_edit" && Date.parse(linked.timestamp) > untilMs;
+      if (beyond) {
+        if (isDialogueMessage(linked)) result.skipped.afterUntil++;
+      } else if (linked.type === "message" && (linked.role === "toolResult" || linked.role === "bashExecution")) {
         result.skipped.toolResults++;
       } else if (oversized && isDialogueMessage(linked)) {
         result.skipped.oversizedEntries++;
@@ -643,7 +656,7 @@ export async function readRecentDialogue(options: ReadRecentDialogueOptions): Pr
         }
       }
 
-      previous = { ref, branch };
+      previous = { ref, branch, beyond };
       if (wanted === null) break;
       if (!collecting && (!checkpoint || covering)) break;
     }

@@ -517,6 +517,56 @@ test("a Chief that talked before taking over and never updated the map does not 
   assert.ok(firstAt !== -1 && firstAt < restored.indexOf(`Chief of Staff session ${earlier.getSessionId()}`), "oldest session first");
 });
 
+test("a predecessor's dialogue ends with its tenure, not with what the session said after leaving the role", async () => {
+  const { session: first, pi: one } = await chief();
+  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Venue" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"the north hall\"" }] });
+  user(first, "Correction: the south hall.");
+  await one.call(STOP_TOOL);
+  await tick();
+  // The session carries on as an ordinary session.
+  for (let index = 0; index < 6; index++) {
+    user(first, `plan my vacation, book flights ${index} ${"v".repeat(400)}`);
+    assistant(first, `Here are flights ${index}.`);
+  }
+  await one.shutdown("quit");
+
+  const second = newSession();
+  user(second, "Chief of Staff, please.");
+  const successor = harness(second, { settings: { compaction: { keepRecentTokens: 200 } } });
+  await successor.start();
+  const restored = await successor.call(BECOME_TOOL);
+  assert.match(restored, /checkpoint="after">\nCorrection: the south hall\./);
+  assert.doesNotMatch(restored, /vacation|flights/);
+  assert.match(restored, /until it gave the role up\. Its 12 later message\(s\), after it left the role, are not Chief dialogue/);
+});
+
+test("a cut-off newest predecessor does not hide that the checkpoint's session went unread", async () => {
+  const { session: first, pi: one } = await chief();
+  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Launch" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"launch Monday\"" }] });
+  user(first, "Actually, launch Tuesday.");
+  await one.shutdown("quit");
+  await tick();
+
+  // The next Chief talks past the budget, then crashes before updating the map.
+  const { session: brief, pi: two } = await chief();
+  for (let index = 0; index < 6; index++) {
+    user(brief, `topic ${index} ${"t".repeat(400)}`);
+    assistant(brief, `reply ${index}`);
+  }
+  await two.shutdown("quit");
+  appendFileSync(brief.getSessionFile()!, '{"type":"message","id":"cut","parentId":"x","timestamp":"2026-');
+  await tick();
+
+  const third = newSession();
+  user(third, "Take the role.");
+  const successor = harness(third, { settings: { compaction: { keepRecentTokens: 200 } } });
+  await successor.start();
+  const restored = await successor.call(BECOME_TOOL);
+  assert.ok(!restored.includes(`Chief of Staff session ${first.getSessionId()}`), "the budget stops the walk at the newest predecessor");
+  assert.match(restored, /its last entry was cut off mid-write/);
+  assert.match(restored, new RegExp(`The dialogue read did not reach the map's checkpoint \\(entry \\S+ of session ${first.getSessionId()}`));
+});
+
 test("an interrupted restart keeps the last whole map and says the log was cut off", async () => {
   const { session: first, pi: predecessor } = await chief();
   await predecessor.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Survives" }, { op: "add_item", thread: "t1", kind: "next", text: "Draft the plan" }] });

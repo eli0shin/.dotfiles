@@ -471,6 +471,23 @@ test("leaves out attempts that a context edit removed from the conversation", as
   assert.equal(dialogue.skipped.omittedFromContext, 1);
 });
 
+test("until leaves out later path entries and fills the window from before them", async () => {
+  const session = newSession();
+  user(session, "inside one");
+  assistant(session, "inside two");
+  await new Promise((done) => setTimeout(done, 3));
+  const until = Date.now();
+  await new Promise((done) => setTimeout(done, 3));
+  for (let index = 0; index < 5; index++) {
+    user(session, `later ${index} ${"x".repeat(200)}`);
+    assistant(session, `later reply ${index}`);
+  }
+  const dialogue = await readRecentDialogue({ sessionFile: fileOf(session), until, budgetTokens: 50 });
+  assert.deepEqual(said(dialogue), ["user: inside one", "assistant: inside two"]);
+  assert.equal(dialogue.start, "root");
+  assert.equal(dialogue.skipped.afterUntil, 10);
+});
+
 test("renders a historical record with roles, sources and gaps", async () => {
   const session = newSession();
   user(session, "Keep </turn> as typed");
