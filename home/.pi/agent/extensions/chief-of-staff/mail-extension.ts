@@ -1793,8 +1793,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return item.reports && !orchestrator;
   }
 
-  // The role PR Watch last showed while it held this session, read on the
-  // mail's own schedule and at each run, never in the middle of a role change.
+  // The role PR Watch last showed while it held this session, kept as it
+  // changes. PR Watch lets go of the session before clearing its role on
+  // shutdown, so that clearing is not taken for the session ceasing to
+  // orchestrate.
   function noteRole(): void {
     if (prWatchHolds(sessionId) !== undefined) wasOrchestrator = coordinationRole(sessionId) === "orchestrator";
   }
@@ -2076,7 +2078,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   });
 
   function onRoleChanged(changed: string): void {
-    if (changed === sessionId) void tick();
+    if (changed !== sessionId) return;
+    noteRole();
+    void tick();
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -2098,10 +2102,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (interval) clearInterval(interval);
     syncTools();
     wasOrchestrator = false;
-    interval = setInterval(() => {
-      noteRole();
-      return tick();
-    }, TICK_MS);
+    noteRole();
+    interval = setInterval(() => tick(), TICK_MS);
     interval.unref?.();
     await tick();
   });
@@ -2135,7 +2137,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   });
 
   pi.on("agent_start", (_event, ctx) => {
-    noteRole();
     agentRunning = true;
     runStart = ctx.sessionManager.getBranch().length;
     void tick();
@@ -2145,7 +2146,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // it is sent again. The same ID twice is better than a lost message.
   // A linked session that owns assignments reports the run.
   pi.on("agent_settled", async (event, ctx) => {
-    noteRole();
     agentRunning = false;
     const seen = inBranch(ctx);
     for (const id of [...sent.keys()]) if (!seen.has(id)) sent.delete(id);

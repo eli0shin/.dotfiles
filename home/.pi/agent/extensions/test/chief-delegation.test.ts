@@ -747,9 +747,8 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
     assert.doesNotMatch(blocks().at(-1)!, /Report: automatic/);
     assert.equal((await readAssignment(root, "a1"))?.status, "help");
 
-    // PR Watch may shut down first and clear the role; its exit still sends nothing.
-    setCoordinationRole("promo-peer", undefined);
-    setPrWatchHolds("promo-peer", undefined);
+    // PR Watch may shut down first; its exit still sends nothing.
+    prWatchShutsDown("promo-peer");
     await peer.shutdown();
     listing.sessions = [];
     await chief.tick();
@@ -765,38 +764,60 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
   }
 });
 
-test("a session made an orchestrator sends no exit report, even before the Chief sees the change and after PR Watch shut down first", async () => {
-  const root = machineRoot("promoted-exit");
-  const { roster } = liveRoster([rosterSession({ terminal: "t63", sessionId: "quick-peer" })]);
-  const chief = chiefSession("chief-promoted-exit", root, { roster });
-  const peer = peerSession("quick-peer", root);
+// PR Watch's shutdown, as pr-watch.ts does it: the hold goes, then the role.
+function prWatchShutsDown(sessionId: string): void {
+  setPrWatchHolds(sessionId, undefined);
+  setCoordinationRole(sessionId, undefined);
+}
+
+// A session given reporting work changes its role and exits at once, with no
+// tick or turn between, and with either extension's shutdown running first.
+async function changeRoleThenExit(name: string, change: (sessionId: string) => void, prWatchFirst: boolean): Promise<string> {
+  const root = machineRoot(name);
+  const sessionId = `${name}-peer`;
+  const { roster } = liveRoster([rosterSession({ terminal: "t63", sessionId })]);
+  const chief = chiefSession(`chief-${name}`, root, { roster });
+  const peer = peerSession(sessionId, root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "quick-peer", title: "Quick effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.call(ASSIGN_TOOL, { session: sessionId, title: "Quick effort", task: "Look into the synthetic effort.", expected: "What it needs." });
     await chief.tick();
     await peer.start();
     await peer.tick();
     await chief.tick();
-    setCoordinationRole("quick-peer", "orchestrator");
-    await peer.tick();
-    await peer.run("Spawned a synthetic worker.");
-    await peer.tick();
-    assert.equal(chief.sent.filter((item) => /Report: automatic/.test(item.message.content as string)).length, 0);
-    // PR Watch's shutdown clears the role before the mail's runs, with the
-    // mail's claim still held and no roster check since the promotion.
-    setCoordinationRole("quick-peer", undefined);
-    setPrWatchHolds("quick-peer", undefined);
-    await peer.shutdown();
+    change(sessionId);
+    if (prWatchFirst) {
+      prWatchShutsDown(sessionId);
+      await peer.shutdown();
+    } else {
+      await peer.shutdown();
+      prWatchShutsDown(sessionId);
+    }
     await chief.tick();
     await chief.tick();
-    assert.doesNotMatch(chief.sent.map((item) => item.message.content as string).join("\n"), /Report: automatic|exited \(quit\)|Spawned a synthetic worker/);
-    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the Chief never saw the promotion");
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "no roster check saw the change");
+    return chief.sent.map((item) => item.message.content as string).join("\n");
   } finally {
     await chief.shutdown();
-    setChiefRole("chief-promoted-exit", undefined);
-    setPrWatchHolds("quick-peer", undefined);
-    setCoordinationRole("quick-peer", undefined);
+    setChiefRole(`chief-${name}`, undefined);
+    setPrWatchHolds(sessionId, undefined);
+    setCoordinationRole(sessionId, undefined);
   }
+}
+
+test("a session made an orchestrator and exiting at once sends no exit report, whichever shutdown runs first", async () => {
+  const promote = (sessionId: string) => setCoordinationRole(sessionId, "orchestrator");
+  assert.doesNotMatch(await changeRoleThenExit("promote-prwatch-first", promote, true), /Report: automatic|exited \(quit\)/);
+  assert.doesNotMatch(await changeRoleThenExit("promote-mail-first", promote, false), /Report: automatic|exited \(quit\)/);
+});
+
+test("a session that stops orchestrating and exits at once sends its exit report, whichever shutdown runs first", async () => {
+  const demote = (sessionId: string) => {
+    setCoordinationRole(sessionId, "orchestrator");
+    setCoordinationRole(sessionId, undefined);
+  };
+  assert.match(await changeRoleThenExit("demote-prwatch-first", demote, true), /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
+  assert.match(await changeRoleThenExit("demote-mail-first", demote, false), /Report: automatic\. Its Pi exited\.[\s\S]*exited \(quit\) while it owned assignment a1/);
 });
 
 test("an assigned session that stops orchestrating reports its runs again", async () => {
