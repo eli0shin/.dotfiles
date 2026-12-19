@@ -51,7 +51,7 @@ A session:
 | `place` | `{ workspace, tab }`, Horde's names for display, or `null` when the terminal is in no tab or its machine's layout was unreadable. |
 | `route` | `{ terminal, space_id, tab_id, pane_id }`, the way back to the right tab. |
 | `prs`, `sha`, `paused`, `questions` | From the label: watched PRs (`owner/repo#N`), a SHA watch, paused delivery, and open `ask_user` questions (`{ id, question, asked_ms, store }`). |
-| `hands_on` | `{ since_ms, returns_to, orchestration, assignments }` while the user directs work there in place of its agent (docs/agents/hands-on.md): since when, whom it goes back to (`orchestrator` or `chief-of-staff`), the worker's orchestration, or the Chief's assignment IDs. `null` otherwise. From the `dotfiles.pi_hands_on` label. |
+| `hands_on` | `{ since_ms, from, orchestration, assignments }` while the user directs work there in place of its agent (docs/agents/hands-on.md): since when, the agent the user took it from and it goes back to (`orchestrator` or `chief-of-staff`), the worker's orchestration, or the Chief's assignment IDs. `null` otherwise. From the `dotfiles.pi_hands_on` label. |
 | `warnings` | Why a field is missing or doubtful (sentences, listed below). |
 
 ## Rules for consumers

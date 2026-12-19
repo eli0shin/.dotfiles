@@ -65,7 +65,7 @@ class AgentStatusTests(unittest.TestCase):
         self.env = {
             "PATH": f"{root / 'bin'}:/usr/bin:/bin", "HOME": str(root), "CALLS": str(self.calls),
             "SESSION": str(self.session), "CHECKOUT": str(self.checkout), "HC_TERMINAL_ID": "t9",
-            "HANDS_ON": json.dumps(json.dumps({"since_ms": 1500, "returns_to": "orchestrator"})),
+            "HANDS_ON": json.dumps(json.dumps({"since_ms": 1500, "from": "orchestrator"})),
         }
 
     def tearDown(self):
@@ -101,7 +101,7 @@ class AgentStatusTests(unittest.TestCase):
 
     def test_a_session_eli_is_hands_on_with_says_since_when_and_whom_it_returns_to(self):
         unseen, _, unnamed = self.signals()
-        self.assertEqual(unnamed["hands_on"], {"since_ms": 1500, "returns_to": "orchestrator"})
+        self.assertEqual(unnamed["hands_on"], {"since_ms": 1500, "from": "orchestrator"})
         self.assertIsNone(unseen["hands_on"])
 
     def test_an_unnamed_space_is_named_after_its_first_terminals_checkout(self):

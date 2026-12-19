@@ -11,8 +11,8 @@ export const HANDS_ON_LABEL = "dotfiles.pi_hands_on";
 export type HandsOnLabel = {
   // When the user went hands-on (the earliest, for several assignments).
   since_ms: number;
-  // Whom the work goes back to with a handoff.
-  returns_to: "orchestrator" | "chief-of-staff";
+  // Who directed the work before the user: whom it goes back to with a handoff.
+  from: "orchestrator" | "chief-of-staff";
   orchestration?: string;
   // The Chief's assignments the user directs here.
   assignments?: string[];

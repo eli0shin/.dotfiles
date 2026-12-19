@@ -1044,3 +1044,45 @@ test("the user takes an assignment over and hands it back in the Chief's convers
     setPrWatchHolds("draft-peer", undefined);
   }
 });
+
+test("a handoff still owed on one assignment never takes a report about another", async () => {
+  const root = machineRoot("hands-on-owed");
+  const { roster } = liveRoster([rosterSession({ terminal: "t8", sessionId: "two-peer", title: "Two jobs" })]);
+  const chief = chiefSession("chief-hands-on-3", root, { roster });
+  const peer = peerSession("two-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Budget sheet", task: "Fill in the synthetic budget sheet.", expected: "A draft." });
+    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Vendor list", task: "List the synthetic vendors.", expected: "A list." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    await chief.call(SET_DIRECTION_TOOL, { assignment: "a1", user_directs: true });
+    await chief.tick();
+    await peer.tick();
+    await chief.call(SET_DIRECTION_TOOL, { assignment: "a1", user_directs: false });
+    await chief.tick();
+    await peer.tick();
+    assert.match(lastText(peer), /handed assignment a1 back to the Chief of Staff[\s\S]*Send your handoff now/);
+    // The run the notice started fails, so no handoff goes yet.
+    await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
+    await chief.tick();
+
+    // Then the Chief asks about a2, and that run's reply is a2's report.
+    await chief.call(MESSAGE_TOOL, { session: "two-peer", message: "Add the second vendor.", assignment: "a2" });
+    await chief.tick();
+    await peer.tick();
+    assert.match(lastText(peer), /Assignment: a2/);
+    await peer.run("Vendor list has both vendors.");
+    await chief.tick();
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Vendor list" · now reported[\s\S]*Report: automatic[\s\S]*Vendor list has both vendors\./);
+    assert.equal(chief.sent.filter((item) => /Handoff:/.test(item.message.content)).length, 0);
+    assert.equal((await readAssignment(root, "a1"))?.direction?.handoffOwed, true, "a1 still owes its own handoff");
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-hands-on-3", undefined);
+    setPrWatchHolds("two-peer", undefined);
+  }
+});

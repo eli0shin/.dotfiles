@@ -676,7 +676,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const held = peerAssignments.filter((item) => peerDirections[item.id]?.director === "user");
     if (side !== "peer" || held.length === 0) return undefined;
     const since = Math.min(...held.map((item) => peerDirections[item.id]!.handsOnSince ?? peerDirections[item.id]!.since));
-    return { since_ms: since, returns_to: "chief-of-staff", assignments: held.map((item) => item.id) };
+    return { since_ms: since, from: "chief-of-staff", assignments: held.map((item) => item.id) };
   }
 
   function publishHandsOnLabel(): void {
@@ -1747,10 +1747,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const text = failed ? (entry.message.errorMessage?.trim() || "Its run ended in an error.") : visible;
     if (!text) return;
     const current = currentAssignment(ctx);
-    // Handed back in the Chief's conversation, a run that ends without
-    // sending the handoff sends the reply it ended with as the handoff.
-    const owed = peerAssignments.filter((item) => peerDirections[item.id]?.handoffOwed);
-    const owing = owed.find((item) => item.id === current?.id) ?? (owed.length === 1 ? owed[0] : undefined);
+    // Handed back in the Chief's conversation, a run about that assignment
+    // that ends without sending the handoff sends its reply as the handoff.
+    // A run about another assignment reports as usual.
+    const owing = current && peerDirections[current.id]?.handoffOwed ? current : undefined;
     if (owing && !failed && visible) {
       if (await claimReport(root, sessionId, entry.id)) await handBack(owing, visible);
       return;

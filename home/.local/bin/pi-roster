@@ -32,7 +32,7 @@ LAYOUT_DOC = "herdr-app"
 SESSION_LABEL = "dotfiles.pi_session"
 WATCH_LABEL = "dotfiles.pi_pr_watch"
 HANDS_ON_LABEL = "dotfiles.pi_hands_on"
-RETURNS_TO = ("orchestrator", "chief-of-staff")
+FROM_DIRECTORS = ("orchestrator", "chief-of-staff")
 SEEN_LABEL = "herdr.seen"
 COMPACTING = "Compacting context"
 # Pi names session files <timestamp>_<session id>.jsonl.
@@ -203,12 +203,12 @@ def hands_on_label(raw):
         value = None
     since = value.get("since_ms") if isinstance(value, dict) else None
     if (not isinstance(value, dict) or not isinstance(since, int) or isinstance(since, bool)
-            or value.get("returns_to") not in RETURNS_TO):
+            or value.get("from") not in FROM_DIRECTORS):
         return None, f"unreadable {HANDS_ON_LABEL} label"
     orchestration = value.get("orchestration")
     return {
         "since_ms": since,
-        "returns_to": value["returns_to"],
+        "from": value["from"],
         "orchestration": orchestration if isinstance(orchestration, str) else None,
         "assignments": [a for a in value.get("assignments") or [] if isinstance(a, str)],
     }, None

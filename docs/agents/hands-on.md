@@ -40,7 +40,7 @@ Records are read before anything is delivered, at every start, so a restart or a
 
 ## Finding a forgotten handoff
 
-While the user directs a unit, its session labels its terminal `dotfiles.pi_hands_on` with `{ since_ms, returns_to: "orchestrator" | "chief-of-staff", orchestration?, assignments? }`. It clears the label on hand-back. `pi-roster` reads it into each session's `hands_on` (docs/agents/pi-roster.md). Labels outlive Pi, so an `unconfirmed` row with `hands_on` is evidence of a handoff the user may have forgotten in a session that has exited. It does not show that the session is live. For agent status, a session with `hands_on` belongs to the user until they hand it back. The durable records above, the orchestrator's `hands_on` section, and `list_assignments` give the same facts when the terminal is gone. A session that exits while the user directs one of its assignments tells the Chief so in its `stopped` report.
+While the user directs a unit, its session labels its terminal `dotfiles.pi_hands_on` with `{ since_ms, from: "orchestrator" | "chief-of-staff", orchestration?, assignments? }`. It clears the label on hand-back. `pi-roster` reads it into each session's `hands_on` (docs/agents/pi-roster.md). Labels outlive Pi, so an `unconfirmed` row with `hands_on` is evidence of a handoff the user may have forgotten in a session that has exited. It does not show that the session is live. For agent status, a session with `hands_on` belongs to the user until they hand it back. The durable records above, the orchestrator's `hands_on` section, and `list_assignments` give the same facts when the terminal is gone. A session that exits while the user directs one of its assignments tells the Chief so in its `stopped` report.
 
 ## Not covered
 

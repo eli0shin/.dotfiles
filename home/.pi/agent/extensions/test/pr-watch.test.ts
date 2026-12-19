@@ -7203,7 +7203,7 @@ test("a worker the user directs labels its terminal with when and where it goes 
       assert.deepEqual(handsOn, [
         // Clears whatever an earlier Pi in this terminal left.
         "label t7 dotfiles.pi_hands_on=",
-        `label t7 dotfiles.pi_hands_on={"since_ms":${since},"returns_to":"orchestrator","orchestration":"session-123"}`,
+        `label t7 dotfiles.pi_hands_on={"since_ms":${since},"from":"orchestrator","orchestration":"session-123"}`,
         "label t7 dotfiles.pi_hands_on=",
       ]);
     } finally {

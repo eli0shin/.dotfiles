@@ -204,28 +204,28 @@ class PiRosterTests(unittest.TestCase):
 
     def test_work_the_user_directs_shows_as_hands_on_with_where_it_returns(self):
         self.fixture["terminals"][5]["labels"]["dotfiles.pi_hands_on"] = json.dumps(
-            {"since_ms": 1500, "returns_to": "orchestrator", "orchestration": ORCHESTRATION})
+            {"since_ms": 1500, "from": "orchestrator", "orchestration": ORCHESTRATION})
         self.fixture["terminals"][1]["labels"]["dotfiles.pi_hands_on"] = json.dumps(
-            {"since_ms": 1700, "returns_to": "chief-of-staff", "assignments": ["a3"]})
+            {"since_ms": 1700, "from": "chief-of-staff", "assignments": ["a3"]})
         roster = self.roster()
         self.assertEqual(self.session(roster, "vps/t1")["hands_on"],
-                         {"since_ms": 1500, "returns_to": "orchestrator", "orchestration": ORCHESTRATION, "assignments": []})
+                         {"since_ms": 1500, "from": "orchestrator", "orchestration": ORCHESTRATION, "assignments": []})
         self.assertEqual(self.session(roster, "t2")["hands_on"],
-                         {"since_ms": 1700, "returns_to": "chief-of-staff", "orchestration": None, "assignments": ["a3"]})
+                         {"since_ms": 1700, "from": "chief-of-staff", "orchestration": None, "assignments": ["a3"]})
         self.assertIsNone(self.session(roster, "t1")["hands_on"])
 
     def test_a_hands_on_label_left_on_an_exited_pi_is_unconfirmed_evidence(self):
         self.fixture["terminals"][2]["labels"]["dotfiles.pi_hands_on"] = json.dumps(
-            {"since_ms": 1500, "returns_to": "chief-of-staff", "assignments": ["a2"]})
-        self.fixture["terminals"][3]["labels"] = {"dotfiles.pi_hands_on": json.dumps({"since_ms": 1600, "returns_to": "orchestrator"})}
+            {"since_ms": 1500, "from": "chief-of-staff", "assignments": ["a2"]})
+        self.fixture["terminals"][3]["labels"] = {"dotfiles.pi_hands_on": json.dumps({"since_ms": 1600, "from": "orchestrator"})}
         roster = self.roster()
         unconfirmed = {u["terminal"]: u for u in roster["unconfirmed"]}
         self.assertEqual(unconfirmed["t3"]["hands_on"]["assignments"], ["a2"])
-        self.assertEqual(unconfirmed["t4"]["hands_on"]["returns_to"], "orchestrator")
+        self.assertEqual(unconfirmed["t4"]["hands_on"]["from"], "orchestrator")
         self.assertNotIn("t3", [s["terminal"] for s in roster["sessions"]])
 
     def test_an_unreadable_hands_on_label_is_none_with_a_warning(self):
-        for raw in ["{not json", json.dumps({"since_ms": "soon", "returns_to": "orchestrator"}), json.dumps({"since_ms": 1, "returns_to": "someone"})]:
+        for raw in ["{not json", json.dumps({"since_ms": "soon", "from": "orchestrator"}), json.dumps({"since_ms": 1, "from": "someone"})]:
             self.fixture["terminals"][4]["labels"] = {"dotfiles.pi_hands_on": raw}
             session = self.session(self.roster(), "t5")
             self.assertIsNone(session["hands_on"])

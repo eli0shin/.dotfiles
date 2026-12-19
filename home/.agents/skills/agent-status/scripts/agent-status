@@ -35,12 +35,12 @@ HANDS_ON_LABEL = "dotfiles.pi_hands_on"
 
 
 def hands_on_label(raw):
-    """{since_ms, returns_to, ...} while Eli is hands-on there, else None."""
+    """{since_ms, from, ...} while Eli is hands-on there, else None."""
     try:
         value = json.loads(raw) if raw else None
     except json.JSONDecodeError:
         return None
-    if not isinstance(value, dict) or not isinstance(value.get("since_ms"), int) or not value.get("returns_to"):
+    if not isinstance(value, dict) or not isinstance(value.get("since_ms"), int) or not value.get("from"):
         return None
     return value
 

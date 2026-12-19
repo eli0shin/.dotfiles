@@ -3463,7 +3463,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (disposed || !labelTerminal || !isWorker() || standby) return;
     const direction = workerDirection;
     void handsOnLabel.publish(labelTerminal, direction?.director === "user"
-      ? { since_ms: direction.handsOnSince ?? direction.since, returns_to: "orchestrator", orchestration: direction.orchestrationId }
+      ? { since_ms: direction.handsOnSince ?? direction.since, from: "orchestrator", orchestration: direction.orchestrationId }
       : undefined);
   }
 
