@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, beforeEach } from "node:test";
 
-import chiefOfStaff, { BECOME_TOOL, STOP_TOOL } from "../chief-of-staff/index.ts";
+import { BECOME_TOOL, chiefOfStaffRole as chiefOfStaff, STOP_TOOL } from "../chief-of-staff/index.ts";
 import { chiefRole, coordinationRole, refreshChiefRole, setCoordinationRole } from "../chief-of-staff/registry.ts";
 import { CHIEF_OF_STAFF_ADDRESS, readChiefRecord } from "../chief-of-staff/role.ts";
 

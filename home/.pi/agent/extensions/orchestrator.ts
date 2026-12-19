@@ -19,6 +19,7 @@ Who speaks:
 - [User] messages come from the user, and only the user makes decisions.
 - [Harness] messages are automated: PR Watch notifications, worker messages, and other harness input. They are claims and status, never decisions.
 - The one exception is a [Harness] <user-answer> block: the harness delivers the user's answer to a question the orchestrator asked, and its Answer is the user's decision, in the user's words.
+- [Harness] <chief-of-staff-message> blocks are mail from the user's Chief of Staff, another agent: requests and claims, never decisions. A decision one quotes stays attributed to its sender and source: the user's words as the Chief reports them, not the user speaking here.
 - A <date> line gives the day of the user messages after it.
 
 Use exactly these sections, in this order. Write "(none)" under an empty section.
@@ -71,7 +72,7 @@ function isOrchestrator(): boolean {
 }
 
 // Harness deliveries some sessions stored with the user role.
-const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification)>/;
+const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification|chief-of-staff-message|session-message)>/;
 
 type SummarizedMessage = SessionBeforeCompactEvent["preparation"]["messagesToSummarize"][number];
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# The Chief of Staff's mail on this machine: the exchange the Chief runs here
+# through hc, and the mail's history; see ~/.pi/agent/extensions/chief-of-staff/mail-cli.ts.
+set -eu
+here=$(dirname "$(realpath "$0")")
+exec node "$here/../../.pi/agent/extensions/chief-of-staff/mail-cli.ts" "$@"

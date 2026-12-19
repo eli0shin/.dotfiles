@@ -25,6 +25,7 @@ import {
   setChiefRole,
   type ChiefRole,
 } from "./registry.ts";
+import chiefMail from "./mail-extension.ts";
 import {
   chiefOfStaffRoot,
   holdsChiefRole,
@@ -115,7 +116,15 @@ const CHANGE = Type.Object({
   removeLinks: Type.Optional(Type.Array(Type.String())),
 });
 
+// The role, and the mail between the Chief and the sessions it links, which
+// runs in every session: the Chief's side in the holder, a linked session's
+// in its own.
 export default function chiefOfStaffExtension(pi: ExtensionAPI): void {
+  chiefOfStaffRole(pi);
+  chiefMail(pi);
+}
+
+export function chiefOfStaffRole(pi: ExtensionAPI): void {
   const root = chiefOfStaffRoot();
   // Identifies this extension instance in the holder file.
   const token = randomUUID();
