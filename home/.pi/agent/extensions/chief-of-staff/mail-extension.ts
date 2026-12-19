@@ -236,7 +236,7 @@ function historyLine(item: MailHistoryItem, state: ChiefMailState): string {
         ? "on its machine; its link ended, waiting for the session's Pi to say whether it read it"
         : "on its machine, waiting for the session to read it"
       : item.status === "queued" && item.direction === "to-session"
-        ? `queued here${link && !link.local && state.machines[link.machineId]?.state === "unreachable" ? `: its machine is unreachable since ${time(state.machines[link.machineId].since)}` : ""}`
+        ? `queued here${link && !link.local && state.machines[link.machineId]?.state === "unreachable" ? `: its machine is unreachable since ${time(state.machines[link.machineId].since)}` : ""}${link && (link.state !== "linked" || link.linkId !== item.linkId) ? "; its link ended, so it is cancelled unless it already reached the session's machine" : ""}`
         : item.status === "queued"
           ? "received, not yet in your conversation"
           : item.status === "cancelled"
@@ -747,7 +747,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         const link = await unlinkPeer(root, state, target.key);
         await writeChiefMailState(root, state);
         lastContact.delete(link.machineId);
-        return `Unlinked ${describePeer(link)}. It stops reading your messages once its machine is next reached; what it sent before then still reaches you.`;
+        return `Unlinked ${describePeer(link)}. It stops reading your messages once its machine is next reached; what it sent before then still reaches you. Your messages it had not read are cancelled then.`;
       });
       return { content: [{ type: "text", text }], details: undefined };
     },

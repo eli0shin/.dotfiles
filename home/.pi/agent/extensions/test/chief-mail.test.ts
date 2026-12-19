@@ -263,9 +263,13 @@ test("unlinking cancels what has not reached the session, and what has once the 
   const queued = await queueToSession(root, current, link.key, { text: "still here" });
   await unlinkPeer(root, current, link.key);
   await writeChiefMailState(root, current);
-  assert.equal((await mailHistory(root)).find((item) => item.id === queued.record.id)?.status, "cancelled");
+  assert.equal((await mailHistory(root)).find((item) => item.id === queued.record.id)?.status, "queued",
+    "only its machine can say it never got there");
   await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
   let history = await mailHistory(root);
+  assert.equal(history.find((item) => item.id === queued.record.id)?.status, "cancelled");
+  assert.equal(history.find((item) => item.id === queued.record.id)?.cancelReason, "unlinked before it reached the session's machine");
+  assert.equal(existsSync(join(sessionMailDirectory(root, "peer-4"), "inbox", `${queued.record.id}.json`)), false);
   assert.equal(history.find((item) => item.id === reached.record.id)?.status, "on-its-machine",
     "on its machine: only the session can say whether it read it");
   assert.equal(history.find((item) => item.id === late.id)?.status, "queued", "its last message still arrives");
@@ -303,7 +307,36 @@ test("a message the session read stays delivered when the unlink reaches its mac
   assert.equal(item?.cancelledAt, undefined);
 });
 
-test("a message an unlink cancelled while an exchange was already delivering it is settled by the session, not lost", async () => {
+test("a message whose exchange lost its answer before an unlink is settled by the session, not called cancelled", async () => {
+  const root = machineRoot("unlink-lost-answer");
+  const state = await readChiefMailState(root);
+  const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-lost", local: true, label: { role: "independent" } });
+  const { record } = await queueToSession(root, state, link.key, { text: "delivered, answer lost" });
+  await writeChiefMailState(root, state);
+  const lost: MailTransport = {
+    async exchange(_machine, request) {
+      await exchange(root, request);
+      throw new Error("hc exec timed out");
+    },
+  };
+  await runCourier(root, lost, { lock: unlocked });
+  const current = await readChiefMailState(root);
+  assert.deepEqual(current.outgoing, [record.id]);
+  await unlinkPeer(root, current, link.key);
+  await writeChiefMailState(root, current);
+  // The session's link still read linked, so its Pi read the message.
+  await markDeliveredFromChief(root, "peer-lost", record.id, 11);
+  await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  await runCourier(root, fakeTransport({ [HERE]: root }), { lock: unlocked });
+  const item = (await mailHistory(root)).find((other) => other.id === record.id);
+  assert.equal(item?.status, "delivered");
+  assert.equal(item?.deliveredAt, 11);
+  assert.equal(item?.cancelledAt, undefined);
+  const after = await readChiefMailState(root);
+  assert.deepEqual([after.outgoing, after.awaiting], [[], []]);
+});
+
+test("a message an unlink overtook while an exchange was delivering it is settled by the session, not lost", async () => {
   const root = machineRoot("unlink-race");
   const state = await readChiefMailState(root);
   const { link } = linkPeer(state, { machineId: HERE, sessionId: "peer-race", local: true, label: { role: "independent" } });

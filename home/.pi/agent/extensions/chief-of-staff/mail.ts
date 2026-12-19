@@ -449,12 +449,17 @@ export async function exchange(root: string, request: ExchangeRequest): Promise<
       response.rejected.push({ id: String(message.id), reason: "not a message from the Chief of Staff" });
       continue;
     }
+    const inbox = join(sessionMailDirectory(root, sessionId), "inbox", `${envelope.id}.json`);
     const current = links.get(sessionId) ?? await readSessionLink(root, sessionId);
     if (current?.state !== "linked" || current.linkId !== envelope.linkId) {
-      response.rejected.push({ id: envelope.id, reason: "the session is no longer linked" });
+      // An earlier exchange whose answer was lost may have delivered it:
+      // then it is here, and the session settles it.
+      const already = await readJson(inbox);
+      if (isEnvelope(already) && already.id === envelope.id && already.from === "chief-of-staff") response.accepted.push(envelope.id);
+      else response.rejected.push({ id: envelope.id, reason: "unlinked before it reached the session's machine" });
       continue;
     }
-    await createOnce(join(sessionMailDirectory(root, sessionId), "inbox", `${envelope.id}.json`), envelope);
+    await createOnce(inbox, envelope);
     response.accepted.push(envelope.id);
   }
 
@@ -613,22 +618,17 @@ export function linkPeer(state: ChiefMailState, target: LinkTarget, now = Date.n
   return { link, created: true };
 }
 
-// Ends a link. Messages to the session that have not reached its machine are
-// cancelled now; those already there wait for the session's Pi to settle
-// them: delivered if it had read them, cancelled if not.
+// Ends a link. Only the session's machine knows which of the messages still
+// queued here reached it (an exchange can deliver one and lose its answer),
+// so the next exchange decides: one there waits for the session's Pi to
+// settle it, delivered if it read it, cancelled if not; one not there is
+// cancelled.
 export async function unlinkPeer(root: string, state: ChiefMailState, key: string, now = Date.now()): Promise<PeerLink> {
   const link = state.links[key];
   if (!link || link.state !== "linked") throw new Error(`Session ${key} is not linked`);
   link.state = "unlinked";
   link.since = now;
   link.synced = false;
-  const remaining: string[] = [];
-  for (const id of state.outgoing) {
-    const record = await readMailRecord(root, id);
-    if (record?.peer === key) await writeMailRecord(root, { ...record, cancelledAt: now, cancelReason: "unlinked before it reached the session's machine" });
-    else remaining.push(id);
-  }
-  state.outgoing = remaining;
   return link;
 }
 
@@ -733,15 +733,11 @@ export async function applyExchange(
     if (link && link.linkId === update.linkId && link.state === update.state) link.synced = true;
   }
 
-  // Accepted on the machine: waiting for the session. One that unlinkPeer
-  // cancelled while this exchange ran is on the machine all the same, so
-  // the session settles it like any other.
+  // Accepted on the machine: waiting for the session.
   for (const id of response.accepted) {
+    if (!state.outgoing.includes(id)) continue;
     const record = await readMailRecord(root, id);
-    const waiting = state.outgoing.includes(id);
-    if (!record || (!waiting && !(record.cancelledAt && !record.acceptedAt))) continue;
-    const { cancelledAt: _c, cancelReason: _r, ...rest } = record;
-    await writeMailRecord(root, { ...rest, acceptedAt: now });
+    if (record) await writeMailRecord(root, { ...record, acceptedAt: now });
     state.outgoing = state.outgoing.filter((other) => other !== id);
     if (!state.awaiting.includes(id)) state.awaiting.push(id);
   }
