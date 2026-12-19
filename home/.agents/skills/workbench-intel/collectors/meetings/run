@@ -310,7 +310,7 @@ def check(raw: dict, spoken: list[dict], workbench: Path) -> dict:
         counters[kind] += 1
         item = {"id": f"{KINDS[kind]}{counters[kind]}", "kind": kind, "statement": statement, "passages": passages}
         if kind == "commitment":
-            item.update(owner_fields(entry, passages, item["id"], checks))
+            item.update(owner_fields(entry, passages, item["id"], checks, {t["speaker"] for t in spoken}))
         item["topics"] = [text(t, 60) for t in listed(entry.get("topics"))[:TOPICS] if isinstance(t, str) and t.strip()]
         links = []
         for link in listed(entry.get("links"))[:LINKS]:
@@ -323,10 +323,14 @@ def check(raw: dict, spoken: list[dict], workbench: Path) -> dict:
     return {"items": items, "unsupported": unsupported, "checks": checks}
 
 
-def owner_fields(entry: dict, passages: list[dict], item_id: str, checks: list[str]) -> dict:
+def owner_fields(entry: dict, passages: list[dict], item_id: str, checks: list[str], labels: set[str]) -> dict:
     """The owner as far as the transcript shows it. A name the transcript doesn't establish is never verified."""
     owner = text(entry.get("owner"), 80) or None
     speaker = text(entry.get("owner_speaker"), 80) or None
+    if speaker and speaker not in labels:
+        # A label no turn has is the model's invention: judge the owner as one who never speaks.
+        checks.append(f"{item_id}: dropped owner_speaker {speaker}, which no turn in the transcript has")
+        speaker = None
     status = entry.get("owner_status") if entry.get("owner_status") in OWNER_STATUSES else "ambiguous"
     note = text(entry.get("owner_note"), 300)
     speakers = {p["speaker"] for p in passages}

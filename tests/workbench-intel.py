@@ -676,6 +676,7 @@ TURNS = [
     ("Me", "3:40", "No idea. Let's find out later."),
     ("Others 1", "4:00", "The dashboard owners will handle the alerting change, I heard."),
     ("Others 2", "4:30", "Let me take the alerting change."),
+    ("Others 1", "4:45", "Robin, could you check the archive job?"),
 ]
 ACTION_ITEMS = "# Action Items & Decisions\n\n- Decision: CSV replaces JSON.\n- Eli: write the migration note.\n- Eli: update the alerting dashboard.\n"
 SUMMARY = "# Summary\n\nThe team chose CSV for the widget report.\n"
@@ -941,6 +942,30 @@ class MeetingsTests(Harness):
                       "The model reads Others 2 as Pat Example, which the transcript doesn't establish.", report)
         self.assertIn("Owner: Robin Sample (ambiguous). No cited passage names Robin Sample.", report)
         self.assertIn("Owner: Eli (assigned, acceptance not in the transcript).", report)
+
+    def test_an_invented_owner_speaker_counts_as_no_speaker(self):
+        mid = "EEEE8888-0000"
+        self.recording(mid)
+        unnamed = [{"speaker": "Others 1", "at": "4:00", "quote": "The dashboard owners will handle the alerting change"}]
+        naming = [{"speaker": "Others 1", "at": "4:45", "quote": "Robin, could you check the archive job?"}]
+        assigned = {"kind": "commitment", "statement": "Someone changes the alerting.", "owner_status": "assigned"}
+        self.evidence_for(mid, [
+            {**assigned, "owner": "Pat", "owner_speaker": "Pat", "passages": unnamed},  # a name as a label
+            {**assigned, "owner": "Pat", "owner_speaker": "Others 3", "passages": unnamed},  # a label no turn has
+            {**assigned, "owner": "Pat", "passages": unnamed},  # no label at all
+            {**assigned, "statement": "Robin checks the archive job.", "owner": "Robin", "owner_speaker": "Others 9",
+             "passages": naming},  # an invented label, but a cited turn names the owner
+        ])
+        self.refresh()
+        evidence = json.loads(self.artifact(mid, ".json"))
+        self.assertEqual([(i["owner"], i["owner_speaker"], i["owner_status"]) for i in evidence["items"]],
+                         [("Pat", None, "ambiguous"), ("Pat", None, "ambiguous"), ("Pat", None, "ambiguous"),
+                          ("Robin", None, "assigned")])
+        self.assertTrue(all("owner_inferred" not in i for i in evidence["items"]))
+        for item, label in (("C1", "Pat"), ("C2", "Others 3"), ("C4", "Others 9")):
+            self.assertIn(f"{item}: dropped owner_speaker {label}, which no turn in the transcript has", evidence["checks"])
+        for item in ("C1", "C2", "C3"):
+            self.assertIn(f"{item}: owner downgraded from assigned to ambiguous, no passage names Pat", evidence["checks"])
 
     def test_an_assignment_without_the_assigner_is_ambiguous(self):
         mid = "EEEE6666-0000"
