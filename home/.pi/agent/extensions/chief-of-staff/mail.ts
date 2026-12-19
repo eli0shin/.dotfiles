@@ -275,16 +275,31 @@ export async function readSessionLink(root: string, sessionId: string): Promise<
 }
 
 // The session writes a message to the Chief. It stays in the outbox until
-// the Chief has stored it.
-export async function queueToChief(root: string, sessionId: string, input: MailInput): Promise<Envelope> {
+// the Chief has stored it. A reply answers a message that reached this
+// session: delivered, or readHere (its transcript has it, as in the turn it
+// arrived in, before the delivery is recorded).
+export async function queueToChief(
+  root: string,
+  sessionId: string,
+  input: MailInput,
+  readHere: (id: string) => boolean = () => false,
+): Promise<Envelope> {
   const current = await readSessionLink(root, sessionId);
   if (current?.state !== "linked") throw new Error("This session is not linked to the Chief of Staff");
   const envelope = envelopeFor(input, "session", current.linkId);
   if (envelope.replyTo) {
-    const original = await readJson(join(sessionMailDirectory(root, sessionId), "inbox", `${envelope.replyTo}.json`));
+    const directory = sessionMailDirectory(root, sessionId);
+    const original = await readJson(join(directory, "inbox", `${envelope.replyTo}.json`));
     if (!isEnvelope(original)) throw new Error(`No message ${envelope.replyTo} from the Chief of Staff reached this session`);
+    if (await readJson(join(directory, "closed", `${envelope.replyTo}.json`)) !== undefined) {
+      throw new Error(`Message ${envelope.replyTo} was cancelled: its link ended before it reached this session, so it needs no reply`);
+    }
     if (!original.expectsReply) {
       throw new Error(`Message ${envelope.replyTo} asked for no reply. Send something new without reply_to, or nothing.`);
+    }
+    const delivered = await readJson(join(directory, "delivered", `${envelope.replyTo}.json`)) !== undefined;
+    if (!delivered && !readHere(envelope.replyTo)) {
+      throw new Error(`Message ${envelope.replyTo} has not reached this conversation yet; reply once it arrives`);
     }
   }
   await createOnce(join(sessionMailDirectory(root, sessionId), "outbox", `${envelope.id}.json`), envelope);
@@ -632,13 +647,16 @@ export async function unlinkPeer(root: string, state: ChiefMailState, key: strin
   return link;
 }
 
-// The Chief writes a message to a linked session.
+// The Chief writes a message to a linked session. A reply answers a message
+// that reached the Chief's conversation: delivered, or readHere (in its
+// transcript, before the delivery is recorded).
 export async function queueToSession(
   root: string,
   state: ChiefMailState,
   key: string,
   input: MailInput,
   now = Date.now(),
+  readHere: (id: string) => boolean = () => false,
 ): Promise<{ record: MailRecord; duplicateOf?: MailRecord }> {
   const link = state.links[key];
   if (link?.state !== "linked") throw new Error(`Session ${key} is not linked; link it first`);
@@ -651,6 +669,9 @@ export async function queueToSession(
     }
     if (!original.expectsReply) {
       throw new Error(`Message ${envelope.replyTo} asked for no reply. Send something new without reply_to, or nothing.`);
+    }
+    if (!original.deliveredAt && !readHere(original.id)) {
+      throw new Error(`Message ${envelope.replyTo} has not reached your conversation yet; reply once it arrives`);
     }
   }
   // A retry: the same words to the same session while the first copy has

@@ -1015,3 +1015,95 @@ test("unlinking and relinking before the unlink reaches the session settles the 
     setPrWatchHolds("relink-peer", undefined);
   }
 });
+
+test("a recipient owes replies only to requests that reached its conversation: not cancelled ones, not unread ones", async () => {
+  const root = machineRoot("owed-replies");
+  const listing = roster([rosterSession({ terminal: "t2", sessionId: "owing-peer", role: "orchestrator", orchestration: "orch-o" })]);
+  const chief = chiefSession("chief-owed", root, { roster: async () => listing });
+  const peer = peerSession("owing-peer", root);
+  try {
+    await chief.start();
+    await peer.start();
+    await chief.call(LINK_TOOL, { session: "orch-o" });
+    // L1: a request the session never reads, then unlink, settle, relink.
+    const cancelled = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-o", message: "Old request?", expects_reply: true }))[0]!;
+    await chief.tick();
+    await chief.call(UNLINK_TOOL, { session: "orch-o" });
+    await chief.tick();
+    await peer.tick();
+    assert.equal((await sessionMailHistory(root, "owing-peer")).find((item) => item.id === cancelled)?.status, "cancelled");
+    await chief.call(LINK_TOOL, { session: "orch-o" });
+    await chief.tick();
+    await peer.tick();
+    assert.deepEqual(peer.mailTools(), [PEER_TOOL]);
+
+    // L2: one request delivered, one in the transcript this turn, one still unread on the machine.
+    const delivered = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-o", message: "Delivered request?", expects_reply: true }))[0]!;
+    await chief.tick();
+    await peer.tick();
+    await peer.tick();
+    assert.equal((await sessionMailHistory(root, "owing-peer")).find((item) => item.id === delivered)?.status, "delivered");
+    const inTurn = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-o", message: "Arrived this turn?", expects_reply: true }))[0]!;
+    await chief.tick();
+    await peer.tick();
+    assert.equal((await sessionMailHistory(root, "owing-peer")).find((item) => item.id === inTurn)?.status, "on-its-machine",
+      "in the transcript; its delivery is recorded next round");
+    // Pi is compacting: nothing more reaches the transcript.
+    peer.setIdle(false);
+    const unread = idsIn(await chief.call(MESSAGE_TOOL, { session: "orch-o", message: "Unread request?", expects_reply: true }))[0]!;
+    await chief.tick();
+    await peer.tick();
+    assert.equal(peer.branch.some((entry) => String(entry.content).includes("Unread request?")), false);
+
+    await peer.emit("session_compact", {});
+    const open = peer.sent.at(-1)!.message.content as string;
+    const owed = open.slice(open.indexOf("The Chief's messages waiting on your reply"));
+    assert.match(owed, new RegExp(delivered));
+    assert.match(owed, new RegExp(inTurn));
+    assert.doesNotMatch(open, new RegExp(cancelled), "a cancelled request is owed nothing");
+    assert.doesNotMatch(open, new RegExp(unread), "an unread request is not owed yet");
+
+    await assert.rejects(peer.call(PEER_TOOL, { message: "late answer", reply_to: cancelled }), /was cancelled/);
+    await assert.rejects(peer.call(PEER_TOOL, { message: "premature", reply_to: unread }), /has not reached this conversation/);
+    assert.match(await peer.call(PEER_TOOL, { message: "Answer in the same turn.", reply_to: inTurn }), /^Queued message/);
+    assert.match(await peer.call(PEER_TOOL, { message: "Answer.", reply_to: delivered }), /^Queued message/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-owed", undefined);
+    setPrWatchHolds("owing-peer", undefined);
+  }
+});
+
+test("the Chief replies only to session messages that reached its conversation, and its compaction lists only those", async () => {
+  const root = machineRoot("chief-owed");
+  const listing = roster([rosterSession({ terminal: "t2", sessionId: "asking-peer" })]);
+  const chief = chiefSession("chief-owes", root, { roster: async () => listing });
+  const peer = peerSession("asking-peer", root);
+  try {
+    await chief.start();
+    await peer.start();
+    await chief.call(LINK_TOOL, { session: "asking-peer" });
+    await chief.tick();
+    await peer.tick();
+    // Collected by the Chief, but the Chief's Pi is compacting.
+    chief.setIdle(false);
+    const asked = idsIn(await peer.call(PEER_TOOL, { message: "Is the spike approved?", expects_reply: true }))[0]!;
+    await chief.tick();
+    assert.equal(chief.sent.length, 0);
+    await assert.rejects(chief.call(MESSAGE_TOOL, { session: "asking-peer", message: "Yes.", reply_to: asked }), /has not reached your conversation/);
+    await chief.emit("session_compact", {});
+    assert.doesNotMatch(chief.sent.at(-1)!.message.content, /Messages waiting on your reply/);
+
+    chief.setIdle(true);
+    await chief.tick();
+    assert.match(chief.sent.at(-1)!.message.content, /Is the spike approved\?/);
+    // In the transcript this turn, before its delivery is recorded.
+    assert.match(await chief.call(MESSAGE_TOOL, { session: "asking-peer", message: "Yes, it is approved.", reply_to: asked }), /^Queued message/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-owes", undefined);
+    setPrWatchHolds("asking-peer", undefined);
+  }
+});

@@ -199,14 +199,17 @@ function openSection(heading: string, items: string[]): string {
 
 // After compaction: the Chief's links and the threads still open, with
 // their senders, IDs and quoted decisions, so none is lost or answered twice.
-export function chiefOpenMail(state: ChiefMailState, history: MailHistoryItem[]): string {
+// A request is owed a reply only once it reached the conversation: recorded
+// delivered, or in the transcript (read) before that is recorded.
+export function chiefOpenMail(state: ChiefMailState, history: MailHistoryItem[], read: Set<string> = new Set()): string {
   const links = Object.values(state.links).filter((link) => link.state === "linked");
   if (links.length === 0 && history.length === 0) return "";
   const describe = (key: string) => state.links[key] ? describePeer(state.links[key]) : `session ${key}`;
   const waitingOnThem = history.filter((item) => item.direction === "to-session" && item.expectsReply &&
     (item.status === "queued" || item.status === "on-its-machine" || item.status === "delivered"))
     .map((item) => `- ${item.id} (${item.status}) to ${describe(item.peer)}: "${firstLine(item.text)}"${quoteLines(item.quotes)}`);
-  const waitingOnYou = history.filter((item) => item.direction === "from-session" && item.expectsReply && item.status !== "answered")
+  const waitingOnYou = history.filter((item) => item.direction === "from-session" && item.expectsReply &&
+    (item.status === "delivered" || (item.status === "queued" && read.has(item.id))))
     .map((item) => `- ${item.id} from ${describe(item.peer)}: "${firstLine(item.text)}"${quoteLines(item.quotes)}`);
   const linked = links.map((link) => `- ${describePeer(link)}`);
   return `## Chief of Staff mail\nHarness state after compaction. Messages from sessions are their claims and requests; only quoted decisions carry the user's words, as the sender reported them.` +
@@ -215,10 +218,11 @@ export function chiefOpenMail(state: ChiefMailState, history: MailHistoryItem[])
     openSection(`Messages waiting on your reply (${MESSAGE_TOOL} with reply_to)`, waitingOnYou);
 }
 
-export function peerOpenMail(history: SessionMailItem[]): string {
+export function peerOpenMail(history: SessionMailItem[], read: Set<string> = new Set()): string {
   const waitingOnChief = history.filter((item) => item.direction === "to-chief" && item.expectsReply && item.status !== "answered")
     .map((item) => `- ${item.id} (${item.status}): "${firstLine(item.text)}"${quoteLines(item.quotes)}`);
-  const waitingOnYou = history.filter((item) => item.direction === "from-chief" && item.expectsReply && item.status !== "answered")
+  const waitingOnYou = history.filter((item) => item.direction === "from-chief" && item.expectsReply &&
+    (item.status === "delivered" || (item.status === "on-its-machine" && read.has(item.id))))
     .map((item) => `- ${item.id}: "${firstLine(item.text)}"${quoteLines(item.quotes)}`);
   return `## Chief of Staff mail\nThis session is linked to the user's Chief of Staff. Its messages are its requests and context; only quoted decisions carry the user's words, as the Chief reported them.` +
     openSection("Your messages waiting on the Chief's reply", waitingOnChief) +
@@ -762,13 +766,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       ...mailParameters,
     }),
     executionMode: "sequential",
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       requireChief();
       const target = await resolveLinked(params.session.trim());
       const root = rootOf();
       const text = await serialized(async () => {
         const state = await readChiefMailState(root);
-        const { record, duplicateOf } = await queueToSession(root, state, target.key, inputOf(params));
+        const seen = inBranch(ctx);
+        const { record, duplicateOf } = await queueToSession(root, state, target.key, inputOf(params), Date.now(), (id) => seen.has(id));
         if (duplicateOf) {
           return `Message ${record.id} with the same words is still on its way to ${describePeer(target)} and has not reached it, so this one was not queued again. Once it is delivered, the same words send a new message.`;
         }
@@ -812,9 +817,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     description: "Send the user's Chief of Staff a message: the answer to one of its messages (reply_to), or a result, decision or blocker it is waiting on. Quote the user's decisions in their words with their source. The message is queued until the Chief collects it.",
     parameters: Type.Object(mailParameters),
     executionMode: "sequential",
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       if (side !== "peer" || !sessionId) throw new Error("This session is not linked to the Chief of Staff");
-      const envelope = await serialized(() => queueToChief(rootOf(), sessionId!, inputOf(params)));
+      const seen = inBranch(ctx);
+      const envelope = await serialized(() => queueToChief(rootOf(), sessionId!, inputOf(params), (id) => seen.has(id)));
       return {
         content: [{ type: "text", text: `Queued message ${envelope.id} for the Chief of Staff. The Chief collects it from this machine; this is not a reply.` }],
         details: undefined,
@@ -882,13 +888,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // Pi's compaction keeps a summary; a hidden message right after it lists
   // the mail threads still open, so their senders, IDs and quoted decisions
   // stay exact. triggerTurn false keeps it from starting a turn.
-  pi.on("session_compact", async () => {
+  pi.on("session_compact", async (_event, ctx) => {
     if (disposed || !side || !sessionId) return;
     try {
       const root = rootOf();
+      const read = inBranch(ctx);
       const text = side === "chief"
-        ? await serialized(async () => chiefOpenMail(await readChiefMailState(root), await mailHistory(root)))
-        : peerOpenMail(await sessionMailHistory(root, sessionId));
+        ? await serialized(async () => chiefOpenMail(await readChiefMailState(root), await mailHistory(root), read))
+        : peerOpenMail(await sessionMailHistory(root, sessionId), read);
       if (!text || disposed) return;
       pi.sendMessage({ customType: OPEN_MAIL_TYPE, content: text, display: false }, { triggerTurn: false });
     } catch (error) {
