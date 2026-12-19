@@ -512,6 +512,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   let labelTerminal: string | undefined;
   // Set once this process has labelled the terminal, so it also clears it.
   let labelled = false;
+  // Whether this session was last seen as an orchestrator (noteRole).
+  let wasOrchestrator = false;
   // Where the branch stood when the current run started: a report is about
   // what the run wrote after it.
   let runStart = 0;
@@ -1781,8 +1783,16 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // Whether this session reports an assignment on its own now: one recorded
   // as reporting, while this session is not an orchestrator. A session made
   // an orchestrator after the work reached it writes only on purpose too.
+  // PR Watch may shut down first and clear the role; its last value stands.
   function reportsNow(item: AssignmentBrief): boolean {
-    return item.reports && coordinationRole(sessionId) !== "orchestrator";
+    const orchestrator = prWatchHolds(sessionId) === undefined ? wasOrchestrator : coordinationRole(sessionId) === "orchestrator";
+    return item.reports && !orchestrator;
+  }
+
+  // The role PR Watch last showed while it held this session, read on the
+  // mail's own schedule and at each run, never in the middle of a role change.
+  function noteRole(): void {
+    if (prWatchHolds(sessionId) !== undefined) wasOrchestrator = coordinationRole(sessionId) === "orchestrator";
   }
 
   // Its Pi is exiting while it owns assignments that report: the Chief hears
@@ -2083,7 +2093,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     unsubscribe = onRoleChange(onRoleChanged);
     if (interval) clearInterval(interval);
     syncTools();
-    interval = setInterval(() => tick(), TICK_MS);
+    wasOrchestrator = false;
+    interval = setInterval(() => {
+      noteRole();
+      return tick();
+    }, TICK_MS);
     interval.unref?.();
     await tick();
   });
@@ -2117,6 +2131,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    noteRole();
     agentRunning = true;
     runStart = ctx.sessionManager.getBranch().length;
     void tick();
@@ -2126,6 +2141,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // it is sent again. The same ID twice is better than a lost message.
   // A linked session that owns assignments reports the run.
   pi.on("agent_settled", async (event, ctx) => {
+    noteRole();
     agentRunning = false;
     const seen = inBranch(ctx);
     for (const id of [...sent.keys()]) if (!seen.has(id)) sent.delete(id);

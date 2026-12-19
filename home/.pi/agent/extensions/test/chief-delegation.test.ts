@@ -747,6 +747,9 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
     assert.doesNotMatch(blocks().at(-1)!, /Report: automatic/);
     assert.equal((await readAssignment(root, "a1"))?.status, "help");
 
+    // PR Watch may shut down first and clear the role; its exit still sends nothing.
+    setCoordinationRole("promo-peer", undefined);
+    setPrWatchHolds("promo-peer", undefined);
     await peer.shutdown();
     listing.sessions = [];
     await chief.tick();
@@ -759,6 +762,34 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
     setChiefRole("chief-promoted", undefined);
     setPrWatchHolds("promo-peer", undefined);
     setCoordinationRole("promo-peer", undefined);
+  }
+});
+
+test("a session made an orchestrator sends no exit report, even before the Chief sees the change and after PR Watch shut down first", async () => {
+  const root = machineRoot("promoted-exit");
+  const { roster } = liveRoster([rosterSession({ terminal: "t63", sessionId: "quick-peer" })]);
+  const chief = chiefSession("chief-promoted-exit", root, { roster });
+  const peer = peerSession("quick-peer", root);
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "quick-peer", title: "Quick effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+    setCoordinationRole("quick-peer", "orchestrator");
+    await peer.tick();
+    // PR Watch's shutdown clears the role before the mail's runs.
+    setCoordinationRole("quick-peer", undefined);
+    setPrWatchHolds("quick-peer", undefined);
+    await peer.shutdown();
+    await chief.tick();
+    assert.doesNotMatch(chief.sent.map((item) => item.message.content as string).join("\n"), /Report: automatic|exited \(quit\)/);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-promoted-exit", undefined);
+    setPrWatchHolds("quick-peer", undefined);
+    setCoordinationRole("quick-peer", undefined);
   }
 });
 
