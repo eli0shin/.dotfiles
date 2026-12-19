@@ -4,7 +4,11 @@
 # orchestrator's conversation (docs/agents/hands-on.md in the dotfiles):
 #   hands-on <ticket>          the user takes the worker over
 #   hands-on --end <ticket>    the user hands it back; the worker sends its handoff
-#   hands-on --check <ticket>  exit 3 with the reason while the user directs it
+#   hands-on --check <ticket>  exit 3 with the reason while the user directs it,
+#                              or while it runs owing its handoff; exit 4,
+#                              printing its session ID, when it owes its
+#                              handoff and its Pi has exited, so spawn-worker
+#                              resumes that same session
 # The worker's PR Watch reads the same file and tells its conversation.
 
 set -o pipefail
@@ -96,6 +100,25 @@ def write_direction(record):
         raise
 
 
+def running(session_id):
+    """Whether a live Pi process holds this worker's role (pr-watch's claim)."""
+    path = os.path.join(directory, "holders", f"worker-{encode(session_id)}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            pid = json.load(handle).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 # The workers on the ticket's branch, as message-worker finds them.
 workers = []
 try:
@@ -137,9 +160,12 @@ if action == "check":
                   file=sys.stderr)
             raise SystemExit(3)
         if direction and direction.get("handoffOwed") is True:
-            # A new session would never send the old one's handoff.
+            # A new session would never send the old one's handoff: resume this one.
+            if not running(session_id):
+                print(session_id)
+                raise SystemExit(4)
             print(f"The user handed worker {ticket} back at {iso(direction['since'])}, but its handoff has not arrived yet. "
-                  "It sends it on its next run; resume it in its own session rather than starting a new one.",
+                  "Its Pi is running and sends it on its next run.",
                   file=sys.stderr)
             raise SystemExit(3)
     raise SystemExit(0)

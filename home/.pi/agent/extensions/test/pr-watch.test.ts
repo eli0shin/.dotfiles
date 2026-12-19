@@ -7124,10 +7124,10 @@ test("the user takes a worker over and hands it back in the orchestrator's conve
     assert.equal(ended.status, 0, ended.stderr);
     assert.match(ended.stdout, /It sends one handoff/);
     assert.equal(runHandsOn(["--end", "ticket-one"]).status, 1, "nothing left to hand back");
-    // Its handoff is owed: a new session would never send it, so no restart yet.
+    // Its handoff is owed and its Pi runs: no restart, since it sends the handoff itself.
     const owed = runHandsOn(["--check", "ticket-one"]);
     assert.equal(owed.status, 3);
-    assert.match(owed.stderr, /handoff has not arrived yet[\s\S]*resume it in its own session/);
+    assert.match(owed.stderr, /handoff has not arrived yet\. Its Pi is running and sends it on its next run\./);
 
     // Messages may be queued again, and wait for the handoff.
     const queued = runMessageWorker(["ticket-one", "Address review 81."]);
@@ -7303,5 +7303,36 @@ test("a stack merge from above a worker the user directs is refused, while the P
     assert.equal(await toolCall(mergeAsync(106)), undefined);
     assert.equal(await toolCall("gh stack merge --yes"), undefined);
     assert.equal(parent.execCalls.some((call) => call.args.includes("merge-async")), false);
+  });
+});
+
+test("a worker resumed in its own session after exiting owes the same handoff, and its next reply sends it once", async () => {
+  await withWorker(async (worker) => {
+    assert.equal(runHandsOn(["ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    assert.equal(runHandsOn(["--end", "ticket-one"]).status, 0);
+    await worker.runInboxPoll();
+    const notices = worker.sentMessages.length;
+    // Its Pi exits before the handoff; spawn-worker later reopens the same
+    // session, so only its saved state makes it a worker again.
+    await worker.shutdown();
+    const original = process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+    delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+    try {
+      await worker.startSession("startup");
+      await worker.runInboxPoll();
+      assert.equal(worker.sentMessages.length, notices, "no second notice; spawn-worker's message wakes it");
+      assert.match((await promptSections(worker)).hands_on ?? "", /Send your handoff now/);
+      worker.setBranchEntries([assistantEntry("assistant-resumed", "Resumed: parser done with the user, tests next.")]);
+      await worker.settleAgent();
+      const handoffs = await orchestratorInbox(worker);
+      assert.equal(handoffs.length, 1);
+      assert.match(handoffs[0].text, /Handoff:\nResumed: parser done with the user, tests next\./);
+      assert.equal(handoffs[0].worker.orchestrationId, "session-123");
+      assert.equal(workerDirectionFile(worker).handoffOwed, undefined);
+      assert.equal(runHandsOn(["--check", "ticket-one"]).status, 0);
+    } finally {
+      if (original !== undefined) process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = original;
+    }
   });
 });

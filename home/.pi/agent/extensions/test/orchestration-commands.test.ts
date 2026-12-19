@@ -831,6 +831,63 @@ test("spawn-worker rejects a model that does not name exactly one eligible model
   }
 });
 
+test("spawn-worker resumes, in its own session, a worker whose Pi exited owing its handoff, and leaves a running one alone", async () => {
+  const { root, fakeBin } = await fixture();
+  const calls = join(root, "calls");
+  await executable(join(fakeBin, "tickets"), "#!/bin/sh\nexit 0\n");
+  await executable(join(fakeBin, "git"), `#!/bin/sh
+case "$*" in
+  "branch --show-current") echo main ;;
+  "rev-parse --abbrev-ref --symbolic-full-name @{upstream}") echo origin/main ;;
+  "rev-parse --path-format=absolute --git-common-dir") echo /work/repo/.git ;;
+  show-ref*) exit 0 ;;
+  *) echo abc123 ;;
+esac
+`);
+  await executable(join(fakeBin, "repos"), `#!/bin/sh\nprintf 'repos %s\\n' "$*" >> ${JSON.stringify(calls)}\npwd\n`);
+  await fakeCore(fakeBin, { calls });
+  const stateRoot = join(root, "state");
+  const orchestration = join(stateRoot, "session-123");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(join(orchestration, "direction"), { recursive: true });
+  await writeFile(join(orchestration, "worker-one.json"), JSON.stringify({
+    version: 2, orchestrationId: "session-123", workerSessionId: "worker-one", revision: 1, branch: "042-widget", watchedPrs: [],
+  }));
+  await writeFile(join(orchestration, "direction", "worker-one.json"), JSON.stringify({
+    version: 1, orchestrationId: "session-123", workerSessionId: "worker-one", branch: "042-widget",
+    director: "orchestrator", since: Date.parse("2026-12-18T10:00:00Z"), by: "orchestrator", handoffOwed: true,
+  }));
+  const env = {
+    ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, TMPDIR: root, HC_TERMINAL_ID: "t4",
+    PI_ORCHESTRATION_SESSION_ID: "session-123", PI_PR_WATCH_STATE_DIR: stateRoot,
+  };
+  try {
+    // Its Pi still runs (a live process holds the worker's role): nothing starts.
+    await mkdir(join(orchestration, "holders"), { recursive: true });
+    await writeFile(join(orchestration, "holders", "worker-worker-one.json"), JSON.stringify({ version: 1, pid: process.pid, token: "t", sessionId: "worker-one", claimedAt: 1 }));
+    const running = spawnSync(spawnWorker, ["042-widget"], { encoding: "utf8", env });
+    assert.equal(running.status, 3, running.stderr);
+    assert.match(running.stderr, /handoff has not arrived yet\. Its Pi is running and sends it on its next run\./);
+    await assert.rejects(readFile(calls));
+
+    // Its Pi exited, leaving a claim nobody holds: the same session is resumed, linked to this orchestration.
+    await writeFile(join(orchestration, "holders", "worker-worker-one.json"), JSON.stringify({ version: 1, pid: 2 ** 30, token: "t", sessionId: "worker-one", claimedAt: 1 }));
+    const resumed = spawnSync(spawnWorker, ["042-widget"], { encoding: "utf8", env });
+    assert.equal(resumed.status, 0, resumed.stderr);
+    const log = await readFile(calls, "utf8");
+    assert.match(log, /^repos work --no-tmux 042-widget$/m, "it reuses the worktree");
+    const launcher = log.match(/<(\/[^>]*pi-worker\.[A-Za-z0-9]+)>/)?.[1];
+    assert.ok(launcher, "launched through spawn-worker's own launcher");
+    const script = await readFile(launcher, "utf8");
+    await rm(launcher, { force: true });
+    assert.match(script, /^export PI_PARENT_ORCHESTRATION_SESSION_ID=session-123$/m);
+    assert.match(script, /^exec pi --session worker-one \$'<orchestrator-message>\\nNot a user message\.\\n\\nYour orchestrator started your Pi again in this same session\..*call worker_direction with user_directs false/m);
+    assert.doesNotMatch(script, /ticket-worker/, "the session keeps its ticket; it is not handed it again");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("spawn-worker refuses to restart a worker the user is hands-on with, before touching anything", async () => {
   const { root, fakeBin } = await fixture();
   const called = join(root, "called");
