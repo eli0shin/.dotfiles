@@ -1079,6 +1079,33 @@ export function commandDirectory(
 // Returns the positional arguments of each `gh <group> <subcommand>` in a shell
 // command, with `-R owner/repo` applied to bare PR numbers. Flag values are
 // skipped so `--json number` or `--remote origin` never reads as a target.
+// The positional arguments after `gh <group> <subcommand>` and its -R repo.
+// Flag values are skipped, and a redirect (2>&1, > file) ends the command.
+function subcommandArguments(args: string[]): { repo?: string; positional: string[] } {
+  let repo: string | undefined;
+  const positional: string[] = [];
+  for (let position = 0; position < args.length; position += 1) {
+    const token = args[position] ?? "";
+    if (!token) continue;
+    if (token === "-R" || token === "--repo") {
+      repo = args[position + 1];
+      position += 1;
+      continue;
+    }
+    if (token.startsWith("--repo=")) {
+      repo = token.slice("--repo=".length);
+      continue;
+    }
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && VALUE_FLAGS.has(token)) position += 1;
+      continue;
+    }
+    if (/^\d*[<>]/.test(token)) break;
+    positional.push(token);
+  }
+  return { repo, positional };
+}
+
 export function commandTargets(command: string, group: "pr" | "stack", subcommands: string[]): string[] {
   const targets: string[] = [];
   for (const tokens of commandSegments(command)) {
@@ -1088,28 +1115,7 @@ export function commandTargets(command: string, group: "pr" | "stack", subcomman
     );
     if (index < 0) continue;
 
-    let repo: string | undefined;
-    const positional: string[] = [];
-    const args = tokens.slice(index + 3);
-    for (let position = 0; position < args.length; position += 1) {
-      const token = args[position] ?? "";
-      if (!token) continue;
-      if (token === "-R" || token === "--repo") {
-        repo = args[position + 1];
-        position += 1;
-        continue;
-      }
-      if (token.startsWith("--repo=")) {
-        repo = token.slice("--repo=".length);
-        continue;
-      }
-      if (token.startsWith("-")) {
-        if (!token.includes("=") && VALUE_FLAGS.has(token)) position += 1;
-        continue;
-      }
-      if (/^\d*[<>]/.test(token)) break;
-      positional.push(token);
-    }
+    const { repo, positional } = subcommandArguments(tokens.slice(index + 3));
 
     for (const token of positional) {
       const number = token.match(/^#?(\d+)$/)?.[1];
@@ -1139,8 +1145,17 @@ export function mergeTargets(command: string): MergeTarget[] {
     for (const ref of commandTargets(command, group, ["merge"])) {
       const url = ref.match(/^https?:\/\/[^\s/]+\/([^\s/]+\/[^\s/]+)\/pull\/(\d+)$/);
       if (url) targets.push({ ref, repo: url[1], number: Number(url[2]) });
-      else if (/^\d+$/.test(ref)) targets.push({ ref, number: Number(ref) });
-      else targets.push({ ref });
+      // gh stack merge reads a bare number as a stack number first, so it
+      // names no PR for certain.
+      else if (/^\d+$/.test(ref) && group === "pr") targets.push({ ref, number: Number(ref) });
+      else targets.push({ ref: group === "stack" ? `stack ${ref}` : ref });
+    }
+  }
+  // With no argument, gh stack merge merges the current branch's stack.
+  for (const tokens of commandSegments(command)) {
+    const gh = tokens.findIndex((token, position) => token === "gh" && tokens[position + 1] === "stack" && tokens[position + 2] === "merge");
+    if (gh >= 0 && subcommandArguments(tokens.slice(gh + 3)).positional.length === 0) {
+      targets.push({ ref: "the current branch's stack" });
     }
   }
   for (const tokens of commandSegments(command)) {

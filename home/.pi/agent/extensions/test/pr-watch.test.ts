@@ -7242,11 +7242,21 @@ test("a stack merge from above a worker the user directs is refused, while the P
       ((await parent.handlers.get("tool_call")?.({ toolName: "bash", input: { command } }, parent.ctx)) as any)?.reason as string | undefined;
     const mergeAsync = (number: number) => `gh api -X PUT repos/eli0shin/repos/pulls/${number}/merge-async -f sha=abc${number} -f merge_method=squash -f merge_action=direct_merge`;
     assert.match(await toolCall(mergeAsync(106)) ?? "", /hands-on with worker stack-held .*merging #106, which would take its PR #105 along from beneath it in the stack, waits .*The PRs beneath its PR can merge now\./);
-    assert.match(await toolCall("gh stack merge 106") ?? "", /would take its PR #105 along/);
+    // gh stack merge names a stack, not a PR, so it can't rule the hold out.
+    assert.match(await toolCall("gh stack merge 106") ?? "", /merging stack 106, which could take its PR along in a stack, waits .*merge the ready PRs beneath its PR one at a time by number\./);
+    assert.match(await toolCall("gh stack merge --yes --squash") ?? "", /merging the current branch's stack, which could take its PR along/);
+    assert.match(await toolCall("cd /work && gh stack merge") ?? "", /the current branch's stack/);
+    // Redirects end the arguments, as for every other gh command.
+    for (const command of ["gh stack merge --yes 2>&1", "gh stack merge --yes > merge.log", "gh stack merge --yes 2>&1 | tail -5", "gh stack merge 106 2>&1"]) {
+      assert.match(await toolCall(command) ?? "", /which could take its PR along in a stack/, command);
+    }
+    assert.match(await toolCall(`${mergeAsync(106)} 2>&1 | tail -3`) ?? "", /would take its PR #105 along/);
     assert.match(await toolCall(mergeAsync(105)) ?? "", /merging its PR \(#105\)/);
     // Ready work below the hold and in another stack keeps moving.
     assert.equal(await toolCall(mergeAsync(104)), undefined);
     assert.equal(await toolCall("gh pr merge 104 --squash --match-head-commit abc104"), undefined);
+    assert.equal(await toolCall("gh pr merge 104 --squash 2>&1 | tail -3"), undefined);
+    assert.equal(await toolCall(`${mergeAsync(104)} 2>&1`), undefined);
     assert.equal(await toolCall(mergeAsync(107)), undefined);
 
     // A stack that can't be read while a hold exists is refused, not guessed at.
@@ -7258,6 +7268,7 @@ test("a stack merge from above a worker the user directs is refused, while the P
     await writeFile(join(directory, "worker-held.json"), JSON.stringify({ ...held, director: "orchestrator", since: since + 60_000 }));
     await parent.runInboxPoll();
     assert.equal(await toolCall(mergeAsync(106)), undefined);
+    assert.equal(await toolCall("gh stack merge --yes"), undefined);
     assert.equal(parent.execCalls.some((call) => call.args.includes("merge-async")), false);
   });
 });
