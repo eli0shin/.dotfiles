@@ -99,6 +99,10 @@ export type Assignment = {
   direction?: AssignmentDirection;
   quotes: Quote[];
   map?: string;
+  // The background evidence it acts on, such as a meeting's
+  // meeting:<recording>@r<revision>#C2, recorded so the other assignments on
+  // the same evidence can be named.
+  evidence?: string[];
   owner: AssignmentOwner;
   place: AssignmentPlace;
   // The owner's own Pi reports each settled or failed run and its exit
@@ -142,6 +146,20 @@ const ASSIGNMENT_ID = /^a[1-9]\d{0,8}$/;
 
 export function isAssignmentId(value: unknown): value is string {
   return typeof value === "string" && ASSIGNMENT_ID.test(value);
+}
+
+// Evidence keys compare without case or surrounding space.
+export function evidenceKey(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+// Assignments already acting on any of these evidence keys, open ones first.
+export function sameEvidence(assignments: Assignment[], keys: string[] | undefined): Assignment[] {
+  const wanted = new Set((keys ?? []).map(evidenceKey).filter(Boolean));
+  if (wanted.size === 0) return [];
+  return assignments
+    .filter((assignment) => (assignment.evidence ?? []).some((key) => wanted.has(evidenceKey(key))))
+    .sort((a, b) => Number(isOpen(b.status)) - Number(isOpen(a.status)) || b.createdAt - a.createdAt);
 }
 
 export function isOpen(status: AssignmentStatus): status is OpenStatus {
@@ -238,6 +256,7 @@ export type AssignmentDraft = {
   handsOn?: boolean;
   quotes?: Quote[];
   map?: string;
+  evidence?: string[];
   owner: AssignmentOwner;
   place?: AssignmentPlace;
   reports: boolean;
@@ -258,7 +277,9 @@ export function checkDraft(draft: AssignmentDraft): AssignmentDraft {
   if (authorized.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} authorizations fit in one assignment`);
   const destination = clean(draft.destination, MAX_FIELD, "destination") || undefined;
   const map = clean(draft.map, MAX_TITLE, "map") || undefined;
-  return { ...draft, title, task, expected, limits, authorized, destination, map };
+  const evidence = [...new Set((draft.evidence ?? []).map((key) => evidenceKey(clean(key, MAX_TITLE, "evidence key"))).filter(Boolean))];
+  if (evidence.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} evidence keys fit in one assignment`);
+  return { ...draft, title, task, expected, limits, authorized, destination, map, evidence };
 }
 
 // Writes a new assignment, prepared, with the next free id. check sees the
@@ -292,6 +313,7 @@ export async function createAssignment(
       handsOn: draft.handsOn ?? false,
       quotes: draft.quotes ?? [],
       ...(draft.map ? { map: draft.map } : {}),
+      ...(draft.evidence && draft.evidence.length > 0 ? { evidence: draft.evidence } : {}),
       owner: draft.owner,
       place: draft.place ?? {},
       reports: draft.reports,
@@ -597,6 +619,7 @@ export function describeAssignment(assignment: Assignment, options: { where?: st
   lines.push(`  expected: ${assignment.expected}`);
   if (assignment.destination) lines.push(`  destination: ${assignment.destination}`);
   if (assignment.map) lines.push(`  map: ${assignment.map}`);
+  if ((assignment.evidence ?? []).length > 0) lines.push(`  evidence: ${assignment.evidence!.join(", ")}`);
   if ((assignment.authorized ?? []).length > 0) lines.push(`  authorized: ${assignment.authorized.join("; ")}`);
   if (assignment.handsOn) lines.push("  hands-on review by the user before it is final");
   const direction = assignment.direction;

@@ -72,7 +72,7 @@ function isOrchestrator(): boolean {
 }
 
 // Harness deliveries some sessions stored with the user role.
-export const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification|chief-of-staff-message|session-message|assignment-notice)>/;
+export const HARNESS_WRAPPER = /^\s*<(?:pr-watch-harness-notification|orchestrator-message|worker-message|user-answer|slack-watch-harness-notification|chief-of-staff-message|session-message|assignment-notice|intel-notice)>/;
 
 type SummarizedMessage = SessionBeforeCompactEvent["preparation"]["messagesToSummarize"][number];
 

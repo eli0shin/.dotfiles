@@ -1411,7 +1411,9 @@ export default function prWatch(pi: ExtensionAPI): void {
         ? ORCHESTRATOR_TOOLS
         : state.workerOrchestrationSessionId
           ? ["ask_orchestrator", WORKER_DIRECTION_TOOL]
-          : isChief() ? questionTools : ["orchestrate", ...questionTools];
+          : isChief()
+            ? [...questionTools, ...(chiefRole(currentSessionId) === "held" ? ["yield_turn"] : [])]
+            : ["orchestrate", ...questionTools];
     // The Chief has no watch tools; other sessions get them back in place.
     const chief = isChief();
     const active = pi.getActiveTools();
@@ -4886,7 +4888,7 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   // Asked to write nothing, models still close a routine turn with a status
   // line. A terminating tool gives them a way to end it: Pi skips the model
-  // call that would follow.
+  // call that would follow. Orchestrators and the Chief of Staff have it.
   pi.registerTool({
     name: "yield_turn",
     label: "Yield",
@@ -4894,7 +4896,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     parameters: Type.Object({}),
     executionMode: "sequential",
     async execute() {
-      if (!state.orchestrationSessionId) throw new Error("This session is not an orchestrator");
+      if (!state.orchestrationSessionId && !(isChief() && chiefRole(currentSessionId) === "held")) throw new Error("This session is not an orchestrator or the Chief of Staff");
       return { content: [{ type: "text", text: "Yielded." }], details: undefined, terminate: true };
     },
   });

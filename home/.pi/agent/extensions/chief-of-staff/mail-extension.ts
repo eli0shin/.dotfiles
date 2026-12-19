@@ -44,6 +44,7 @@ import {
   openAssignments,
   pendingNotices,
   readAssignment,
+  sameEvidence,
   resolveAssignment,
   statusWords,
   writeAssignment,
@@ -1498,6 +1499,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     destination?: string;
     hands_on?: boolean;
     quotes?: Quote[];
+    evidence?: string[];
   };
 
   function draftOf(params: DelegateParams, rest: Pick<AssignmentDraft, "kind" | "owner" | "place" | "reports" | "launched" | "map">): AssignmentDraft {
@@ -1510,12 +1512,21 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       destination: params.destination,
       handsOn: params.hands_on === true,
       quotes: params.quotes,
+      evidence: params.evidence,
       ...rest,
     };
   }
 
   async function localDirectory(path: string): Promise<void> {
     if (!(await stat(path).catch(() => undefined))?.isDirectory()) throw new Error(`${path} is not a folder on this machine`);
+  }
+
+  // Other assignments on the same evidence, for the Chief to weigh: they
+  // never stop a dispatch.
+  async function evidenceNote(assignment: Assignment): Promise<string> {
+    const others = sameEvidence(await allAssignments(rootOf()), assignment.evidence).filter((other) => other.id !== assignment.id);
+    if (others.length === 0) return "";
+    return ` Other assignments on the same evidence: ${others.map((other) => `${other.id} ("${other.title}", ${other.status}${other.resolution ? `: ${other.resolution.note}` : ""}) on ${(other.evidence ?? []).join(", ")}`).join("; ")}.`;
   }
 
   function ownedNote(others: Assignment[]): string {
@@ -1538,7 +1549,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.`;
+    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
   }
 
   async function startOrchestrator(params: Partial<DelegateParams> & { map: string; cwd: string; expected: string; machine?: string }): Promise<string> {
@@ -1567,13 +1578,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       destination: params.destination,
       hands_on: params.hands_on,
       quotes: params.quotes,
+      evidence: params.evidence,
     }, { kind: "orchestrator", owner, map, place: { cwd, space }, reports: false, launched: true }),
     { role: "orchestrator", title, cwd, ...(machine.name ? { machineName: machine.name } : {}) });
     const started = await launchOwner(assignment, {
       sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started orchestrator ${started.id} for map ${map}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns its tickets, workers, PRs and reviews and writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.`;
+    return `Recorded and started orchestrator ${started.id} for map ${map}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns its tickets, workers, PRs and reviews and writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.${await evidenceNote(started)}`;
   }
 
   async function assignSession(params: DelegateParams & { session: string; map?: string }): Promise<string> {
@@ -1595,7 +1607,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       launched: false,
     }), labelOf(session));
     const link = (await serialized(() => readChiefMailState(root))).links[key];
-    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}`;
+    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}${await evidenceNote(assignment)}`;
   }
 
   async function listAssignments(all: boolean): Promise<string> {
@@ -1829,6 +1841,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     destination: Type.Optional(Type.String({ description: "Where the result lands: a file, form, ticket, document or URL." })),
     hands_on: Type.Optional(Type.Boolean({ description: "True when the user reviews the result in person before it is final, such as a form to check before it is submitted. It then stays open after its result arrives until you resolve it with the user." })),
     quotes: Type.Optional(Type.Array(QuoteSchema, { maxItems: MAX_QUOTES, description: "The user's decisions for this work, in their words, with where they said them." })),
+    evidence: Type.Optional(Type.Array(Type.String(), { description: "The evidence keys this acts on, as an <intel-notice> or read_briefing gives them: meeting:<recording>@r<revision> (with #<item id> for an item in that meeting's file), material:<collector>:<artifact>, collector:<name> or question:<store>/<id>. They are recorded with the assignment, and list_assignments and this tool's result name other assignments on the same evidence." })),
   };
 
   function textResult(text: string) {
@@ -1866,6 +1879,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       destination: delegateParameters.destination,
       hands_on: delegateParameters.hands_on,
       quotes: delegateParameters.quotes,
+      evidence: delegateParameters.evidence,
       machine: Type.Optional(Type.String({ description: "The machine to run it on, by its name in list_sessions; this machine when left out." })),
     }),
     executionMode: "sequential",

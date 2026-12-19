@@ -1359,3 +1359,31 @@ test("a handoff still owed on one assignment never takes a report about another"
     setPrWatchHolds("two-peer", undefined);
   }
 });
+
+test("assignments record the evidence they act on, and each dispatch names the others on it; none is refused", async () => {
+  const root = machineRoot("evidence");
+  const { roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const ids = ["errand-evidence-1", "errand-evidence-2", "errand-evidence-3"];
+  const chief = chiefSession("chief-evidence", root, { roster, launcher, newSessionId: () => ids.shift() ?? "spare" });
+  try {
+    await chief.start();
+    const evidence = ["meeting:2026-12-18-synthetic@r1#C1"];
+    const first = await chief.call(ERRAND_TOOL, { title: "Prep the outline", task: "Draft the synthetic outline.", expected: "An outline.", evidence });
+    assert.match(first, /Recorded and started errand a1/);
+    assert.doesNotMatch(first, /Other assignments on the same evidence/);
+    assert.deepEqual((await readAssignment(root, "a1"))?.evidence, ["meeting:2026-12-18-synthetic@r1#c1"]);
+    // The Chief chose to dispatch again: it goes through, with the earlier one in view.
+    const second = await chief.call(ERRAND_TOOL, { title: "Prep it again", task: "Draft it.", expected: "An outline.", evidence: [" Meeting:2026-12-18-synthetic@R1#c1 "] });
+    assert.match(second, /Recorded and started errand a2/);
+    assert.match(second, /Other assignments on the same evidence: a1 \("Prep the outline", dispatched\) on meeting:2026-12-18-synthetic@r1#c1\./);
+    await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "Outline accepted." });
+    assert.match(await chief.call(ERRAND_TOOL, { title: "Again", task: "Draft it.", expected: "An outline.", evidence }),
+      /errand a3.*Other assignments on the same evidence: a2 \("Prep it again", dispatched\) on [^;]+; a1 \("Prep the outline", done: Outline accepted\.\)/s);
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /evidence: meeting:2026-12-18-synthetic@r1#c1/);
+    assert.equal(launches.length, 3);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-evidence", undefined);
+  }
+});
