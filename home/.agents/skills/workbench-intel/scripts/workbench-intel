@@ -507,7 +507,8 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     tree = add_worktree(name, base)
     env = {
         **os.environ,
-        "PATH": os.pathsep.join(PATH_DIRS + [os.environ.get("PATH", "")]),
+        # The LaunchAgent's PATH is PATH_DIRS; a refresh keeps the caller's PATH first.
+        "PATH": os.pathsep.join([p for p in os.environ.get("PATH", "").split(os.pathsep) if p] + PATH_DIRS),
         "WORKBENCH_DIR": str(tree),
         "WORKBENCH_INTEL_CHECKOUT": str(workbench_dir()),
         "WORKBENCH_INTEL_COLLECTOR": name,

@@ -68,23 +68,27 @@ Consumers read `workbench-intel status --json`, not `status.json` directly. Its 
 
 ## An unattended Pi collector
 
-The model in a collector reads untrusted text: PR bodies, Slack messages, meeting transcripts. Its capabilities come from the command line and the guard, not from its prompt. To run a Workbench skill, start Pi the way [`collectors/ffs-changes/run`](collectors/ffs-changes/run) does:
+The model in a collector reads untrusted text: PR bodies, Slack messages, meeting transcripts. Its capabilities come from the tools it is given, not from its prompt, and it gets no shell. [`collectors/ffs-changes/run`](collectors/ffs-changes/run) is the pattern:
 
-- `--print --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-approve --tools read,bash,edit,write`, then `--skill` for each skill the scan follows. There is no PR Watch, Slack watch, `ask_user`, orchestration, MCP or other skill.
-- `-e ~/.pi/agent/extensions/workbench-intel/guard.ts`. Its bash rules:
-  - **Allowlisted programs:** only these run, each in its read forms: git history and `fetch` from a named remote; `gh` reads and GET `gh api`; the read subcommands of `slackcli`, `ldcli` and `acli`; and text tools (`rg`, `fd`, `jq`, `sed` without `e`/`w`, …). No interpreter, network client, dynamic program name, or shell reading a script the model was handed runs.
-  - **Trusted scripts:** scripts under `WORKBENCH_INTEL_TRUSTED_COMMANDS`, the collector's committed skill scripts, run unexamined. Only their `--out` paths are checked, and a script inside a write root is never trusted.
-  - **Writes:** only under `WORKBENCH_INTEL_WRITE_ROOTS` and temp, through write, edit, redirects or file commands.
-  - **Repositories:** git and gh never run in a directory the model can write, where planted repository config could run commands. Environment assignments that change how programs run (`PATH`, `GIT_*`, proxies) are refused.
-- `-e` the extension that provides the default model's provider (`~/.pi/agent/extensions/<provider>/index.ts`), because `--no-extensions` drops it too.
-- `--session-dir "$WORKBENCH_INTEL_RUN_DIR/session"`, so the transcript stays private and gets pruned with its run.
-- A prompt that tells the skill this run is unattended, that the runner commits, and that its final reply takes the place of any message to Eli.
+1. **Trusted collection first.** `run` itself runs the skill's own collection script (`gather`) for the window, outside the model, with only the window bounds and an output path in the run directory as input. A failed gather fails the run before the model starts.
+2. **The model gets only the collector tools.** Pi runs with `--print --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-approve`, and `--tools` naming only the tools of [`~/.pi/agent/extensions/workbench-intel/collector.ts`](../../../.pi/agent/extensions/workbench-intel/collector.ts), loaded with `-e`. There is no `bash`, no built-in file tool, no PR Watch, Slack watch, `ask_user`, orchestration or MCP. Without that extension the model has no tools at all, so a missing extension fails closed before it can act.
+3. **Each tool is a bounded, data-only operation.** It runs a fixed argv, never a shell. The model supplies validated values (a PR number, an `owner/name`, a revision, a flag key, a channel ID, a search query placed after `--`), never flags or commands:
+   - **Files:** `read_file`, `list_files` and `search_files` read under `WORKBENCH_INTEL_READ_ROOTS`; `write_file` and `edit_file` write under `WORKBENCH_INTEL_WRITE_ROOTS`. Paths are resolved through symlinks before they are checked.
+   - **GitHub:** `github_pr` (view or diff) and `github_search_prs`.
+   - **Local git:** `git_log`, `git_show` and `git_file` on the clones in `WORKBENCH_INTEL_GIT_REPOS`, which the model can't write.
+   - **Other services:** `launchdarkly_flag`, `slack_conversation` (the Slack skill's reader script, `WORKBENCH_INTEL_SLACK_READER`), `slack_search` and `jira_issue`.
 
-The guard writes `guard-loaded.json` to the run directory when Pi loads it. A collector fails the run when the file is missing, so nothing from an unguarded run lands.
+   Any other tool call is refused. A collector that needs a new kind of read adds a tool there rather than a shell.
+4. **The skill's text goes in the prompt**, along with the window, the dossier's path, which tool replaces each command the skill names, and the instruction that its final reply takes the place of any message to Eli. The runner commits.
+5. `-e` the extension that provides the default model's provider (`~/.pi/agent/extensions/<provider>/index.ts`), because `--no-extensions` drops it too, and `--session-dir "$WORKBENCH_INTEL_RUN_DIR/session"`, so the transcript stays private and is pruned with its run.
 
-Judge the outcome from files, not from the reply. `ffs-changes` requires the skill's `Covers-Through` cursor to move forward, and counts a new dated report as material.
+The extension writes `tools-loaded.json` to the run directory when Pi loads it, and a collector discards a run without it.
 
-Limits: the model can read any file the account can, and the trusted scripts and read commands still send queries to GitHub, Slack, LaunchDarkly and Jira.
+Judge the outcome from files, not from the reply. `ffs-changes` requires the skill's `Covers-Through` cursor to land exactly on the window's end, and counts a new dated report as material.
+
+Limits:
+- **Reads:** the model reads everything under its read roots. Its search queries, PR numbers and repository names still reach GitHub, Slack, LaunchDarkly and Jira as read requests.
+- **Trusted scripts:** the skill's collection script and the Slack reader run as committed, unexamined.
 
 ## Testing
 

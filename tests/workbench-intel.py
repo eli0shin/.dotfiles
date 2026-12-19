@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "home/.agents/skills/workbench-intel/scripts/workbench-intel"
 REAL_COLLECTORS = ROOT / "home/.agents/skills/workbench-intel/collectors"
-GUARD = ROOT / "home/.pi/agent/extensions/workbench-intel/guard.ts"
+EXTENSION = ROOT / "home/.pi/agent/extensions/workbench-intel/collector.ts"
 
 LAUNCHCTL = """#!/bin/sh
 printf '%s\\n' "$*" >> "$LAUNCHCTL_CALLS"
@@ -61,16 +61,20 @@ EOF
 # Stands in for `pi --print` running the ffs-changes skill, per STUB_PI.
 STUB_PI = """#!/usr/bin/env python3
 import json, os, sys, pathlib
+keys = ("WORKBENCH_INTEL_READ_ROOTS", "WORKBENCH_INTEL_WRITE_ROOTS", "WORKBENCH_INTEL_GIT_REPOS", "WORKBENCH_INTEL_SLACK_READER")
 pathlib.Path(os.environ["PI_ARGS"]).write_text(json.dumps(
-    {"argv": sys.argv[1:], "cwd": os.getcwd(), "trusted": os.environ.get("WORKBENCH_INTEL_TRUSTED_COMMANDS")}))
+    {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in keys},
+     "gathered": pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "dossier.md").is_file()}))
 mode = os.environ.get("STUB_PI", "quiet")
-if mode != "noguard":  # the real guard records this when Pi loads it
-    pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "guard-loaded.json").write_text("{}")
+if mode != "notools":  # the real collector extension records this when Pi loads it
+    pathlib.Path(os.environ["WORKBENCH_INTEL_RUN_DIR"], "tools-loaded.json").write_text("{}")
 efforts = pathlib.Path("changes/efforts.md")
 if mode == "crash":
     print("provider error", file=sys.stderr); sys.exit(1)
 if mode == "unreachable":
     print("GitHub: gh auth expired"); sys.exit(0)
+if mode == "wrong-cursor":
+    os.environ["STUB_THROUGH"] = "2026-12-18T17:30:00Z"
 through = os.environ["STUB_THROUGH"]
 text = efforts.read_text()
 efforts.write_text(text.replace(text.splitlines()[1], "Covers-Through: " + through))
@@ -81,6 +85,14 @@ if mode == "material":
     print("# FFS changes, Dec 18 12:00 PM – 1:00 PM")
 else:
     print("Nothing material, Dec 18 12:00 PM – 1:00 PM.")
+"""
+
+# The skill's gather script: records its arguments and writes the dossier, or fails.
+STUB_GATHER = """#!/bin/sh
+printf '%s\\n' "$*" > "$GATHER_ARGS"
+[ "$STUB_GATHER" = fail ] && { echo "gh: HTTP 401" >&2; exit 1; }
+while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done
+echo "# Dossier" > "$out"
 """
 
 EFFORTS = "---\nCovers-Through: 2026-12-18T17:00:00Z\n---\n\n# Efforts\n\n## Synthetic effort\n"
@@ -466,7 +478,8 @@ class FfsChangesTests(Harness):
     def setUp(self):
         super().setUp()
         self.env["WORKBENCH_INTEL_COLLECTORS_DIR"] = str(REAL_COLLECTORS)
-        write(self.workbench / ".agents/skills/ffs-changes/SKILL.md", "---\nname: ffs-changes\n---\n")
+        write(self.workbench / ".agents/skills/ffs-changes/SKILL.md", "---\nname: ffs-changes\n---\n\n# FFS changes\n\nZoom out.\n")
+        write(self.workbench / ".agents/skills/ffs-changes/scripts/gather", STUB_GATHER, 0o755)
         write(self.workbench / "changes/efforts.md", EFFORTS)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "changes: seed")
@@ -474,12 +487,13 @@ class FfsChangesTests(Harness):
         write(self.agent_dir / "settings.json", json.dumps({"defaultProvider": "fake-bridge"}))
         write(self.agent_dir / "extensions/fake-bridge/index.ts", "export default () => {};\n")
         self.skills = self.home / ".agents/skills"
-        for name in ("search-meetings", "slack"):
-            write(self.skills / name / "SKILL.md", f"---\nname: {name}\n---\n")
         self.env.update({
             "WORKBENCH_INTEL_AGENTS_SKILLS": str(self.skills),
+            "WORKBENCH_INTEL_MEETINGS_DIR": str(self.tmp / "meetings"),
+            "WORKBENCH_INTEL_FFS_REPO": str(self.tmp / "ffs-mono-repo"),
             "WORKBENCH_INTEL_PI": str(write(self.bin / "pi", STUB_PI, 0o755)),
-            "WORKBENCH_INTEL_GUARD": str(GUARD),
+            "WORKBENCH_INTEL_EXTENSION": str(EXTENSION),
+            "GATHER_ARGS": str(self.tmp / "gather-args"),
             "PI_ARGS": str(self.tmp / "pi-args.json"),
             "STUB_THROUGH": "2026-12-18T18:00:00Z",
         })
@@ -499,23 +513,53 @@ class FfsChangesTests(Harness):
         self.assertEqual(entry["last_success"]["summary"], "Nothing material, Dec 18 12:00 PM – Dec 18 1:00 PM")
         self.assertIsNone(entry["latest_material"])
 
-    def test_pi_runs_unattended_with_restricted_capabilities(self):
+    def test_pi_runs_with_only_the_collector_tools_after_gather(self):
         self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_MODEL="ignored-because-only-the-schedule-sets-it")
+        tree = (self.state / "collectors/ffs-changes/worktree").resolve()
+        run_dir = next((self.state / "collectors/ffs-changes/runs").iterdir()).resolve()
+        gather = Path(self.env["GATHER_ARGS"]).read_text().split()
+        gather[-1] = str(Path(gather[-1]).resolve())
+        self.assertEqual(gather, ["--since", "2026-12-18T17:00:00Z", "--until", "2026-12-18T18:00:00Z", "--out", f"{run_dir}/dossier.md"])
         call = self.pi_call()
         args = call["argv"]
-        tree = self.state / "collectors/ffs-changes/worktree"
-        self.assertEqual(Path(call["cwd"]).resolve(), tree.resolve())
-        for flag in ("--print", "--no-extensions", "--no-mcp", "--no-skills", "--no-approve", "--no-prompt-templates"):
+        self.assertTrue(call["gathered"])
+        self.assertEqual(Path(call["cwd"]).resolve(), tree)
+        for flag in ("--print", "--no-extensions", "--no-mcp", "--no-skills", "--no-approve", "--no-prompt-templates", "--no-themes"):
             self.assertIn(flag, args)
-        self.assertEqual(args[args.index("--tools") + 1], "read,bash,edit,write")
-        skills = [args[i + 1] for i, arg in enumerate(args) if arg == "--skill"]
-        self.assertEqual(skills, [str(tree / ".agents/skills/ffs-changes"), str(self.skills / "search-meetings"), str(self.skills / "slack")])
-        self.assertEqual(call["trusted"], f"{tree}/.agents/skills/ffs-changes/scripts:{self.skills}/slack/scripts")
+        self.assertNotIn("--skill", args)
+        self.assertEqual(args[args.index("--tools") + 1].split(","), [
+            "read_file", "list_files", "search_files", "write_file", "edit_file", "github_pr", "github_search_prs",
+            "git_log", "git_show", "git_file", "launchdarkly_flag", "slack_conversation", "slack_search", "jira_issue"])
         extensions = [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
-        self.assertEqual(extensions, [str(GUARD), str(self.agent_dir / "extensions/fake-bridge/index.ts")])
+        self.assertEqual(extensions, [str(EXTENSION), str(self.agent_dir / "extensions/fake-bridge/index.ts")])
         self.assertTrue(args[args.index("--session-dir") + 1].startswith(str(self.state)))
         self.assertNotIn("--model", args)
-        self.assertIn("ffs-changes skill", args[-1])
+        prompt = args[-1]
+        self.assertIn("window 2026-12-18T17:00:00Z – 2026-12-18T18:00:00Z", prompt)
+        self.assertIn(f"{run_dir}/dossier.md", prompt.replace(str(self.state), str(self.state.resolve())))
+        self.assertIn("Zoom out.", prompt)
+        env = {k: [str(Path(p).resolve()) for p in v.split(":")] if k.endswith("ROOTS") else v for k, v in call["env"].items()}
+        self.assertEqual(env["WORKBENCH_INTEL_READ_ROOTS"], [str(tree), str(run_dir), str((self.tmp / "meetings").resolve())])
+        self.assertEqual(env["WORKBENCH_INTEL_WRITE_ROOTS"], [str(tree / "changes")])
+        self.assertEqual(env["WORKBENCH_INTEL_GIT_REPOS"], f"ffs-mono-repo={self.tmp / 'ffs-mono-repo'}")
+        self.assertEqual(env["WORKBENCH_INTEL_SLACK_READER"], str(self.skills / "slack/scripts/read-conversation"))
+
+    def test_a_failed_gather_never_starts_the_model(self):
+        result = self.cli("refresh", "ffs-changes", STUB_GATHER="fail")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gather failed (exit 1): gh: HTTP 401", result.stdout)
+        self.assertFalse(Path(self.env["PI_ARGS"]).exists())
+        self.assertEqual(self.status("ffs-changes")["state"], "unavailable")
+
+    def test_a_cursor_short_of_the_window_end_is_a_failure(self):
+        result = self.cli("refresh", "ffs-changes", STUB_PI="wrong-cursor")
+        self.assertIn("Covers-Through is 2026-12-18T17:30:00Z, not the window's end 2026-12-18T18:00:00Z", result.stdout)
+        self.assertEqual(self.subjects()[0], "changes: seed")
+
+    def test_a_missing_extension_never_starts_the_model(self):
+        result = self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_EXTENSION=str(self.tmp / "missing.ts"))
+        self.assertIn("collector extension missing", result.stdout)
+        self.assertFalse(Path(self.env["PI_ARGS"]).exists())
 
     def test_scheduled_model_is_passed_to_pi(self):
         self.cli("enable", "ffs-changes", "--model", "fake-bridge/some-model")
@@ -536,13 +580,13 @@ class FfsChangesTests(Harness):
     def test_unreadable_source_is_a_failure_not_a_quiet_window(self):
         result = self.cli("refresh", "ffs-changes", STUB_PI="unreachable")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Covers-Through did not advance past 2026-12-18T17:00:00Z: GitHub: gh auth expired", result.stdout)
+        self.assertIn("Covers-Through is 2026-12-18T17:00:00Z, not the window's end 2026-12-18T18:00:00Z: GitHub: gh auth expired", result.stdout)
         self.assertEqual(self.status("ffs-changes")["state"], "unavailable")
 
-    def test_a_run_without_the_guard_lands_nothing(self):
-        result = self.cli("refresh", "ffs-changes", STUB_PI="noguard")
+    def test_a_run_whose_tools_never_loaded_lands_nothing(self):
+        result = self.cli("refresh", "ffs-changes", STUB_PI="notools")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("did not load; discarding this run", result.stdout)
+        self.assertIn("did not load, so the model had no tools; discarding this run", result.stdout)
         self.assertEqual(self.subjects()[0], "changes: seed")
 
     def test_pi_crash_restores_changes(self):
