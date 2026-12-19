@@ -356,7 +356,8 @@ def owner_fields(entry: dict, passages: list[dict], item_id: str, checks: list[s
                           "which the transcript doesn't establish")
     elif status != "ambiguous":
         # An owner who never speaks in the passages is established only by a passage naming them.
-        names = ELI_NAMES if owner.lower() in ELI_NAMES else {owner.lower()}
+        # "me" marks an Eli owner, but in someone else's turn it's that speaker, so only Eli's names count here.
+        names = ELI_NAMES - {"me"} if owner.lower() in ELI_NAMES else {owner.lower()}
         quoted = f" {norm(' '.join(p['quote'] for p in passages))} "
         if not any(f" {norm(name)} " in quoted for name in names):
             downgrade(f"No cited passage names {owner}.", f"no passage names {owner}")
@@ -727,7 +728,8 @@ def main() -> int:
                 continue  # the earlier revision stands, marked stale below
             evidence = {**header(meeting), "revision": entry.get("revision", 0) + 1, "processed": utc(now),
                         "results": result_names(meeting["results"]), "speakers": [], "items": [], "unsupported": [], "checks": [],
-                        "failed": f"the model {reply}"}
+                        # Fixed text, so a differently worded reply on a retry isn't a new revision; the ledger and gap carry it.
+                        "failed": "the model couldn't produce evidence the collector could check"}
             previous = json.loads(js.read_text()) if js.is_file() else None
             if previous is None or comparable(previous) != comparable(evidence):
                 entries[mid]["artifact"] = save(meeting, evidence)
@@ -780,7 +782,8 @@ def main() -> int:
             gaps.append({"source": f"recording {meeting['id']}", "state": "stale", "error": f"{label}: {why}",
                          "since": changed, "through": entry["processed"]})
         elif entry.get("artifact"):
-            error = entry.get("error") if state != "stalled" else "no transcript a day after it began"
+            error = ("no transcript a day after it began" if state == "stalled"
+                     else entry.get("error") or "not processed yet; its transcript arrived after it stalled")
             gaps.append({"source": f"recording {meeting['id']}", "state": "failed", "error": f"{label}: {error}",
                          "since": entry.get("failed_since") or utc(now), "through": None})
 

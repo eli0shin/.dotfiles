@@ -654,6 +654,8 @@ if mode == "crash":
     print("provider error", file=sys.stderr); sys.exit(1)
 if mode == "nothing":
     print("transcript.md: permission denied"); sys.exit(0)
+if mode == "nothing-reworded":  # the same failure in different words each time
+    print(f"couldn't read transcript.md (attempt by pid {os.getpid()})"); sys.exit(0)
 if mode == "garbage":
     out.write_text("not json"); sys.exit(0)
 source = pathlib.Path(os.environ["STUB_EVIDENCE"], out.stem + ".json")
@@ -673,6 +675,7 @@ TURNS = [
     ("Others 1", "3:20", "Do we know whether the archive job still reads the JSON files?"),
     ("Me", "3:40", "No idea. Let's find out later."),
     ("Others 1", "4:00", "The dashboard owners will handle the alerting change, I heard."),
+    ("Others 2", "4:30", "Let me take the alerting change."),
 ]
 ACTION_ITEMS = "# Action Items & Decisions\n\n- Decision: CSV replaces JSON.\n- Eli: write the migration note.\n- Eli: update the alerting dashboard.\n"
 SUMMARY = "# Summary\n\nThe team chose CSV for the widget report.\n"
@@ -917,10 +920,13 @@ class MeetingsTests(Harness):
              "passages": [{"speaker": "Others 1", "at": "4:00", "quote": "The dashboard owners will handle the alerting change"}]},
             {"kind": "commitment", "statement": "Eli writes the migration note.", "owner": "Eli", "owner_status": "assigned",
              "passages": [{"speaker": "Others 1", "at": "2:15", "quote": "Eli can probably do that."}]},
+            # "me" in another speaker's turn is that speaker, not Eli.
+            {"kind": "commitment", "statement": "Eli takes the alerting change.", "owner": "Eli", "owner_status": "assigned",
+             "passages": [{"speaker": "Others 2", "at": "4:30", "quote": "Let me take the alerting change."}]},
         ])
         self.refresh()
         evidence = json.loads(self.artifact(mid, ".json"))
-        inferred, unnamed, named = evidence["items"]
+        inferred, unnamed, named, volunteered = evidence["items"]
         self.assertEqual({k: inferred[k] for k in ("owner", "owner_speaker", "owner_status", "owner_inferred")},
                          {"owner": "Others 2", "owner_speaker": "Others 2", "owner_status": "verified", "owner_inferred": "Pat Example"})
         self.assertIn("C1: owner kept as the speaker label Others 2; Pat Example is the model's reading, "
@@ -928,6 +934,8 @@ class MeetingsTests(Harness):
         self.assertEqual((unnamed["owner"], unnamed["owner_status"]), ("Robin Sample", "ambiguous"))
         self.assertIn("C2: owner downgraded from assigned to ambiguous, no passage names Robin Sample", evidence["checks"])
         self.assertEqual((named["owner"], named["owner_status"]), ("Eli", "assigned"))
+        self.assertEqual(volunteered["owner_status"], "ambiguous")
+        self.assertIn("C4: owner downgraded from assigned to ambiguous, no passage names Eli", evidence["checks"])
         report = self.artifact(mid)
         self.assertIn("- **C1. Pat builds a dark mode.** Owner: Others 2 (verified). "
                       "The model reads Others 2 as Pat Example, which the transcript doesn't establish.", report)
@@ -995,7 +1003,7 @@ class MeetingsTests(Harness):
         self.assertIn("meetings: material, covers 2026-12-18T15:00:00Z – 2026-12-18T19:00:00Z", result.stdout)
         entry = self.ledger()[mid]
         self.assertEqual((entry["state"], entry["retry_after"]), ("failed", "2026-12-18T20:00:00Z"))
-        self.assertIn("Not processed: the model saved evidence that isn't a JSON object. The collector keeps retrying.",
+        self.assertIn("Not processed: the model couldn't produce evidence the collector could check. The collector keeps retrying.",
                       self.artifact(mid))
         gap = {"source": f"recording {mid}", "state": "failed", "since": "2026-12-18T19:00:00Z", "through": None,
                "error": "Widget report sync, Dec 18 10:00 AM: saved evidence that isn't a JSON object"}
@@ -1005,12 +1013,17 @@ class MeetingsTests(Harness):
                          "Widget report sync, Dec 18 10:00 AM: not processed after 3 attempts")
 
         # Retried with backoff (an hour, then two), reported as a gap until it succeeds.
-        self.refresh("2026-12-18T19:30:00Z", STUB_MEETINGS_PI="garbage")
+        report = self.artifact(mid)
+        self.refresh("2026-12-18T19:30:00Z", STUB_MEETINGS_PI="nothing-reworded")
         self.assertEqual(len(self.calls()), 3)
         self.assertEqual(self.last_result()["gaps"], [gap])
-        self.refresh("2026-12-18T20:00:00Z", STUB_MEETINGS_PI="garbage")
+        result = self.refresh("2026-12-18T20:00:00Z", STUB_MEETINGS_PI="nothing-reworded")
         self.assertEqual(len(self.calls()), 4)
         self.assertEqual(self.ledger()[mid]["retry_after"], "2026-12-18T22:00:00Z")
+        # The same failure in other words is no new revision and nothing new to read; the gap carries the wording.
+        self.assertIn("meetings: quiet", result.stdout)
+        self.assertEqual(self.artifact(mid), report)
+        self.assertIn("couldn't read transcript.md", self.last_result()["gaps"][0]["error"])
         self.refresh("2026-12-18T21:00:00Z")
         self.assertEqual(len(self.calls()), 4)
         self.evidence_for(mid, [DECISION])
