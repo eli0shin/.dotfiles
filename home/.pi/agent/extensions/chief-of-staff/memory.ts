@@ -52,11 +52,13 @@ function labelByTime(dialogue: RecentDialogue, timestamp: string): void {
   }
 }
 
-// What a session said before its tenure began was ordinary talk, not a Chief's
-// word after the map: it can add to the map but is never a later correction.
-function ordinaryTalkIsUncovered(dialogue: RecentDialogue, since: number): void {
+// What a session said outside all of its tenures, before the first or between
+// two, was ordinary talk, not a Chief's word after the map: it can add to the
+// map but is never a later correction.
+function ordinaryTalkIsUncovered(dialogue: RecentDialogue, tenures: ChiefTenure[]): void {
+  const inTenure = (at: number) => tenures.some((tenure) => tenure.since <= at && (tenure.until === undefined || at <= tenure.until));
   for (const item of dialogue.items) {
-    if (item.coverage === "after" && item.ref && Date.parse(item.ref.timestamp) < since) item.coverage = "uncovered";
+    if (item.coverage === "after" && item.ref && !inTenure(Date.parse(item.ref.timestamp))) item.coverage = "uncovered";
   }
 }
 
@@ -150,7 +152,7 @@ export async function readWorkingMemory(options: {
         sessionFile: tenure.sessionFile, sessionId: tenure.sessionId, checkpoint: cp, until: tenure.until, budgetTokens: Math.max(1, remaining),
       });
       if (checkpoint && !inCheckpointSession) labelByTime(dialogue, checkpoint.timestamp);
-      if (checkpoint) ordinaryTalkIsUncovered(dialogue, tenure.since);
+      if (checkpoint) ordinaryTalkIsUncovered(dialogue, predecessors.filter((other) => other.sessionId === tenure.sessionId));
     } catch (error) {
       memory.incomplete.push(`session ${tenure.sessionId}: its dialogue could not be read (${message(error)}).`);
       if (holdsCheckpoint) break;

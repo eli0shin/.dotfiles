@@ -612,6 +612,7 @@ test("a session holding the role twice does not hide the tenure between", async 
   // A updates the map, then B holds the role, then A again without updating it.
   const { session: a, pi: first } = await chief();
   await first.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Route" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"the coast road\"" }] });
+  user(a, "LATE-CORRECTION: the coast road, but leave at dawn.");
   await first.shutdown("quit");
   await tick();
   const { session: b, pi: chiefB } = await chief();
@@ -636,6 +637,7 @@ test("a session holding the role twice does not hide the tenure between", async 
   assert.match(restored, /checkpoint="after">\nA-AGAIN: noted\./);
   assert.match(restored, /checkpoint="after">\nB-WORD: the mountain road instead\./);
   assert.match(restored, /checkpoint="uncovered">\nORDINARY-A: unrelated chat\./, "talk before a tenure is never a later correction");
+  assert.match(restored, /checkpoint="after">\nLATE-CORRECTION: the coast road, but leave at dawn\./, "a correction in the earlier tenure stays a later word");
   assert.equal(restored.split(`Chief of Staff session ${a.getSessionId()}`).length - 1, 1, "A's file is read once");
 });
 
