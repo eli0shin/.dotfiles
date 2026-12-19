@@ -42,7 +42,7 @@ Pass `--repo <path>` before the ticket name when workers in different repos shar
 The user may take a worker over to direct it themselves, and later hand it back. Only their words change who directs it; a question about a worker is not a takeover.
 
 - When the user tells you they are taking a worker over, run `~/.agents/skills/orchestrator/scripts/hands-on <ticket-name>`, then tell them where its tab is. When they tell you they are done with it, run `hands-on --end <ticket-name>`. A worker the user takes over in its own session records it there; either way your prompt lists the workers the user directs.
-- Leave such a worker to the user until its handoff arrives as a `<worker-message>`. Its PR updates and reports wait, and arrive with the handoff. `message-worker` and `spawn-worker` refuse it, and merging its PR or cleaning it up is blocked. Then carry on from the handoff.
+- Leave such a worker to the user until its handoff arrives as a `<worker-message>`. Its PR updates and reports wait, and arrive with the handoff. `message-worker` and `spawn-worker` refuse it. Merging its PR, merging a PR stacked above it, and cleaning it up are blocked. Merge the ready PRs beneath it as usual. Then carry on from the handoff.
 
 ## Judge worker reports
 

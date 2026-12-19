@@ -61,6 +61,8 @@ type PrFixture = {
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   mergeCommitSha?: string;
   mergedAt?: string;
+  // The branch it merges into; main when unset.
+  base?: string;
 };
 
 // The next harness session to start already holds the orchestrator role in
@@ -261,6 +263,7 @@ function createHarness(options: {
             url: pr.url,
             headRefName: pr.branch,
             headRefOid: pr.headSha,
+            baseRefName: pr.base ?? "main",
             state: pr.state,
             author: { login: pr.authorLogin },
             headRepository: { nameWithOwner: pr.headRepo },
@@ -7211,5 +7214,50 @@ test("a worker the user directs labels its terminal with when and where it goes 
       if (original === undefined) delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
       else process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = original;
     }
+  });
+});
+
+test("a stack merge from above a worker the user directs is refused, while the PRs beneath it and other stacks still merge", async () => {
+  await withOrchestrator(async (parent) => {
+    // A synthetic stack: main ← #104 (low) ← #105 (held) ← #106 (top), and a separate #107 on main.
+    parent.prs.get(104)!.branch = "stack-low";
+    Object.assign(parent.prs.get(105)!, { branch: "stack-held", base: "stack-low" });
+    parent.prs.set(106, { number: 106, url: "https://github.com/eli0shin/repos/pull/106", branch: "stack-top", base: "stack-held", headSha: "abc106", state: "OPEN", authorLogin: "eli0shin", headRepo: "eli0shin/repos", mergeable: "MERGEABLE" });
+    parent.prs.set(107, { number: 107, url: "https://github.com/eli0shin/repos/pull/107", branch: "other-work", headSha: "abc107", state: "OPEN", authorLogin: "eli0shin", headRepo: "eli0shin/repos", mergeable: "MERGEABLE" });
+    const worker = (id: string, branch: string, number: number) =>
+      parent.writeWorkerSnapshot("session-123", id, [number], { branch, assistantEntryId: `${id}-1`, response: "Ready.", hadWatchedPr: true });
+    await worker("worker-low", "stack-low", 104);
+    await worker("worker-held", "stack-held", 105);
+    await worker("worker-top", "stack-top", 106);
+    await worker("worker-other", "other-work", 107);
+    await parent.runPoll();
+    const directory = join(parent.stateRoot, "session-123", "direction");
+    const since = Date.parse("2026-12-18T11:00:00Z");
+    const held = { version: 1, orchestrationId: "session-123", workerSessionId: "worker-held", branch: "stack-held", director: "user", since, by: "worker", handsOnSince: since };
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "worker-held.json"), JSON.stringify(held));
+    await parent.runInboxPoll();
+
+    const toolCall = async (command: string) =>
+      ((await parent.handlers.get("tool_call")?.({ toolName: "bash", input: { command } }, parent.ctx)) as any)?.reason as string | undefined;
+    const mergeAsync = (number: number) => `gh api -X PUT repos/eli0shin/repos/pulls/${number}/merge-async -f sha=abc${number} -f merge_method=squash -f merge_action=direct_merge`;
+    assert.match(await toolCall(mergeAsync(106)) ?? "", /hands-on with worker stack-held .*merging #106, which would take its PR #105 along from beneath it in the stack, waits .*The PRs beneath its PR can merge now\./);
+    assert.match(await toolCall("gh stack merge 106") ?? "", /would take its PR #105 along/);
+    assert.match(await toolCall(mergeAsync(105)) ?? "", /merging its PR \(#105\)/);
+    // Ready work below the hold and in another stack keeps moving.
+    assert.equal(await toolCall(mergeAsync(104)), undefined);
+    assert.equal(await toolCall("gh pr merge 104 --squash --match-head-commit abc104"), undefined);
+    assert.equal(await toolCall(mergeAsync(107)), undefined);
+
+    // A stack that can't be read while a hold exists is refused, not guessed at.
+    parent.unavailablePrs.add(106);
+    assert.match(await toolCall(mergeAsync(106)) ?? "", /whose stack could not be read to rule out its PR/);
+    parent.unavailablePrs.delete(106);
+
+    // Handed back: the whole stack may merge again. Nothing above was a real merge.
+    await writeFile(join(directory, "worker-held.json"), JSON.stringify({ ...held, director: "orchestrator", since: since + 60_000 }));
+    await parent.runInboxPoll();
+    assert.equal(await toolCall(mergeAsync(106)), undefined);
+    assert.equal(parent.execCalls.some((call) => call.args.includes("merge-async")), false);
   });
 });

@@ -1128,32 +1128,56 @@ export type HandsOnWorker = {
   prs: Array<Pick<WatchedPr, "repo" | "number" | "url">>;
 };
 
-// What an orchestrator's command would do to a worker the user directs:
-// merge its PR (gh pr merge, or the merge-async API a stacked PR needs) or
-// clean it up (repos clean). The reason to refuse it, or undefined.
-export function handsOnBlock(command: string, workers: HandsOnWorker[]): string | undefined {
-  if (workers.length === 0) return undefined;
-  const refuse = (worker: HandsOnWorker, what: string) =>
-    `The user is hands-on with worker ${worker.branch} (directing it since ${new Date(worker.since).toISOString().replace(/\.\d{3}Z$/, "Z")}), so ${what} waits until they hand it back with a handoff.`;
-  for (const target of commandTargets(command, "pr", ["merge"])) {
-    const number = /^\d+$/.test(target) ? Number(target) : undefined;
-    const worker = workers.find((candidate) => candidate.prs.some((pr) => pr.url === target || pr.number === number));
-    if (worker) return refuse(worker, `merging its PR (${target})`);
+// The PRs a command would merge as it names them: gh pr merge, gh stack
+// merge, and the merge-async API call a stacked PR needs. A merge of a
+// stacked PR also takes every open PR beneath it.
+export type MergeTarget = { ref: string; repo?: string; number?: number };
+
+export function mergeTargets(command: string): MergeTarget[] {
+  const targets: MergeTarget[] = [];
+  for (const group of ["pr", "stack"] as const) {
+    for (const ref of commandTargets(command, group, ["merge"])) {
+      const url = ref.match(/^https?:\/\/[^\s/]+\/([^\s/]+\/[^\s/]+)\/pull\/(\d+)$/);
+      if (url) targets.push({ ref, repo: url[1], number: Number(url[2]) });
+      else if (/^\d+$/.test(ref)) targets.push({ ref, number: Number(ref) });
+      else targets.push({ ref });
+    }
   }
   for (const tokens of commandSegments(command)) {
     const gh = tokens.indexOf("gh");
-    if (gh >= 0 && tokens[gh + 1] === "api") {
-      for (const token of tokens.slice(gh + 2)) {
-        const match = token.match(/(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/);
-        if (!match) continue;
-        const worker = workers.find((candidate) => candidate.prs.some((pr) => pr.number === Number(match[2]) && pr.repo.toLowerCase() === match[1]!.toLowerCase()));
-        if (worker) return refuse(worker, `merging its PR (#${match[2]})`);
-      }
+    if (gh < 0 || tokens[gh + 1] !== "api") continue;
+    for (const token of tokens.slice(gh + 2)) {
+      const match = token.match(/(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/);
+      if (match) targets.push({ ref: `#${match[2]}`, repo: match[1], number: Number(match[2]) });
     }
+  }
+  return targets;
+}
+
+function sameRepo(a: string | undefined, b: string): boolean {
+  return a === undefined || a.toLowerCase() === b.toLowerCase();
+}
+
+export function handsOnRefusal(worker: Pick<HandsOnWorker, "branch" | "since">, what: string): string {
+  return `The user is hands-on with worker ${worker.branch} (directing it since ${new Date(worker.since).toISOString().replace(/\.\d{3}Z$/, "Z")}), so ${what} waits until they hand it back with a handoff.`;
+}
+
+// What an orchestrator's command would do directly to a worker the user
+// directs: merge its own PR, or clean it up (repos clean). The reason to
+// refuse it, or undefined. A merge that takes its PR along from higher in a
+// stack is the extension's to find, since it needs each PR's base.
+export function handsOnBlock(command: string, workers: HandsOnWorker[]): string | undefined {
+  if (workers.length === 0) return undefined;
+  for (const target of mergeTargets(command)) {
+    const worker = workers.find((candidate) => candidate.prs.some((pr) =>
+      pr.url === target.ref || (pr.number === target.number && sameRepo(target.repo, pr.repo))));
+    if (worker) return handsOnRefusal(worker, `merging its PR (${target.ref})`);
+  }
+  for (const tokens of commandSegments(command)) {
     const repos = tokens.indexOf("repos");
     if (repos >= 0 && tokens[repos + 1] === "clean") {
       const worker = workers.find((candidate) => tokens.slice(repos + 2).includes(candidate.branch));
-      if (worker) return refuse(worker, "cleaning it up");
+      if (worker) return handsOnRefusal(worker, "cleaning it up");
     }
   }
   return undefined;
@@ -4039,13 +4063,66 @@ export default function prWatch(pi: ExtensionAPI): void {
     return `The user is hands-on with these workers, directing them in place of you:\n${lines.join("\n")}\n\nLeave each one to the user until it comes back with its handoff, a <worker-message>. Don't message, restart, merge or clean it up. Its PR updates and reports wait and arrive with the handoff. If the user tells you here that they are done with one, hand it back with \`~/.agents/skills/orchestrator/scripts/hands-on --end <branch>\`; it then sends its handoff.`;
   }
 
-  // An orchestrator's command can't merge or clean up a worker the user directs.
-  pi.on("tool_call", async (event) => {
+  // An orchestrator's command can't merge or clean up a worker the user
+  // directs, nor merge a PR stacked above one, which would take it along.
+  pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash" || !state.orchestrationSessionId || standby) return undefined;
     const workers = handsOnWorkers().map(({ direction, prs }) => ({ branch: direction.branch, since: direction.since, prs }));
-    const reason = handsOnBlock(String(event.input.command ?? ""), workers);
+    const command = String(event.input.command ?? "");
+    const reason = handsOnBlock(command, workers) ?? await stackMergeBlock(command, workers, ctx);
     return reason ? { block: true, reason } : undefined;
   });
+
+  // A stack merge takes the target and every open PR beneath it. Walks the
+  // target's bases down through this orchestration's worker PRs (each
+  // worker's PR heads its branch) until a base no worker PR heads: the
+  // landing branch. Asks GitHub only when a held worker has a PR in the
+  // target's repo, so other merges cost nothing. A stack it cannot read
+  // while such a hold exists is refused rather than guessed at.
+  async function stackMergeBlock(command: string, workers: HandsOnWorker[], ctx: ExtensionContext): Promise<string | undefined> {
+    const held = workers.filter((worker) => worker.prs.length > 0);
+    if (held.length === 0) return undefined;
+    const targets = mergeTargets(command);
+    if (targets.length === 0) return undefined;
+    const repo = targets.some((target) => !target.repo) ? await ensureCurrentRepo(ctx) : undefined;
+    for (const target of targets) {
+      const targetRepo = target.repo ?? repo;
+      const holds = held.filter((worker) => worker.prs.some((pr) => sameRepo(targetRepo, pr.repo)));
+      if (holds.length === 0) continue;
+      if (!targetRepo || target.number === undefined) {
+        return handsOnRefusal(holds[0]!, `merging ${target.ref}, which could take its PR along in a stack,`).replace(/\.$/, `; merge the ready PRs beneath its PR one at a time by number.`);
+      }
+      // Head branch to worker PR, for this repo.
+      const byBranch = new Map<string, { number: number; url: string; branch: string }>();
+      for (const snapshot of Object.values(state.workerSnapshots ?? {})) {
+        for (const pr of snapshot.watchedPrs) {
+          if (sameRepo(targetRepo, pr.repo)) byBranch.set(snapshot.branch, { number: pr.number, url: pr.url, branch: snapshot.branch });
+        }
+      }
+      let current = `https://github.com/${targetRepo}/pull/${target.number}`;
+      for (let depth = 0; depth < 50; depth += 1) {
+        const result = await pi.exec("gh", ["pr", "view", current, "--json", "baseRefName"], { timeout: 30_000 }).catch(() => undefined);
+        let base: string | undefined;
+        try {
+          base = result?.code === 0 ? (JSON.parse(result.stdout) as { baseRefName?: string }).baseRefName : undefined;
+        } catch {
+          base = undefined;
+        }
+        if (!base) {
+          return handsOnRefusal(holds[0]!, `merging ${target.ref}, whose stack could not be read to rule out its PR,`);
+        }
+        const below = byBranch.get(base);
+        if (!below) break;
+        const worker = holds.find((candidate) => candidate.branch === base);
+        if (worker) {
+          return handsOnRefusal(worker, `merging ${target.ref}, which would take its PR #${below.number} along from beneath it in the stack,`)
+            .replace(/\.$/, ". The PRs beneath its PR can merge now.");
+        }
+        current = below.url;
+      }
+    }
+    return undefined;
+  }
 
   pi.on("session_start", async (event, ctx) => {
     disposed = false;

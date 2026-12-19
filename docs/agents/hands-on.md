@@ -24,7 +24,7 @@ Code: `home/.pi/agent/extensions/hands-on/` (`worker.ts` record, `label.ts` term
 |---|---|---|
 | Direction from its agent | `message-worker` refuses (exit 3). A message already in the inbox waits there. | `message_session` about it is refused. A message about it that was already on its way waits on the session's machine. A message that names no assignment waits only when the user directs every assignment the session owns. |
 | Narration | Its settled runs reach the orchestrator neither as settlements nor as replies. The orchestrator's PR updates for its PRs stay pending. | No `settled` or `failed` reports for it. The Chief hears of the takeover without starting a turn. |
-| Cleanup | The orchestrator's `gh pr merge` or merge-async API call on its PR, and its `repos clean <branch>`, are blocked. `spawn-worker` refuses to restart it. | `resolve_assignment`, `unlink_session` and `resume_assignment` refuse it. |
+| Cleanup | The orchestrator's merge of its PR, and its `repos clean <branch>`, are blocked. So is a stack merge (`merge-async`, `gh pr merge`, `gh stack merge`) of a PR stacked above it, which would take its PR along. PR Watch walks the target's bases down through the worker PRs to find out. The PRs beneath it and other stacks still merge. A stack that can't be read while such a hold exists is refused. `spawn-worker` refuses to restart it. | `resolve_assignment`, `unlink_session` and `resume_assignment` refuse it. |
 | Still delivered | PR Watch's failed CI and conflict notices to the worker, quota notices, and `ask_orchestrator`. | The session's other assignments, its deliberate `message_chief_of_staff`, its `stopped` report on exit, and the roster liveness check. |
 | Prompt | The worker's `hands_on` section, and the orchestrator's `hands_on` section listing those workers. | The owner's `chief_of_staff_assignment` section, per assignment. `list_assignments` and the post-compaction list say who directs it. |
 
@@ -44,4 +44,4 @@ While the user directs a unit, its session labels its terminal `dotfiles.pi_hand
 
 ## Not covered
 
-No timeout or inactivity release, by decision. The orchestrator-side holds cover PR updates for the worker's watched PRs. A stack merge that pulls in a worker's PR from above is not blocked. A real Horde terminal label and a remote machine were not exercised; the tests use a fake `hc`.
+No timeout or inactivity release, by decision. The orchestrator-side holds cover PR updates for the worker's watched PRs. The stack walk follows worker PRs only: a PR from outside the orchestration in the middle of a stack ends the walk. A real Horde terminal label, a real GitHub stack and a remote machine were not exercised; the tests use a fake `hc` and `gh`.
