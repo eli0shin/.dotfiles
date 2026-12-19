@@ -652,7 +652,7 @@ def main() -> int:
     found.sort(key=lambda m: m["created"])
     present = {m["id"] for m in found}
     for mid, entry in entries.items():
-        if entry.get("state") in ("pending", "retrying", "queued", "failed") and mid not in present:
+        if entry.get("state") in ("pending", "retrying", "queued", "failed", "stalled") and mid not in present:
             entries[mid] = {**entry, "state": "gone"}  # its recording was deleted
 
     waiting, held = [], []

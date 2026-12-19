@@ -1197,6 +1197,18 @@ class MeetingsTests(Harness):
         self.assertEqual(self.ledger()[mid]["state"], "processed")
         self.assertIn("## Decisions", self.artifact(mid))
 
+    def test_a_deleted_stalled_recording_is_gone(self):
+        mid = "ADAD2222-0000"
+        folder = self.recording(mid, created="2026-12-17T15:00:00Z", turns=None, results=None)
+        self.refresh("2026-12-17T16:00:00Z")
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(self.ledger()[mid]["state"], "stalled")
+        shutil.rmtree(folder)
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.ledger()[mid]["state"], "gone")
+        self.refresh("2027-01-30T16:00:00Z")  # finished, so it leaves the ledger once the horizon passes
+        self.assertNotIn(mid, self.ledger())
+
     def test_pi_crash_lands_nothing(self):
         self.recording("AEAE0000-0000")
         result = self.refresh(STUB_MEETINGS_PI="crash")
