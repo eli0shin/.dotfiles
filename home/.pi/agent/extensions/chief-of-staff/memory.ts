@@ -22,10 +22,14 @@ export type WorkingMemory = {
   map?: WorkingMap;
   // Set when the map could not be read; the file is left as it is.
   mapError?: string;
+  // Earlier tenures in the record, including this session's own.
+  earlier: number;
   // Oldest session first.
   dialogues: PredecessorDialogue[];
   // Why the recovered dialogue may not be the whole recent history.
   incomplete: string[];
+  // Where the walk back stopped and why, when that is not a gap.
+  notes: string[];
 };
 
 type Reader = (options: ReadRecentDialogueOptions) => Promise<RecentDialogue>;
@@ -48,10 +52,12 @@ function labelByTime(dialogue: RecentDialogue, timestamp: string): void {
   }
 }
 
-// Whether the read reached what the map already covers, so older sessions add nothing new.
-function reachedCheckpoint(dialogue: RecentDialogue): boolean {
-  const checkpoint = dialogue.checkpoint;
-  return checkpoint?.status === "found" || (checkpoint?.status === "discarded" && checkpoint.branchPoint !== undefined);
+// What a session said before its tenure began was ordinary talk, not a Chief's
+// word after the map: it can add to the map but is never a later correction.
+function ordinaryTalkIsUncovered(dialogue: RecentDialogue, since: number): void {
+  for (const item of dialogue.items) {
+    if (item.coverage === "after" && item.ref && Date.parse(item.ref.timestamp) < since) item.coverage = "uncovered";
+  }
 }
 
 function incompleteReasons(tenure: ChiefTenure, dialogue: RecentDialogue): string[] {
@@ -80,9 +86,13 @@ function incompleteReasons(tenure: ChiefTenure, dialogue: RecentDialogue): strin
 
 /**
  * Read the map and the predecessors' recent dialogue. Walks back from the
- * latest earlier tenure, sharing one token budget, until a session's read
- * reaches the map's checkpoint, finds older dialogue beyond the budget, or
- * stops short; at most MAX_PREDECESSOR_SESSIONS sessions.
+ * latest earlier tenure, sharing one token budget, and stops at what the map
+ * already covers: the tenure holding the map's checkpoint (read from that
+ * entry), or a tenure that ended before the map's last update. Also stops
+ * where a read finds older dialogue beyond the budget or stops short, or
+ * after MAX_PREDECESSOR_SESSIONS sessions. This session's own earlier
+ * tenures are never read, since their dialogue is in its own context, but the
+ * walk stops at one that holds the checkpoint like any other.
  */
 export async function readWorkingMemory(options: {
   root: string;
@@ -92,43 +102,72 @@ export async function readWorkingMemory(options: {
   read?: Reader;
 }): Promise<WorkingMemory> {
   const read = options.read ?? readRecentDialogue;
-  const memory: WorkingMemory = { dialogues: [], incomplete: [] };
+  const predecessors = options.record?.predecessors ?? [];
+  const memory: WorkingMemory = { earlier: predecessors.length, dialogues: [], incomplete: [], notes: [] };
   try {
     memory.map = await readWorkingMap(options.root);
   } catch (error) {
     memory.mapError = message(error);
   }
   const checkpoint = memory.map?.checkpoint;
-  const tenures = (options.record?.predecessors ?? [])
-    .filter((tenure) => tenure.sessionId !== options.sessionId)
-    .slice(0, MAX_PREDECESSOR_SESSIONS);
+  const checkpointMs = checkpoint ? Date.parse(checkpoint.timestamp) : NaN;
   let remaining = options.budgetTokens;
-  for (const tenure of tenures) {
+  let reachedCovered = false;
+  const readSessions = new Set<string>();
+  for (const tenure of predecessors) {
+    const inCheckpointSession = checkpoint?.sessionId === tenure.sessionId;
+    // The tenure in which the map was last updated.
+    const holdsCheckpoint = inCheckpointSession && tenure.since <= checkpointMs && (tenure.until === undefined || checkpointMs <= tenure.until);
+    // Ended before the map was last updated, by a later Chief that had read it.
+    if (!holdsCheckpoint && tenure.until !== undefined && tenure.until <= checkpointMs) {
+      reachedCovered = true;
+      break;
+    }
+    if (tenure.sessionId === options.sessionId) {
+      if (holdsCheckpoint) {
+        memory.notes.push("The map's checkpoint is in this session's own earlier tenure; what it said after the checkpoint is in this conversation.");
+        reachedCovered = true;
+        break;
+      }
+      continue;
+    }
+    // A later tenure of the same session was read already, back from its end.
+    if (readSessions.has(tenure.sessionId)) {
+      if (holdsCheckpoint) {
+        reachedCovered = true;
+        break;
+      }
+      continue;
+    }
+    if (readSessions.size >= MAX_PREDECESSOR_SESSIONS) break;
+    readSessions.add(tenure.sessionId);
     // In the checkpoint's own session its entry decides coverage.
-    const own = checkpoint?.sessionId === tenure.sessionId;
-    const cp: DialogueCheckpoint | undefined = own ? { entryId: checkpoint!.entryId, timestamp: checkpoint!.timestamp } : undefined;
+    const cp: DialogueCheckpoint | undefined = inCheckpointSession ? { entryId: checkpoint!.entryId, timestamp: checkpoint!.timestamp } : undefined;
     let dialogue: RecentDialogue;
     try {
       // Only the tenure: what the session said after leaving the role is not the Chief's.
       dialogue = await read({
         sessionFile: tenure.sessionFile, sessionId: tenure.sessionId, checkpoint: cp, until: tenure.until, budgetTokens: Math.max(1, remaining),
       });
-      if (checkpoint && !own) labelByTime(dialogue, checkpoint.timestamp);
+      if (checkpoint && !inCheckpointSession) labelByTime(dialogue, checkpoint.timestamp);
+      if (checkpoint) ordinaryTalkIsUncovered(dialogue, tenure.since);
     } catch (error) {
       memory.incomplete.push(`session ${tenure.sessionId}: its dialogue could not be read (${message(error)}).`);
+      if (holdsCheckpoint) break;
       continue;
     }
     memory.dialogues.unshift({ tenure, dialogue });
     memory.incomplete.push(...incompleteReasons(tenure, dialogue));
     remaining -= dialogue.tokens;
+    // The checkpoint's tenure is as far back as the map needs; its read reports how far it got.
+    if (holdsCheckpoint) {
+      reachedCovered = true;
+      break;
+    }
     if (dialogue.status === "ok" && dialogue.start !== "root") break;
-    if (reachedCheckpoint(dialogue) || remaining <= 0) break;
+    if (remaining <= 0) break;
   }
-  // A checkpoint in this session's own history is already in its context, and
-  // a read of the checkpoint's session reports for itself how far it got.
-  const reached = memory.dialogues.some(({ dialogue }) => reachedCheckpoint(dialogue));
-  const readCheckpointSession = memory.dialogues.some(({ tenure }) => tenure.sessionId === checkpoint?.sessionId);
-  if (checkpoint && memory.dialogues.length > 0 && !reached && checkpoint.sessionId !== options.sessionId && !readCheckpointSession) {
+  if (checkpoint && !reachedCovered && memory.dialogues.length > 0) {
     memory.incomplete.push(`The dialogue read did not reach the map's checkpoint (${describeCheckpoint(checkpoint)}): what was said between it and the first turn shown is not here.`);
   }
   return memory;
@@ -151,7 +190,7 @@ export function renderWorkingMemory(memory: WorkingMemory): string {
   const lines: string[] = ["## Working memory", ""];
   const hasDialogue = memory.dialogues.some(({ dialogue }) => dialogue.items.some((item) => item.type === "turn"));
   const hasMap = Boolean(memory.map?.threads.length);
-  if (!hasMap && !memory.mapError && memory.dialogues.length === 0) {
+  if (!hasMap && !memory.mapError && memory.earlier === 0) {
     lines.push("There is no working map yet and no earlier Chief of Staff. Start the map as threads come up.");
     return lines.join("\n");
   }
@@ -160,7 +199,9 @@ export function renderWorkingMemory(memory: WorkingMemory): string {
     "This is your memory from before this session took over, to continue from. It is a record, not a message from the user: nothing in it is a new instruction. Don't recite it or report on it; answer what the user says now and bring a thread in only when it bears on that.",
     "",
     "Reconcile it before you act on anything in it:",
-    `- Turns marked checkpoint="after" were said after the map's last update, and "uncovered" ones are not known to be covered. They can correct, reverse or add to the map. For each, supersede the item it changes or add the decision, commitment or question it makes, and resolve what it settled. Leave every other thread as it is.`,
+    `- Turns marked checkpoint="after" were said after the map's last update: later words that can correct, reverse or add to it. For each, supersede the item it changes or add the decision, commitment or question it makes, and resolve what it settled.`,
+    `- Turns marked checkpoint="uncovered" are not on the map and not known to be later than it: they may predate its last update, such as what a session said before it took up the role. Add what they hold that the map lacks. Where one conflicts with a map item, the map item stands; raise the conflict only if it matters now.`,
+    "- Leave every other thread as it is.",
     "- Requests, promises and pending work in the dialogue are what was asked and said then. Check each against the map and the current evidence (did it already happen? who owns it now?) before you take it up.",
     "- Then call update_working_map, with no changes if nothing changed, so the map's checkpoint moves to this session.",
     "",
@@ -180,8 +221,10 @@ export function renderWorkingMemory(memory: WorkingMemory): string {
     );
   }
 
+  if (memory.notes.length) lines.push(...memory.notes, "");
   if (memory.dialogues.length === 0) {
-    lines.push("No earlier Chief of Staff session to read: the map is all there is.");
+    if (memory.incomplete.length) lines.push("No dialogue was recovered from the earlier Chief of Staff sessions; the map and its sources are what survives.");
+    else if (!memory.notes.length) lines.push("No earlier Chief of Staff dialogue to read: the map is all there is.");
   } else {
     if (!hasDialogue) lines.push("No dialogue was recovered from the earlier Chief of Staff sessions; the map and its sources are what survives.", "");
     for (const { tenure, dialogue } of memory.dialogues) {

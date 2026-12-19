@@ -567,6 +567,94 @@ test("a cut-off newest predecessor does not hide that the checkpoint's session w
   assert.match(restored, new RegExp(`The dialogue read did not reach the map's checkpoint \\(entry \\S+ of session ${first.getSessionId()}`));
 });
 
+// B says X; A takes over and replaces it with Y on the map, then gives the role up.
+async function supersededByA() {
+  const { session: b, pi: chiefB } = await chief();
+  await chiefB.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Plan" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"plan X\"" }] });
+  user(b, "STALE-X: plan X, definitely.");
+  await chiefB.shutdown("quit");
+  await tick();
+  const a = newSession();
+  user(a, "Be the Chief.");
+  const chiefA = harness(a);
+  await chiefA.start();
+  assert.match(await chiefA.call(BECOME_TOOL), /STALE-X/, "A reads B's last word on taking over");
+  await chiefA.call(UPDATE_MAP_TOOL, { changes: [{ op: "supersede_item", item: "i1", text: "\"plan Y\"" }] });
+  user(a, "Y it is.");
+  await chiefA.call(STOP_TOOL);
+  await tick();
+  return { a, chiefA, b };
+}
+
+test("reclaiming the role stops at the tenure that holds the map's checkpoint", async () => {
+  const { chiefA } = await supersededByA();
+  const restored = await chiefA.call(BECOME_TOOL);
+  assert.match(restored, /- i2 decision: "plan Y" \(replaces i1\)/);
+  assert.match(restored, /The map's checkpoint is in this session's own earlier tenure/);
+  assert.doesNotMatch(restored, /STALE-X/, "B's word, already reconciled, is not offered again");
+  assert.doesNotMatch(restored, /incomplete|No dialogue was recovered/);
+});
+
+test("reclaiming after an intervening Chief shows only what that Chief said after the map", async () => {
+  const { a, chiefA } = await supersededByA();
+  const { session: c, pi: chiefC } = await chief();
+  user(c, "LATER-Z: actually plan Z.");
+  await chiefC.shutdown("quit");
+  await tick();
+  const restored = await chiefA.call(BECOME_TOOL);
+  assert.match(restored, /checkpoint="after">\nLATER-Z: actually plan Z\./);
+  assert.match(restored, /The map's checkpoint is in this session's own earlier tenure/);
+  assert.doesNotMatch(restored, /STALE-X/);
+  assert.ok(!restored.includes(`Chief of Staff session ${a.getSessionId()}`), "its own dialogue is in its own context");
+});
+
+test("a session holding the role twice does not hide the tenure between", async () => {
+  // A updates the map, then B holds the role, then A again without updating it.
+  const { session: a, pi: first } = await chief();
+  await first.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Route" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"the coast road\"" }] });
+  await first.shutdown("quit");
+  await tick();
+  const { session: b, pi: chiefB } = await chief();
+  user(b, "B-WORD: the mountain road instead.");
+  await chiefB.shutdown("quit");
+  await tick();
+  // A talks as an ordinary session while B is Chief, then takes the role back.
+  user(a, "ORDINARY-A: unrelated chat.");
+  await tick();
+  const again = harness(a);
+  await again.start("resume");
+  await again.call(BECOME_TOOL);
+  user(a, "A-AGAIN: noted.");
+  await again.shutdown("quit");
+  await tick();
+
+  const d = newSession();
+  user(d, "Chief, please.");
+  const successor = harness(d);
+  await successor.start();
+  const restored = await successor.call(BECOME_TOOL);
+  assert.match(restored, /checkpoint="after">\nA-AGAIN: noted\./);
+  assert.match(restored, /checkpoint="after">\nB-WORD: the mountain road instead\./);
+  assert.match(restored, /checkpoint="uncovered">\nORDINARY-A: unrelated chat\./, "talk before a tenure is never a later correction");
+  assert.equal(restored.split(`Chief of Staff session ${a.getSessionId()}`).length - 1, 1, "A's file is read once");
+});
+
+test("a predecessor that cannot be read is reported even with an empty map", async () => {
+  const unreadable = mkdtempSync(join(tempRoot, "not-a-file-"));
+  writeFileSync(join(stateRoot, "owner.json"), JSON.stringify({
+    version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: { sessionId: "earlier", sessionFile: unreadable, since: 1 }, predecessors: [],
+  }));
+  const session = newSession();
+  user(session, "Take the role.");
+  const successor = harness(session);
+  await successor.start();
+  const restored = await successor.call(BECOME_TOOL);
+  assert.doesNotMatch(restored, /no earlier Chief/i);
+  assert.match(restored, /The recovered history is incomplete/);
+  assert.match(restored, /session earlier: its dialogue could not be read \(.*EISDIR/);
+  assert.match(restored, /No dialogue was recovered from the earlier Chief of Staff sessions/);
+});
+
 test("an interrupted restart keeps the last whole map and says the log was cut off", async () => {
   const { session: first, pi: predecessor } = await chief();
   await predecessor.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Survives" }, { op: "add_item", thread: "t1", kind: "next", text: "Draft the plan" }] });
