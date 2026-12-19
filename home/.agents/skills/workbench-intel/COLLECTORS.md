@@ -1,6 +1,6 @@
 # Collector contract
 
-A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector.
+A collector is a directory under [`collectors/`](collectors) holding `collector.json` and an executable `run`. [`collectors/ffs-changes`](collectors/ffs-changes) is the reference collector for a Workbench skill that needs a model. [`collectors/daily-evidence`](collectors/daily-evidence) is the reference for one that needs none.
 
 ## collector.json
 
@@ -63,8 +63,9 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
 - `outcome` is `material` when the run produced something worth reading, and `quiet` otherwise. Only a `material` result replaces `latest_material`.
 - `coverage` is the window the run actually read. Exit nonzero when a source couldn't be read: an unread window must show as failing, never as quiet.
 - `artifacts` and `sources` are Workbench-relative paths, or absolute paths for private run files.
+- `gaps` (optional) lists the sources a run couldn't read when it read the rest, each as `{"source", "state", "error", "since", "through"}`: `state` is `failed` or `stale`, `since` is when that source stopped being readable, and `through` is the end of its last good read. Use it instead of failing the run when one source is down and the others are worth landing. A run with gaps shows as `partial`, and its gaps appear in `status` and in `refresh`'s line. A source in `gaps` must keep its earlier items as they were and read its missed window again once it's back.
 
-Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_material`, `consecutive_failures`, and `running` or `pending` when set. Coverage comes only from landed results.
+Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_material`, `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
 
 ## An unattended Pi collector
 
@@ -90,6 +91,14 @@ Limits:
 - **Reads:** the model reads everything under its read roots. Its search queries, PR numbers and repository names still reach GitHub, Slack, LaunchDarkly and Jira as read requests.
 - **Trusted scripts:** the skill's collection script and the Slack reader run as committed, unexamined.
 
+## A collector without a model
+
+When a source's evidence can be gathered and reconciled mechanically, `run` does it all in trusted code and no model runs. [`collectors/daily-evidence/run`](collectors/daily-evidence/run) is the pattern:
+
+- Each source is read with fixed argv read commands (`gh search prs`, `gh pr view`, `gh api` with a GET path built from validated values, `slackcli search messages`, `slackcli conversations read`, `apple mail search`, `apple calendar events`, `apple reminders show-all`). No shell, and nothing from a source becomes an argument except validated IDs, URLs and timestamps.
+- State lives in the collector's owned path, where it lands with the artifacts it explains, so coverage and evidence never drift apart.
+- Judgement stays with the reader. The collector records mechanical facts (answered, merged, failing, overdue) and leaves deciding what matters to whoever reads the artifact.
+
 ## Testing
 
-Add cases to [`tests/workbench-intel.py`](../../../../tests/workbench-intel.py): a temporary git Workbench, a stub `pi`, a stub `launchctl` and fixed times (`WORKBENCH_INTEL_NOW`). Never run a real collection as a test.
+Add cases to [`tests/workbench-intel.py`](../../../../tests/workbench-intel.py): a temporary git Workbench, a stub `pi`, a stub `launchctl` and fixed times (`WORKBENCH_INTEL_NOW`). A collector with many cases can have its own file that reuses that harness, as [`tests/workbench-intel-daily-evidence.py`](../../../../tests/workbench-intel-daily-evidence.py) does with stub `gh`, `slackcli` and `apple`. Never run a real collection as a test.
