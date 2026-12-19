@@ -13,6 +13,8 @@
 //   closed/<id>.json    those its link ended before the session read them
 //   outbox/<id>.json    messages to the Chief, until the Chief has them
 //   sent/<id>.json      those messages afterwards, with their delivery
+//   assignments.json    the open assignments it owns (assignments.ts)
+//   reported/<entry>.json  the runs its Pi has reported on its own
 //   holder.json         the one live Pi process that reads this session's mail
 //
 // Only the Chief's holder moves mail between the two sides, with exchange()
@@ -28,6 +30,7 @@
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { REPORT_KINDS, isAssignmentBrief, isAssignmentId, type AssignmentBrief, type ReportKind } from "./assignments.ts";
 import { chiefOfStaffRoot } from "./paths.ts";
 
 export const MAX_MAIL_TEXT = 16_000;
@@ -52,6 +55,11 @@ export type Envelope = {
   replyTo?: string;
   expectsReply: boolean;
   createdAt: number;
+  // The assignment it is about (assignments.ts), and, from a session, a
+  // report its own Pi wrote without the model: the reply a run ended with,
+  // a run's error, or its Pi exiting.
+  assignment?: string;
+  report?: ReportKind;
 };
 
 export type SessionLink = {
@@ -90,6 +98,8 @@ export type PeerLink = {
   // Earlier links' ids: a message sent under one is still from this session.
   pastLinkIds: string[];
   label: PeerLabel;
+  // The open assignments the session owns, sent to its machine each round.
+  assignments?: AssignmentBrief[];
 };
 
 export type MachineContact = {
@@ -171,7 +181,9 @@ export function isEnvelope(value: unknown): value is Envelope {
     typeof value.text === "string" && Boolean(value.text.trim()) && value.text.length <= MAX_MAIL_TEXT &&
     Array.isArray(value.quotes) && value.quotes.length <= MAX_QUOTES && value.quotes.every(isQuote) &&
     (value.replyTo === undefined || isMailId(value.replyTo)) &&
-    typeof value.expectsReply === "boolean" && Number.isSafeInteger(value.createdAt)
+    typeof value.expectsReply === "boolean" && Number.isSafeInteger(value.createdAt) &&
+    (value.assignment === undefined || isAssignmentId(value.assignment)) &&
+    (value.report === undefined || (REPORT_KINDS as readonly unknown[]).includes(value.report))
   );
 }
 
@@ -181,7 +193,14 @@ function isSessionLink(value: unknown): value is SessionLink {
 }
 
 // What a sender writes; the rest of the envelope is filled in here.
-export type MailInput = { text: string; quotes?: Quote[]; replyTo?: string; expectsReply?: boolean };
+export type MailInput = {
+  text: string;
+  quotes?: Quote[];
+  replyTo?: string;
+  expectsReply?: boolean;
+  assignment?: string;
+  report?: ReportKind;
+};
 
 // Checks a message before it is queued, with errors a model can act on.
 export function envelopeFor(input: MailInput, from: Envelope["from"], linkId: string, now = Date.now()): Envelope {
@@ -197,6 +216,8 @@ export function envelopeFor(input: MailInput, from: Envelope["from"], linkId: st
     }
   }
   if (input.replyTo !== undefined && !isMailId(input.replyTo)) throw new Error(`${input.replyTo} is not a message ID`);
+  if (input.assignment !== undefined && !isAssignmentId(input.assignment)) throw new Error(`${input.assignment} is not an assignment ID`);
+  if (input.report !== undefined && (from !== "session" || !REPORT_KINDS.includes(input.report))) throw new Error("Only a session's own Pi writes reports");
   return {
     version: 1,
     id: newMailId(),
@@ -207,6 +228,8 @@ export function envelopeFor(input: MailInput, from: Envelope["from"], linkId: st
     ...(input.replyTo ? { replyTo: input.replyTo } : {}),
     expectsReply: input.expectsReply ?? false,
     createdAt: now,
+    ...(input.assignment ? { assignment: input.assignment } : {}),
+    ...(input.report ? { report: input.report } : {}),
   };
 }
 
@@ -272,6 +295,19 @@ export function sessionHolderPath(root: string, sessionId: string): string {
 export async function readSessionLink(root: string, sessionId: string): Promise<SessionLink | undefined> {
   const value = await readJson(join(sessionMailDirectory(root, sessionId), "link.json"));
   return isSessionLink(value) ? value : undefined;
+}
+
+// The open assignments this session owns, as the Chief last sent them.
+export async function readSessionAssignments(root: string, sessionId: string): Promise<AssignmentBrief[]> {
+  const value = await readJson(join(sessionMailDirectory(root, sessionId), "assignments.json"));
+  if (!isObject(value) || !Array.isArray(value.assignments)) return [];
+  return value.assignments.filter(isAssignmentBrief);
+}
+
+// Claims one run's report: true for the first caller, so a reload, a
+// resumed copy or a repeated settle never reports the same run twice.
+export async function claimReport(root: string, sessionId: string, entryId: string, at = Date.now()): Promise<boolean> {
+  return createOnce(join(sessionMailDirectory(root, sessionId), "reported", `${encodeURIComponent(entryId)}.json`), { entryId, at });
 }
 
 // The session writes a message to the Chief. It stays in the outbox until
@@ -399,7 +435,14 @@ function withAnswers<T extends Envelope & { status: MailStatus; answeredBy?: str
 // ---------------------------------------------------------------------------
 // exchange(): one round with one machine, run there.
 
-export type LinkUpdate = { sessionId: string; linkId: string; state: "linked" | "unlinked"; since: number };
+export type LinkUpdate = {
+  sessionId: string;
+  linkId: string;
+  state: "linked" | "unlinked";
+  since: number;
+  // The open assignments the session owns; left out by a Chief before them.
+  assignments?: AssignmentBrief[];
+};
 
 export type ExchangeRequest = {
   version: 1;
@@ -454,8 +497,18 @@ export async function exchange(root: string, request: ExchangeRequest): Promise<
         version: 1, linkId: update.linkId, state: update.state, since: update.since,
       } satisfies SessionLink);
     }
-    links.set(update.sessionId, update);
-    response.linked.push(update);
+    if (Array.isArray(update.assignments)) {
+      // An ended link owns nothing.
+      const assignments = update.state === "linked" ? update.assignments.filter(isAssignmentBrief) : [];
+      const path = join(sessionMailDirectory(root, update.sessionId), "assignments.json");
+      const before = await readJson(path);
+      if (JSON.stringify(isObject(before) ? before.assignments : undefined) !== JSON.stringify(assignments)) {
+        await writeAtomic(path, { version: 1, assignments });
+      }
+    }
+    const { assignments: _assignments, ...linked } = update;
+    links.set(update.sessionId, linked);
+    response.linked.push(linked);
   }
 
   for (const message of request.deliver) {
@@ -729,7 +782,10 @@ export async function exchangeRequestFor(root: string, state: ChiefMailState, ma
   }
   return {
     version: 1,
-    links: links.map((link) => ({ sessionId: link.sessionId, linkId: link.linkId, state: link.state, since: link.since })),
+    links: links.map((link) => ({
+      sessionId: link.sessionId, linkId: link.linkId, state: link.state, since: link.since,
+      assignments: link.state === "linked" ? link.assignments ?? [] : [],
+    })),
     deliver,
     awaiting,
     acknowledge: [...(state.acks[machineId] ?? [])],
