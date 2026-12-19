@@ -17,6 +17,11 @@ type Registry = {
   holderTokens: Set<string>;
   // Rereads a session's Chief role from the record, per session.
   refreshers: Map<string, () => Promise<void>>;
+  // Whether PR Watch in this process runs the session (true) or waits on
+  // standby for another process holding its orchestration role (false).
+  prWatchHolds: Map<string, boolean>;
+  // Tokens of the mail holders in this process, live until they release.
+  mailHolderTokens: Set<string>;
 };
 
 const REGISTRY = Symbol.for("dotfiles.chief-of-staff.registry");
@@ -31,6 +36,8 @@ function registry(): Registry {
   record.listeners ??= new Set();
   record.holderTokens ??= new Set();
   record.refreshers ??= new Map();
+  record.prWatchHolds ??= new Map();
+  record.mailHolderTokens ??= new Set();
   return record as Registry;
 }
 
@@ -88,4 +95,25 @@ export function setChiefRefresher(sessionId: string, refresh: (() => Promise<voi
 export async function refreshChiefRole(sessionId: string | undefined): Promise<void> {
   const refresh = sessionId ? registry().refreshers.get(sessionId) : undefined;
   await refresh?.().catch(() => undefined);
+}
+
+// Set by PR Watch once it has resolved a session's role in this process:
+// true when this process runs it, false while another process holds its
+// orchestration role and this one waits on standby. Undefined until then.
+// The Chief's mail reads a session's messages only where this is true, so a
+// standby copy of an orchestrator never takes them.
+export function prWatchHolds(sessionId: string | undefined): boolean | undefined {
+  return sessionId ? registry().prWatchHolds.get(sessionId) : undefined;
+}
+
+export function setPrWatchHolds(sessionId: string, holds: boolean | undefined): void {
+  const map = registry().prWatchHolds;
+  if (map.get(sessionId) === holds) return;
+  if (holds === undefined) map.delete(sessionId);
+  else map.set(sessionId, holds);
+  notify(sessionId);
+}
+
+export function mailHolderTokens(): Set<string> {
+  return registry().mailHolderTokens;
 }

@@ -8,9 +8,11 @@
 // either the old record or the whole new one.
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
+import { chiefOfStaffRoot } from "./paths.ts";
+
+export { chiefOfStaffRoot };
 
 export const CHIEF_OF_STAFF_ADDRESS = "chief-of-staff";
 // Enough earlier tenures to walk back past several short-lived ones.
@@ -35,13 +37,6 @@ export type ChiefRecord = {
   // Earlier tenures, most recent first. The first is the owner's predecessor.
   predecessors: ChiefTenure[];
 };
-
-export function chiefOfStaffRoot(): string {
-  const configured = process.env.PI_CHIEF_OF_STAFF_STATE_DIR?.trim();
-  if (configured) return configured;
-  const state = process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
-  return join(state, "pi", "chief-of-staff");
-}
 
 function recordPath(root: string): string {
   return join(root, "owner.json");

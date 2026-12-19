@@ -12,7 +12,7 @@ import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, ty
 import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
 import { chiefRole, coordinationRole, setChiefRole } from "../chief-of-staff/registry.ts";
-import chiefOfStaff from "../chief-of-staff/index.ts";
+import { chiefOfStaffRole as chiefOfStaff } from "../chief-of-staff/index.ts";
 import { CHIEF_OF_STAFF_ADDRESS } from "../chief-of-staff/role.ts";
 
 import prWatch, {

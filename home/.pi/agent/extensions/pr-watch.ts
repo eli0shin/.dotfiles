@@ -29,7 +29,7 @@ import {
   type Question,
 } from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
-import { chiefRole, onRoleChange, refreshChiefRole, setCoordinationRole } from "./chief-of-staff/registry.ts";
+import { chiefRole, onRoleChange, refreshChiefRole, setCoordinationRole, setPrWatchHolds } from "./chief-of-staff/registry.ts";
 
 type WatchedPr = {
   repo: string;
@@ -1294,6 +1294,7 @@ export default function prWatch(pi: ExtensionAPI): void {
       setCoordinationRole(currentSessionId, state.orchestrationSessionId
         ? "orchestrator"
         : state.workerOrchestrationSessionId ? "worker" : undefined);
+      setPrWatchHolds(currentSessionId, !standby);
     }
     const questionTools = sessionStoreStandby ? [] : QUESTION_TOOLS;
     const visible = standby
@@ -3897,7 +3898,10 @@ export default function prWatch(pi: ExtensionAPI): void {
     delete process.env.PI_ORCHESTRATION_SESSION_ID;
     unsubscribeRoles?.();
     unsubscribeRoles = undefined;
-    if (currentSessionId) setCoordinationRole(currentSessionId, undefined);
+    if (currentSessionId) {
+      setCoordinationRole(currentSessionId, undefined);
+      setPrWatchHolds(currentSessionId, undefined);
+    }
     currentCtx = undefined;
   });
 
