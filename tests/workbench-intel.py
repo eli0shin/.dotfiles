@@ -747,6 +747,10 @@ class MeetingsTests(Harness):
     def refresh(self, now="2026-12-18T18:00:00Z", **env):
         return self.cli("refresh", "meetings", WORKBENCH_INTEL_NOW=now, **env)
 
+    def last_result(self):
+        runs = sorted((self.state / "collectors/meetings/runs").iterdir())
+        return json.loads((runs[-1] / "result.json").read_text())
+
     def calls(self):
         log = Path(self.env["PI_CALLS"])
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -901,6 +905,35 @@ class MeetingsTests(Harness):
         self.assertEqual(self.status("meetings")["latest_material"]["summary"],
                          "Widget report sync, Dec 18 10:00 AM: 3 commitments, 2 ambiguous owners")
 
+    def test_a_name_the_transcript_doesnt_establish_is_never_verified(self):
+        mid = "EEEE7777-0000"
+        self.recording(mid)
+        idea_turn = [{"speaker": "Others 2", "at": "3:00", "quote": "Maybe we could add a dark mode to the report someday."}]
+        self.evidence_for(mid, [
+            # The calendar says Pat was invited; the model guesses Others 2 is Pat.
+            {"kind": "commitment", "statement": "Pat builds a dark mode.", "owner": "Pat Example", "owner_speaker": "Others 2",
+             "owner_status": "verified", "passages": idea_turn},
+            {"kind": "commitment", "statement": "Robin changes the alerting.", "owner": "Robin Sample", "owner_status": "assigned",
+             "passages": [{"speaker": "Others 1", "at": "4:00", "quote": "The dashboard owners will handle the alerting change"}]},
+            {"kind": "commitment", "statement": "Eli writes the migration note.", "owner": "Eli", "owner_status": "assigned",
+             "passages": [{"speaker": "Others 1", "at": "2:15", "quote": "Eli can probably do that."}]},
+        ])
+        self.refresh()
+        evidence = json.loads(self.artifact(mid, ".json"))
+        inferred, unnamed, named = evidence["items"]
+        self.assertEqual({k: inferred[k] for k in ("owner", "owner_speaker", "owner_status", "owner_inferred")},
+                         {"owner": "Others 2", "owner_speaker": "Others 2", "owner_status": "verified", "owner_inferred": "Pat Example"})
+        self.assertIn("C1: owner kept as the speaker label Others 2; Pat Example is the model's reading, "
+                      "which the transcript doesn't establish", evidence["checks"])
+        self.assertEqual((unnamed["owner"], unnamed["owner_status"]), ("Robin Sample", "ambiguous"))
+        self.assertIn("C2: owner downgraded from assigned to ambiguous, no passage names Robin Sample", evidence["checks"])
+        self.assertEqual((named["owner"], named["owner_status"]), ("Eli", "assigned"))
+        report = self.artifact(mid)
+        self.assertIn("- **C1. Pat builds a dark mode.** Owner: Others 2 (verified). "
+                      "The model reads Others 2 as Pat Example, which the transcript doesn't establish.", report)
+        self.assertIn("Owner: Robin Sample (ambiguous). No cited passage names Robin Sample.", report)
+        self.assertIn("Owner: Eli (assigned, acceptance not in the transcript).", report)
+
     def test_an_assignment_without_the_assigner_is_ambiguous(self):
         mid = "EEEE6666-0000"
         self.recording(mid)
@@ -955,34 +988,107 @@ class MeetingsTests(Harness):
         self.recording(mid)
         for attempt, now in enumerate(("2026-12-18T18:00:00Z", "2026-12-18T18:30:00Z"), 1):
             result = self.refresh(now, STUB_MEETINGS_PI="nothing")
-            self.assertIn(f"meetings: quiet, covers", result.stdout)
             self.assertIn(f"– {EARLY}", result.stdout)  # coverage holds at the meeting
             self.assertEqual((self.ledger()[mid]["state"], self.ledger()[mid]["attempts"]), ("retrying", attempt))
+            self.assertNotIn("gaps", self.last_result())
         result = self.refresh("2026-12-18T19:00:00Z", STUB_MEETINGS_PI="garbage")
         self.assertIn("meetings: material, covers 2026-12-18T15:00:00Z – 2026-12-18T19:00:00Z", result.stdout)
-        self.assertEqual(self.ledger()[mid]["state"], "failed")
-        self.assertIn("Not processed: the model saved evidence that isn't a JSON object, on 3 attempts.", self.artifact(mid))
-        self.refresh("2026-12-18T19:30:00Z")
-        self.assertEqual(len(self.calls()), 3)  # not retried until the meeting changes
+        entry = self.ledger()[mid]
+        self.assertEqual((entry["state"], entry["retry_after"]), ("failed", "2026-12-18T20:00:00Z"))
+        self.assertIn("Not processed: the model saved evidence that isn't a JSON object. The collector keeps retrying.",
+                      self.artifact(mid))
+        gap = {"source": f"recording {mid}", "state": "failed", "since": "2026-12-18T19:00:00Z", "through": None,
+               "error": "Widget report sync, Dec 18 10:00 AM: saved evidence that isn't a JSON object"}
+        self.assertEqual(self.last_result()["gaps"], [gap])
+        self.assertTrue(self.status("meetings")["last_success"]["summary"].endswith(
+            "; gaps: Widget report sync, Dec 18 10:00 AM not processed"))
 
-    def test_a_revision_that_keeps_failing_leaves_the_earlier_evidence(self):
+        # Retried with backoff (an hour, then two), reported as a gap until it succeeds.
+        self.refresh("2026-12-18T19:30:00Z", STUB_MEETINGS_PI="garbage")
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.last_result()["gaps"], [gap])
+        self.refresh("2026-12-18T20:00:00Z", STUB_MEETINGS_PI="garbage")
+        self.assertEqual(len(self.calls()), 4)
+        self.assertEqual(self.ledger()[mid]["retry_after"], "2026-12-18T22:00:00Z")
+        self.refresh("2026-12-18T21:00:00Z")
+        self.assertEqual(len(self.calls()), 4)
+        self.evidence_for(mid, [DECISION])
+        self.refresh("2026-12-18T22:00:00Z")
+        self.assertEqual(len(self.calls()), 5)
+        self.assertEqual(self.ledger()[mid]["state"], "processed")
+        self.assertIn("- **D1. The widget report exports CSV and drops JSON.**", self.artifact(mid))
+        self.assertNotIn("gaps", self.last_result())
+
+    def test_a_revision_that_keeps_failing_leaves_the_earlier_evidence_marked_stale(self):
         mid = "ACAC1111-0000"
         self.recording(mid)
         self.evidence_for(mid, [DECISION])
         self.refresh("2026-12-18T18:00:00Z")
-        report = self.artifact(mid)
+        report, data = self.artifact(mid), self.artifact(mid, ".json")
         self.recording(mid, results=(("02-Summary.md", "# Summary\n\nRegenerated.\n"),), updated="2026-12-18T18:10:00Z")
+        why = "revising it failed (saved no evidence (transcript.md: permission denied)); the collector retries"
         for now in ("2026-12-18T18:30:00Z", "2026-12-18T19:00:00Z", "2026-12-18T19:30:00Z"):
             self.refresh(now, STUB_MEETINGS_PI="nothing")
+            self.assertEqual(self.last_result()["gaps"], [{
+                "source": f"recording {mid}", "state": "stale", "since": "2026-12-18T18:10:00Z", "through": "2026-12-18T18:00:00Z",
+                "error": f"Widget report sync, Dec 18 10:00 AM: {why}"}])
         entry = self.ledger()[mid]
         self.assertEqual((entry["state"], entry["revision"], entry["attempts"]), ("failed", 1, 3))
-        self.assertEqual(self.artifact(mid), report)
+        # The earlier evidence stands, under a note saying it's stale and why.
+        self.assertEqual(self.artifact(mid, ".json"), data)
+        stale = self.artifact(mid)
+        note = ("**Stale.** The transcript or its generated results changed by Dec 18 1:10 PM, after this revision. "
+                f"Until a new revision lands, this is the meeting as it read at Dec 18 1:00 PM: {why}.\n\n")
+        self.assertIn(note, stale)
+        self.assertEqual(stale.replace(note, ""), report)
         entry = self.status("meetings")
-        # Its evidence landed, so a failing revision never pulls coverage back to the meeting.
-        self.assertEqual((entry["state"], entry["covers_through"]), ("fresh", "2026-12-18T19:30:00Z"))
+        # Its evidence landed, so the failing revision is a gap, never a window pulled back to the meeting.
+        self.assertEqual(entry["covers_through"], "2026-12-18T19:30:00Z")
         self.assertEqual(entry["last_success"]["coverage"]["from"], "2026-12-18T19:00:00Z")
-        self.assertIn("changed, but not revised after 3 attempts; the earlier evidence stands",
-                      self.status("meetings")["last_success"]["summary"])
+        self.assertTrue(entry["last_success"]["summary"].endswith("; gaps: Widget report sync, Dec 18 10:00 AM stale"))
+
+        self.evidence_for(mid, [DECISION, IDEA])
+        self.refresh("2026-12-18T20:00:00Z")
+        self.assertEqual(len(self.calls()), 4)  # backing off until 20:30
+        self.refresh("2026-12-18T20:30:00Z")
+        self.assertEqual(len(self.calls()), 5)
+        revised = self.artifact(mid)
+        self.assertIn("Revision: 2", revised)
+        self.assertNotIn("Stale", revised)
+        self.assertNotIn("gaps", self.last_result())
+        self.assertNotIn("stale_since", self.ledger()[mid])
+
+    def test_a_revision_queued_behind_others_is_stale_until_it_lands(self):
+        self.recording("AD000000-0000", created="2026-12-18T10:00:00Z", title="Old sync")
+        self.evidence_for("AD000000-0000", [IDEA])
+        self.refresh("2026-12-18T11:00:00Z")
+        for i in range(1, 4):
+            self.recording(f"AD{i}00000-0000", created=f"2026-12-18T1{i}:00:00Z", title=f"Sync {i}")
+        self.recording("AD400000-0000", created="2026-12-18T14:00:00Z", title="Sync 4")
+        self.recording("AD000000-0000", created="2026-12-18T10:00:00Z", title="Old sync",
+                       results=(("02-Summary.md", "# Summary\n\nNew.\n"),), updated="2026-12-18T12:00:00Z")
+        # Oldest first, three a run: the revisit goes first, and Sync 3 and 4 wait.
+        self.refresh("2026-12-18T18:00:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()][1:], ["AD000000-0000", "AD100000-0000", "AD200000-0000"])
+        self.assertNotIn("gaps", self.last_result())
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T13:00:00Z")
+        # Changed again, behind three older recordings: it waits stale, without holding coverage.
+        self.recording("AD000000-0000", created="2026-12-18T10:00:00Z", title="Old sync",
+                       results=(("02-Summary.md", "# Summary\n\nNewer.\n"),), updated="2026-12-18T18:10:00Z")
+        for i in range(5, 8):
+            self.recording(f"AD{i}00000-0000", created=f"2026-12-18T0{i}:00:00Z", title=f"Early {i}")
+        self.refresh("2026-12-18T18:30:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()][4:], ["AD500000-0000", "AD600000-0000", "AD700000-0000"])
+        self.assertEqual({self.ledger()[m]["state"] for m in ("AD000000-0000", "AD300000-0000", "AD400000-0000")}, {"queued"})
+        self.assertEqual([(g["state"], g["error"]) for g in self.last_result()["gaps"]],
+                         [("stale", "Old sync, Dec 18 5:00 AM: its new revision is queued for the next run")])
+        self.assertIn("**Stale.**", self.artifact("AD000000-0000"))
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T13:00:00Z")  # Sync 3 holds it
+        self.refresh("2026-12-18T19:00:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()][7:], ["AD000000-0000", "AD300000-0000", "AD400000-0000"])
+        self.assertNotIn("gaps", self.last_result())
+        self.assertNotIn("**Stale.**", self.artifact("AD000000-0000"))
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T19:00:00Z")
 
     def test_malformed_evidence_is_checked_not_trusted(self):
         mid = "ACAC2222-0000"

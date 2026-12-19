@@ -31,8 +31,11 @@ TOOLS = ["read_file", "list_files", "search_files", "write_file"]
 KINDS = {"decision": "D", "commitment": "C", "tentative": "T", "open_question": "Q"}
 SECTIONS = [("decision", "Decisions"), ("commitment", "Commitments"), ("tentative", "Tentative ideas"), ("open_question", "Open questions")]
 OWNER_STATUSES = ("verified", "assigned", "ambiguous")
+ELI_NAMES = {"eli", "ali", "me"}  # transcription sometimes spells Eli "Ali"
+KEPT = ("artifact", "revision", "processed", "stale_since", "failed_since")  # what a ledger entry carries across states
 MAX_PER_RUN = 3
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3  # retried every run until then, then backing off
+MAX_BACKOFF = timedelta(hours=24)
 PI_TIMEOUT = 15 * 60
 RESULTS_GRACE = timedelta(minutes=30)  # a transcript with no summary yet is processed alone after this
 STALLED_AFTER = timedelta(hours=24)  # a recording with no transcript by then is reported, not waited on
@@ -61,14 +64,14 @@ The meeting: "{title}", recorded {when}.
 1. Read the generated results first, then the whole transcript, paging with offset until you reach its end.
 2. For each candidate, find the turns that show it, and read the turns around them for what the speaker meant. Classify it as one of:
    - `decision`: the meeting settled it. A proposal nobody settled is `tentative`.
-   - `commitment`: someone will do something. Give the `owner` (`Eli` for `Me`, otherwise a name only when the transcript or calendar establishes it, else the speaker label) and `owner_speaker`, the speaker label of the owner's turns. Set `owner_status`:
+   - `commitment`: someone will do something. Give the `owner` (`Eli` for `Me`, otherwise the speaker label of the owner's turns, or for someone who never speaks, the name a cited turn uses) and `owner_speaker`, the speaker label of the owner's turns, if they speak. Set `owner_status`:
      - `verified`: the owner's own turn commits to it or accepts it.
      - `assigned`: another speaker assigns it or volunteers the owner, and the owner's acceptance isn't in the transcript.
      - `ambiguous`: you can't tell who: merged speakers, garbled attribution, or a generated owner no turn supports.
      Say why in `owner_note` unless it's `verified`.
    - `tentative`: an idea, a maybe, or a "we could" that nobody committed to.
    - `open_question`: a question the meeting raised and left unanswered or deferred.
-   A joke or an aside is none of these. A generated claim you can't find in the transcript goes in `unsupported`, with the reason.
+   In statements, call people what the owner rule allows: Eli, a speaker label, or a name a cited turn uses. A joke or an aside is none of these. A generated claim you can't find in the transcript goes in `unsupported`, with the reason.
 3. Relate each item to the Workbench where its passages are about the same thing: an effort in changes/efforts.md (link `changes/efforts.md#<its heading>`), an action item in .tickets/ (link its file), a note in notes/, or an earlier meeting in meetings/. people.md says who people are. Link only what the passages are about. No link is better than a guessed one.
 4. Save {out} with write_file, then reply with one line saying how many items you saved.
 
@@ -206,6 +209,7 @@ def examine(folder: Path, now: datetime) -> dict:
     digest = hashlib.sha256(json.dumps({"turns": spoken, "results": results}, sort_keys=True).encode()).hexdigest()
     return {
         **found,
+        "updated": updated,
         "state": "ready",
         "turns": spoken,
         "results": results,
@@ -320,31 +324,48 @@ def check(raw: dict, spoken: list[dict], workbench: Path) -> dict:
 
 
 def owner_fields(entry: dict, passages: list[dict], item_id: str, checks: list[str]) -> dict:
+    """The owner as far as the transcript shows it. A name the transcript doesn't establish is never verified."""
     owner = text(entry.get("owner"), 80) or None
     speaker = text(entry.get("owner_speaker"), 80) or None
     status = entry.get("owner_status") if entry.get("owner_status") in OWNER_STATUSES else "ambiguous"
     note = text(entry.get("owner_note"), 300)
     speakers = {p["speaker"] for p in passages}
-    if status == "verified" and (not speaker or speaker not in speakers):
-        status = "ambiguous"
-        note = f"No cited turn is the owner's own{f' ({speaker})' if speaker else ''}. " + note
-        checks.append(f"{item_id}: owner downgraded from verified to ambiguous, no passage from the owner")
-    elif status == "assigned" and not (speakers - {speaker}):
-        status = "ambiguous"
-        note = "No cited turn from anyone assigning it. " + note
-        checks.append(f"{item_id}: owner downgraded from assigned to ambiguous, no passage from another speaker")
-    # `Me` is Eli, so the owner and the speaker label must agree on that much.
-    if owner and speaker and status != "ambiguous" and (owner.lower() == "eli") != (speaker == "Me"):
-        checks.append(f"{item_id}: owner downgraded from {status} to ambiguous, owner {owner} but speaker {speaker}")
-        note = f"The owner is {owner} but the cited speaker is {speaker}; Me is Eli. " + note
-        status = "ambiguous"
-    if not owner:
-        status = "ambiguous"
-    fields = {"owner": owner, "owner_speaker": speaker, "owner_status": status}
-    if note.strip():
-        fields["owner_note"] = note.strip()
-    return fields
+    inferred = None
 
+    def downgrade(reason: str, check: str) -> None:
+        nonlocal status, note
+        if status != "ambiguous":
+            checks.append(f"{item_id}: owner downgraded from {status} to ambiguous, {check}")
+        status, note = "ambiguous", f"{reason} {note}".strip()
+
+    if status == "verified" and (not speaker or speaker not in speakers):
+        downgrade(f"No cited turn is the owner's own{f' ({speaker})' if speaker else ''}.", "no passage from the owner")
+    elif status == "assigned" and not (speakers - {speaker}):
+        downgrade("No cited turn from anyone assigning it.", "no passage from another speaker")
+    if not owner:
+        downgrade("No owner named.", "no owner")
+    elif speaker:
+        is_eli = owner.lower() in ELI_NAMES
+        if is_eli != (speaker == "Me"):
+            # `Me` is Eli, so the owner and the speaker label must agree on that much.
+            downgrade(f"The owner is {owner} but the cited speaker is {speaker}; Me is Eli.", f"owner {owner} but speaker {speaker}")
+        elif not is_eli and owner != speaker:
+            # Only the label is in the transcript; the name is the model's reading of who that is.
+            inferred, owner = owner, speaker
+            checks.append(f"{item_id}: owner kept as the speaker label {speaker}; {inferred} is the model's reading, "
+                          "which the transcript doesn't establish")
+    elif status != "ambiguous":
+        # An owner who never speaks in the passages is established only by a passage naming them.
+        names = ELI_NAMES if owner.lower() in ELI_NAMES else {owner.lower()}
+        quoted = f" {norm(' '.join(p['quote'] for p in passages))} "
+        if not any(f" {norm(name)} " in quoted for name in names):
+            downgrade(f"No cited passage names {owner}.", f"no passage names {owner}")
+    fields = {"owner": owner, "owner_speaker": speaker, "owner_status": status}
+    if inferred:
+        fields["owner_inferred"] = inferred
+    if note:
+        fields["owner_note"] = note
+    return fields
 
 # --- rendering --------------------------------------------------------------
 
@@ -359,40 +380,44 @@ def cite(passage: dict) -> str:
 
 def owner_line(item: dict) -> str:
     owner = item.get("owner") or "unknown"
+    inferred = (f" The model reads {owner} as {item['owner_inferred']}, which the transcript doesn't establish."
+                if item.get("owner_inferred") else "")
     if item["owner_status"] == "verified":
-        return f"Owner: {owner} (verified)."
+        return f"Owner: {owner} (verified).{inferred}"
     label = "assigned, acceptance not in the transcript" if item["owner_status"] == "assigned" else "ambiguous"
     note = f" {item['owner_note']}" if item.get("owner_note") else ""
-    return f"Owner: {owner} ({label}).{note}"
+    return f"Owner: {owner} ({label}).{note}{inferred}"
 
 
-def render(meeting: dict, evidence: dict) -> str:
-    when = eastern(meeting["created"])
+def render(evidence: dict, stale: str | None = None) -> str:
+    """One meeting's artifact, from its evidence alone, so a stale note can be added without re-reading."""
+    recorded = parse(evidence["recorded"])
     results = ", ".join(evidence["results"]) or "none, transcript only"
     lines = [
         "---",
-        f"Recording: {meeting['id']}",
-        f"Recorded: {utc(meeting['created'])}",
+        f"Recording: {evidence['recording']}",
+        f"Recorded: {evidence['recorded']}",
         f"Revision: {evidence['revision']}",
         f"Processed: {evidence['processed']}",
         f"Results: {results}",
-        f"Source: {meeting['folder']}",
+        f"Source: {evidence['source']}",
         "---",
         "",
-        f"# {meeting['title']}, {when}",
+        f"# {evidence['title']}, {eastern(recorded)}",
         "",
     ]
+    if stale:
+        lines += [f"**Stale.** {stale}", ""]
     if evidence.get("failed"):
-        lines += [f"Not processed: {evidence['failed']}. Read the transcript at {meeting['folder']}/meeting.md for what it holds.", ""]
+        lines += [f"Not processed: {evidence['failed']}. The collector keeps retrying. Until it succeeds, read the transcript "
+                  f"at {evidence['source']}/meeting.md for what it holds.", ""]
         return "\n".join(lines)
     if evidence.get("stalled"):
         lines += [f"No transcript: {evidence['stalled']}. What was said there is unknown, not empty.", ""]
         return "\n".join(lines)
-    speakers = sorted({t["speaker"] for t in meeting["turns"]}, key=lambda s: (s != "Me", s))
-    lines.append("Speakers: " + ", ".join("Me (Eli)" if s == "Me" else s for s in speakers) + ".")
-    invited = (meeting.get("calendar") or {}).get("invitees") or []
-    if invited:
-        lines.append("Invited (calendar, not identified speakers): " + ", ".join(invited) + ".")
+    lines.append("Speakers: " + ", ".join("Me (Eli)" if s == "Me" else s for s in evidence["speakers"]) + ".")
+    if evidence.get("invitees"):
+        lines.append("Invited (calendar, not identified speakers): " + ", ".join(evidence["invitees"]) + ".")
     if evidence["revision"] > 1:
         lines.append(f"Revision {evidence['revision']} replaces the earlier one: the transcript or its generated results changed.")
     lines.append("")
@@ -418,7 +443,6 @@ def render(meeting: dict, evidence: dict) -> str:
         lines += ["## Collector checks", ""] + [f"- {c}" for c in evidence["checks"]] + [""]
     return "\n".join(lines)
 
-
 def counts(evidence: dict) -> str:
     items = evidence["items"]
     parts = []
@@ -433,7 +457,16 @@ def counts(evidence: dict) -> str:
 
 
 def comparable(evidence: dict) -> str:
-    return json.dumps({k: evidence.get(k) for k in ("items", "unsupported", "results", "failed", "stalled")}, sort_keys=True)
+    keys = ("items", "unsupported", "results", "speakers", "invitees", "failed", "stalled")
+    return json.dumps({k: evidence.get(k) for k in keys}, sort_keys=True)
+
+
+def header(meeting: dict) -> dict:
+    return {"recording": meeting["id"], "title": meeting["title"], "recorded": utc(meeting["created"]), "source": str(meeting["folder"])}
+
+
+def speakers(meeting: dict) -> list[str]:
+    return sorted({t["speaker"] for t in meeting["turns"]}, key=lambda s: (s != "Me", s))
 
 
 # --- Pi ---------------------------------------------------------------------
@@ -588,7 +621,7 @@ def main() -> int:
     since = parse(ledger.get("since")) or now - lookback
     entries: dict = ledger.get("meetings") or {}
     before = json.dumps(ledger, sort_keys=True)
-    landed = {mid for mid, entry in entries.items() if entry.get("artifact")}  # evidence already in the Workbench
+    landed = {mid for mid, entry in entries.items() if entry.get("artifact")}  # an artifact already in the Workbench
     horizon = max(since, now - HORIZON)
 
     # Trusted gather: every recording since the horizon, and its readiness.
@@ -605,106 +638,152 @@ def main() -> int:
     found.sort(key=lambda m: m["created"])
     present = {m["id"] for m in found}
     for mid, entry in entries.items():
-        if entry.get("state") in ("pending", "retrying") and mid not in present:
+        if entry.get("state") in ("pending", "retrying", "queued", "failed") and mid not in present:
             entries[mid] = {**entry, "state": "gone"}  # its recording was deleted
 
-    processed, waiting, held, gave_up = [], [], [], []
+    waiting, held = [], []
     queue = []
     for meeting in found:
-        entry = entries.get(meeting["id"]) or {}
+        mid = meeting["id"]
+        entry = entries.get(mid) or {}
         base = {"title": meeting["title"], "recorded": utc(meeting["created"])}
+        kept = {k: v for k, v in entry.items() if k in KEPT}
         if meeting["state"] == "pending":
             if now - meeting["created"] >= STALLED_AFTER and meeting["waiting_for"] != "results":
                 if entry.get("state") != "stalled":
                     queue.append((meeting, "stalled"))
                 continue
-            kept = {k: v for k, v in entry.items() if k in ("artifact", "revision")}
-            entries[meeting["id"]] = {**kept, **base, "state": "pending", "waiting_for": meeting["waiting_for"]}
+            entries[mid] = {**kept, **base, "state": "pending", "waiting_for": meeting["waiting_for"]}
             waiting.append(meeting)
             continue
-        if entry.get("fingerprint") == meeting["fingerprint"] and entry.get("state") in ("processed", "failed"):
-            continue
+        if entry.get("fingerprint") == meeting["fingerprint"]:
+            if entry.get("state") == "processed":
+                continue
+            if entry.get("state") == "failed" and (parse(entry.get("retry_after")) or now) > now:
+                continue  # backing off; the gap stays reported
         queue.append((meeting, "ready"))
 
-    model_queue = [pair for pair in queue if pair[1] == "ready"]
-    for meeting, _ in model_queue[MAX_PER_RUN:]:
-        held.append(meeting)  # processed on a later run, oldest first
+    model_queue = [meeting for meeting, kind in queue if kind == "ready"]
+    for meeting in model_queue[MAX_PER_RUN:]:
+        # Processed on a later run, oldest first.
+        entry = entries.get(meeting["id"]) or {}
+        entries[meeting["id"]] = {**{k: v for k, v in entry.items() if k in KEPT + ("attempts", "fingerprint", "error")},
+                                  "title": meeting["title"], "recorded": utc(meeting["created"]), "state": "queued"}
+        held.append(meeting)
     model_queue = model_queue[:MAX_PER_RUN]
-    stalled = [m for m, kind in queue if kind == "stalled"]
+    stalled = [meeting for meeting, kind in queue if kind == "stalled"]
 
     artifacts, summaries = [], []
     material = bool(stalled)
-    for meeting in stalled:
-        evidence = {"revision": (entries.get(meeting["id"]) or {}).get("revision", 0) + 1, "processed": utc(now), "results": [],
-                    "items": [], "unsupported": [], "checks": [],
-                    "stalled": f"MacParakeet still had no {meeting['waiting_for']} {int(STALLED_AFTER.total_seconds() // 3600)} hours after it began"}
-        known = (entries.get(meeting["id"]) or {}).get("artifact")
-        path = out_dir / (Path(known).name if known else f"{stem(meeting)}.md")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render(meeting, evidence))
-        artifacts.append(f"meetings/{path.name}")
-        entries[meeting["id"]] = {"title": meeting["title"], "recorded": utc(meeting["created"]), "state": "stalled",
-                                  "artifact": f"meetings/{path.name}", "revision": evidence["revision"]}
-        summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: no transcript after a day")
 
-    for meeting, _ in model_queue:
+    def save(meeting: dict, evidence: dict) -> str:
         entry = entries.get(meeting["id"]) or {}
         # A revisit keeps the first artifact's name, even if the recording's start time moved.
         name = Path(entry["artifact"]).stem if entry.get("artifact") else stem(meeting)
-        md, js = out_dir / f"{name}.md", out_dir / f"{name}.json"
-        previous = js if js.is_file() else None
+        save_json(out_dir / f"{name}.json", evidence)
+        (out_dir / f"{name}.md").write_text(render(evidence))
+        artifacts.append(f"meetings/{name}.md")
+        return f"meetings/{name}.md"
+
+    for meeting in stalled:
+        entry = entries.get(meeting["id"]) or {}
+        evidence = {**header(meeting), "revision": entry.get("revision", 0) + 1, "processed": utc(now), "results": [],
+                    "speakers": [], "items": [], "unsupported": [], "checks": [],
+                    "stalled": f"MacParakeet still had no {meeting['waiting_for']} {int(STALLED_AFTER.total_seconds() // 3600)} hours after it began"}
+        if entry.get("processed"):
+            # Earlier evidence exists, so the recording is being redone: that evidence stands, marked stale.
+            entries[meeting["id"]] = {**entry, "state": "stalled", "stale_since": entry.get("stale_since") or utc(now),
+                                      "error": "MacParakeet hasn't finished reprocessing it after a day"}
+            continue
+        artifact = save(meeting, evidence)
+        entries[meeting["id"]] = {"title": meeting["title"], "recorded": utc(meeting["created"]), "state": "stalled",
+                                  "artifact": artifact, "revision": evidence["revision"], "failed_since": utc(now)}
+        summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: no transcript after a day")
+
+    for meeting in model_queue:
+        mid = meeting["id"]
+        entry = entries.get(mid) or {}
+        name = Path(entry["artifact"]).stem if entry.get("artifact") else stem(meeting)
+        js = out_dir / f"{name}.json"
+        old = json.loads(js.read_text()) if entry.get("processed") and js.is_file() else None
         try:
-            checked, reply = extract(meeting, previous, workbench, run_dir)
+            checked, reply = extract(meeting, js if old else None, workbench, run_dir)
         except ToolsMissing as err:
             return fail(str(err), 5)
         except PiFailure as err:
             return fail(str(err))
         base = {"title": meeting["title"], "recorded": utc(meeting["created"]), "fingerprint": meeting["fingerprint"]}
+        kept = {k: v for k, v in entry.items() if k in KEPT}
         if checked is None:
             attempts = (entry.get("attempts", 0) if entry.get("fingerprint") == meeting["fingerprint"] else 0) + 1
+            failure = {**kept, **base, "attempts": attempts, "error": reply}
             if attempts < MAX_ATTEMPTS:
-                entries[meeting["id"]] = {**{k: v for k, v in entry.items() if k in ("artifact", "revision")}, **base,
-                                          "state": "retrying", "attempts": attempts, "error": reply}
+                entries[mid] = {**failure, "state": "retrying"}
                 held.append(meeting)
                 continue
-            gave_up.append(meeting)
-            if previous:
-                # The earlier revision still stands; only the newer material went unread.
-                entries[meeting["id"]] = {**{k: v for k, v in entry.items() if k in ("artifact", "revision", "processed")},
-                                          **base, "state": "failed", "attempts": attempts, "error": reply}
-                summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: changed, but not revised after "
-                                 f"{attempts} attempts; the earlier evidence stands")
-                continue
-            evidence = {"revision": entry.get("revision", 0) + 1, "processed": utc(now), "results": [], "items": [],
-                        "unsupported": [], "checks": [], "failed": f"the model {reply}, on {attempts} attempts"}
-            md.parent.mkdir(parents=True, exist_ok=True)
-            md.write_text(render(meeting, evidence))
-            entries[meeting["id"]] = {**base, "state": "failed", "attempts": attempts, "error": reply,
-                                      "artifact": f"meetings/{md.name}", "revision": evidence["revision"]}
-            artifacts.append(f"meetings/{md.name}")
-            material = True
-            summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: not processed after {attempts} attempts")
+            backoff = min(MAX_BACKOFF, timedelta(hours=2 ** (attempts - MAX_ATTEMPTS)))
+            entries[mid] = {**failure, "state": "failed", "retry_after": utc(now + backoff)}
+            if old:
+                continue  # the earlier revision stands, marked stale below
+            evidence = {**header(meeting), "revision": entry.get("revision", 0) + 1, "processed": utc(now),
+                        "results": result_names(meeting["results"]), "speakers": [], "items": [], "unsupported": [], "checks": [],
+                        "failed": f"the model {reply}"}
+            previous = json.loads(js.read_text()) if js.is_file() else None
+            if previous is None or comparable(previous) != comparable(evidence):
+                entries[mid]["artifact"] = save(meeting, evidence)
+                entries[mid]["revision"] = evidence["revision"]
+                material = True
+                summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: not processed after {attempts} attempts")
+            entries[mid]["failed_since"] = entry.get("failed_since") or utc(now)
             continue
 
-        evidence = {"recording": meeting["id"], "title": meeting["title"], "recorded": utc(meeting["created"]),
-                    "source": str(meeting["folder"]), "results": result_names(meeting["results"]), **checked}
-        old = json.loads(js.read_text()) if previous else None
+        evidence = {**header(meeting), "results": result_names(meeting["results"]), "speakers": speakers(meeting),
+                    "invitees": (meeting.get("calendar") or {}).get("invitees") or [], **checked}
         revision = entry.get("revision", 0)
         if old and comparable(old) == comparable(evidence):
-            # Same evidence from changed inputs: keep the saved files, record the new fingerprint.
-            entries[meeting["id"]] = {**base, "state": "processed", "artifact": entry.get("artifact", f"meetings/{md.name}"),
-                                      "revision": revision, "processed": entry.get("processed")}
+            # Same evidence from changed inputs: keep the saved evidence, record the new fingerprint, drop any stale note.
+            md = out_dir / f"{name}.md"
+            if md.read_text() != render(old):
+                md.write_text(render(old))
+            entries[mid] = {**base, "state": "processed", "artifact": entry["artifact"], "revision": revision,
+                            "processed": entry["processed"]}
             continue
         evidence.update({"revision": revision + 1, "processed": utc(now)})
-        save_json(js, evidence)
-        md.write_text(render(meeting, evidence))
-        entries[meeting["id"]] = {**base, "state": "processed", "artifact": f"meetings/{md.name}",
-                                  "revision": evidence["revision"], "processed": utc(now)}
-        artifacts.append(f"meetings/{md.name}")
-        processed.append(meeting)
+        artifact = save(meeting, evidence)
+        entries[mid] = {**base, "state": "processed", "artifact": artifact, "revision": evidence["revision"], "processed": utc(now)}
         material = material or bool(evidence["items"])
         label = " (revised)" if evidence["revision"] > 1 else ""
         summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}{label}: {counts(evidence)}")
+
+    # Gaps: recordings whose newest material isn't in the Workbench. Each shows in the result and its artifact.
+    gaps, notes = [], []
+    for meeting in found:
+        entry = entries.get(meeting["id"]) or {}
+        state = entry.get("state")
+        if state in (None, "processed", "gone") or (state == "pending" and not entry.get("processed")):
+            entry.pop("stale_since", None)
+            continue
+        label = f"{meeting['title']}, {eastern(meeting['created'])}"
+        if entry.get("processed"):
+            changed = entry.setdefault("stale_since", utc(min(now, meeting.get("updated") or now)))
+            why = {"pending": "MacParakeet is reprocessing it", "queued": "its new revision is queued for the next run",
+                   "stalled": "MacParakeet hasn't finished reprocessing it a day later"}.get(
+                state) or f"revising it failed ({entry.get('error')}); the collector retries"
+            note = (f"The transcript or its generated results changed by {eastern(parse(changed))}, after this revision. "
+                    f"Until a new revision lands, this is the meeting as it read at {eastern(parse(entry['processed']))}: {why}.")
+            js = out_dir / f"{Path(entry['artifact']).stem}.json"
+            md = out_dir / f"{Path(entry['artifact']).stem}.md"
+            stale_text = render(json.loads(js.read_text()), note)
+            if md.read_text() != stale_text:
+                md.write_text(stale_text)
+            gaps.append({"source": f"recording {meeting['id']}", "state": "stale", "error": f"{label}: {why}",
+                         "since": changed, "through": entry["processed"]})
+            notes.append(f"{label} stale")
+        elif entry.get("artifact"):
+            error = entry.get("error") if state != "stalled" else "no transcript a day after it began"
+            gaps.append({"source": f"recording {meeting['id']}", "state": "failed", "error": f"{label}: {error}",
+                         "since": entry.get("failed_since") or utc(now), "through": None})
+            notes.append(f"{label} not processed")
 
     # Older entries leave the ledger once no run examines their recording.
     entries = {k: v for k, v in entries.items() if (parse(v.get("recorded")) or now) >= horizon}
@@ -713,7 +792,7 @@ def main() -> int:
         save_json(ledger_path, ledger)
 
     # Coverage: every recording that began before `through` has evidence, or none to give.
-    # A revisit of a recording with landed evidence doesn't hold it: that evidence stands.
+    # A revisit of a recording with an artifact doesn't hold it: that artifact stands, and its gap says what's missing.
     unresolved = [m["created"] for m in waiting + held if m["id"] not in landed]
     through = min([now, *unresolved])
     previous_through = parse(os.environ.get("WORKBENCH_INTEL_PREVIOUS_THROUGH"))
@@ -721,24 +800,29 @@ def main() -> int:
         previous_through = through  # a recording that surfaced late reopens the window, never inverts it
     pending_note = []
     for state in ("recording", "transcript", "results"):
-        n = sum(m["waiting_for"] == state for m in waiting)
+        n = sum(m["waiting_for"] == state for m in waiting if m["id"] not in landed)
         if n:
             pending_note.append(f"{n} awaiting {state}" if state != "recording" else f"{n} still recording")
-    if held:
-        pending_note.append(f"{len(held)} queued for the next run")
+    fresh_held = [m for m in held if m["id"] not in landed]
+    if fresh_held:
+        pending_note.append(f"{len(fresh_held)} queued for the next run")
     summary = "; ".join(summaries) or "No new meeting evidence"
     if pending_note:
         summary += "; " + ", ".join(pending_note)
-    write_result({
+    if notes:
+        summary += "; gaps: " + ", ".join(notes)
+    result = {
         "outcome": "material" if material else "quiet",
         "coverage": {"from": utc(previous_through or since), "through": utc(through)},
         "summary": summary,
         "artifacts": artifacts,
-        "sources": ["meetings/ledger.json", *artifacts, *[str(m["folder"]) for m in processed + gave_up + stalled]],
+        "sources": ["meetings/ledger.json", *artifacts],
         "commit_message": f"meetings: {eastern(now)}: " + summary,
-    })
+    }
+    if gaps:
+        result["gaps"] = gaps
+    write_result(result)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
