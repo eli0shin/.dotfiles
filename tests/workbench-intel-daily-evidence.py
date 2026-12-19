@@ -374,6 +374,14 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.status(NAME)["state"], "fresh")
         self.assertNotIn("## Gaps", self.digest())
 
+    def test_unexpected_output_from_one_source_is_its_gap_alone(self):
+        self.fixtures["open"] = [{"title": "no number", "url": PR, "repository": {"nameWithOwner": "example-org/widgets"}}]
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gaps: github unexpected output (KeyError", result.stdout)
+        self.assertIn(f"slack:{THREAD}", self.ledger()["items"])
+        self.assertFalse(any(k.startswith("pr:") for k in self.ledger()["items"]))
+
     def test_no_readable_source_lands_nothing(self):
         self.fixtures["fail"] = {"gh": "gh: HTTP 401", "slackcli": "invalid_auth", "apple": "no Full Disk Access"}
         result = self.refresh("2026-12-18T15:30:00Z")

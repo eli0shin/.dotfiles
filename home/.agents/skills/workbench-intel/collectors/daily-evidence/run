@@ -851,7 +851,10 @@ def main() -> int:
     for name, collect in SOURCES:
         mark = len(run.updates)
         try:
-            collect(run)
+            try:
+                collect(run)
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError) as err:
+                raise SourceError(f"unexpected output ({type(err).__name__}: {err})"[:300])
             run.sources[name] = {**run.sources.get(name, {}), "state": "ok", "through": iso(now)}
         except SourceError as err:
             del run.updates[mark:]  # a source counts whole or not at all
