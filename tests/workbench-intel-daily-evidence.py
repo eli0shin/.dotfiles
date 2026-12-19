@@ -381,12 +381,56 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.section("Needs attention"), "")
         self.assertFalse(any("deployments/20/" in c[2] for c in self.calls() if c[:2] == ["gh", "api"]))
 
+    def test_later_ci_on_main_in_a_test_environment_is_not_this_prs_deploy(self):
+        main_ci, release = "1" * 40, "2" * 40
+        self.fixtures["open"] = []
+        self.fixtures["merged"] = [{"number": 12, "title": "Add the widget endpoint", "url": PR,
+                                    "repository": {"nameWithOwner": "example-org/widgets"}, "closedAt": "2026-12-18T15:50:00Z"}]
+        self.fixtures["views"][PR] = {"body": "", "mergeCommit": {"oid": MERGE_SHA}, "mergedAt": "2026-12-18T15:50:00Z", "baseRefName": "main"}
+        api = "repos/example-org/widgets/"
+        self.fixtures["api"] = {
+            f"{api}deployments?per_page=100": [
+                # This PR's own push to main ran its tests in development and passed.
+                {"id": 30, "sha": MERGE_SHA, "ref": "main", "environment": "development", "created_at": "2026-12-18T15:52:00Z"},
+                # A later push to main failed its tests there.
+                {"id": 31, "sha": main_ci, "ref": "main", "environment": "development", "created_at": "2026-12-18T16:15:00Z"}],
+            f"{api}deployments?environment=production-scheduled&per_page=30": [
+                {"id": 32, "sha": release, "ref": "main", "environment": "production-scheduled", "created_at": "2026-12-18T16:20:00Z"}],
+            f"{api}compare/{MERGE_SHA}...{main_ci}": {"status": "ahead"},
+            f"{api}compare/{MERGE_SHA}...{release}": {"status": "ahead"},
+            f"{api}deployments/30/statuses?per_page=1": [{"state": "success"}],
+            f"{api}deployments/31/statuses?per_page=1": [{"state": "failure"}],
+            f"{api}deployments/32/statuses?per_page=1": [{"state": "success"}],
+        }
+        self.refresh("2026-12-18T16:30:00Z")
+        item = self.item("deploy:example-org/widgets#12")
+        self.assertEqual(item["facts"]["environments"], {"development": "success", "production-scheduled": "success"})
+        self.assertEqual(item["resolution"], "reached production-scheduled")
+        self.assertEqual(self.section("Needs attention"), "")
+
     def test_a_merged_blocker_flags_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["views"][BLOCKER_PR] = {"state": "MERGED", "title": "Gear config"}
         self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [("action:002", "attention")])
         self.assertIn("blocker cleared: Gear config merged, since Dec 18 11:00 AM. **ship gears**", self.section("Needs attention"))
+
+    def test_unreadable_action_items_leave_their_blocker_flags_alone(self):
+        self.fixtures["views"][BLOCKER_PR] = {"state": "MERGED", "title": "Gear config"}
+        self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("blocker cleared", self.item("action:002")["attention"]["reason"])
+        ticket = self.workbench / ".tickets/todo/001-write-the-widget-guide.md"
+        original = ticket.read_bytes()
+        ticket.write_bytes(original + b"\xff\n")
+        self.git("commit", "-qam", "garbled ticket")
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertIn("action items unexpected output (UnicodeDecodeError", self.cli("status", NAME).stdout)
+        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [])
+        self.assertIn("blocker cleared", self.item("action:002")["attention"]["reason"])
+        ticket.write_bytes(original)
+        self.git("commit", "-qam", "fixed ticket")
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [])  # the same news isn't flagged again
 
     def test_an_action_item_done_by_hand_is_resolved(self):
         self.refresh("2026-12-18T15:30:00Z")
@@ -468,8 +512,10 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(source["through"], "2026-12-18T16:00:00Z")  # every mention read; only re-checks were short
         self.assertNotIn("new mention threads", source["error"])
         self.assertIn("5 open asks weren't re-checked", source["error"])
+        self.assertEqual(source["since"], "2026-12-18T15:30:00Z")  # short since the first short run
         self.refresh("2026-12-18T16:30:00Z")
         self.assertEqual(self.ledger()["sources"]["slack"]["state"], "incomplete")  # 45 open asks, 40 a run
+        self.assertEqual(self.ledger()["sources"]["slack"]["since"], "2026-12-18T15:30:00Z")
         self.fixtures["mentions"] = []
         for n in range(5):  # Eli answers five; once 40 are open, every one is re-checked each run
             channel, ts = f"C0MANY{n:04d}", f"{1797600000 + 60 * n}.000100"

@@ -161,6 +161,7 @@ class Run:
         self.sources: dict = {}
         self.tracked: dict[str, str] = {}  # item key -> action item ID that already tracks it
         self.waiting_prs: dict[str, list[str]] = {}  # action item key -> PR keys it waits on
+        self.actions_read = False  # whether waiting_prs is whole, so blockers can be judged
         self.pr_views: dict[str, dict] = {}
         self.deployment_lists: dict[str, list[dict]] = {}
         self.contains: dict[tuple, bool] = {}
@@ -229,6 +230,7 @@ def collect_action_items(run: Run) -> None:
             prs = [pr_key(m.group(1), m.group(2)) for m in map(PR_URL.search, waiting) if m]
             if prs:
                 run.waiting_prs[key] = prs
+    run.actions_read = True
     done_ids = {ticket_id(p): p for p in (root / "done").glob("*.md")}
     for key, item in run.open_previous("action").items():
         if key in seen:
@@ -277,6 +279,10 @@ def review_phase(decision: str | None, draft: bool) -> str:
     return {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested", "REVIEW_REQUIRED": "review required"}.get(decision or "", "no review required")
 
 
+def production(env: str) -> bool:
+    return bool(re.search(r"prod", env, re.IGNORECASE))
+
+
 def recent_deployments(run: Run, repo: str) -> list[dict]:
     if repo not in run.deployment_lists:
         found = {}
@@ -305,8 +311,11 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
     A repo that releases on a schedule deploys a later commit, not the merge
     itself, so a deployment counts when its commit descends from the merge.
     Descent alone isn't enough: another PR's branch or CI merge commit built
-    on a newer base descends from it too. So the deployment must also be of
-    the PR's base branch (its `ref`), or of the merge commit itself.
+    on a newer base descends from it too, and so does CI for later pushes to
+    the base branch, which can deploy to a test environment. So descent counts
+    only for a production environment deploying the PR's base branch (its
+    `ref`). Any other environment counts only a deployment of the merge commit
+    itself.
     """
     if not REPO.match(str(repo or "")) or not SHA.match(str(sha or "")):
         raise SourceError(f"bad deployment lookup {repo}@{str(sha)[:12]}")
@@ -321,10 +330,11 @@ def deployments(run: Run, repo: str, sha: str, merged_at: datetime | None, base:
         candidates.sort(key=lambda d: str(d.get("created_at")), reverse=True)
         for deployment in candidates[:DEPLOY_LOOKBACK]:
             deployed, ref = str(deployment.get("sha") or ""), str(deployment.get("ref") or "")
-            if not SHA.match(deployed) or not (ref == sha or (base and ref == base)):
-                continue  # another line of work, such as a PR branch's development deploy
-            if not contains(run, repo, sha, deployed):
-                continue
+            if deployed != sha:
+                if not (production(env) and base and ref == base and SHA.match(deployed)):
+                    continue  # another line of work: a PR branch's deploy, or CI for a later push
+                if not contains(run, repo, sha, deployed):
+                    continue
             statuses = gh("api", f"repos/{repo}/deployments/{int(deployment['id'])}/statuses?per_page=1") or []
             states[env] = str(statuses[0].get("state")) if statuses else "pending"
             break
@@ -353,10 +363,10 @@ def follow_through(run: Run, repo: str, number: int, url: str, title: str, merge
     failed = [env for env, state in sorted(envs.items()) if state in ("failure", "error")]
     if failed:
         update["attention"] = {"reason": f"deploy to {', '.join(failed)} failed", "urgent": True}
-    production = [env for env, state in envs.items() if re.search(r"prod", env, re.IGNORECASE) and state == "success"]
-    if production and not failed:
+    reached = [env for env, state in envs.items() if production(env) and state == "success"]
+    if reached and not failed:
         update["state"] = "resolved"
-        update["resolution"] = f"reached {', '.join(sorted(production))}"
+        update["resolution"] = f"reached {', '.join(sorted(reached))}"
     run.updates.append(update)
 
 
@@ -422,7 +432,10 @@ def collect_github(run: Run) -> None:
             title = item.get("title", "").removeprefix("Follow-through: ")
             follow_through(run, facts.get("repo"), facts.get("number"), item["url"], title, parse(facts.get("merged_at")))
 
-    # Action items waiting on a PR: a merged or closed PR clears that blocker.
+    # Action items waiting on a PR: a merged or closed PR clears that blocker. Without a
+    # whole read of the action items, their blocker evidence stays as it was.
+    if not run.actions_read:
+        return
     for key, prs in run.waiting_prs.items():
         cleared, blockers = [], []
         for pr in prs:
@@ -515,7 +528,7 @@ def collect_slack(run: Run) -> None:
     if len(rechecks) < len(known):
         notes.append(f"{len(known) - len(rechecks)} open asks weren't re-checked this run; they stay as last read")
     if notes:
-        run.sources["slack"] = {"state": "incomplete", "error": "; ".join(notes), "since": iso(run.now)}
+        run.sources["slack"] = {"state": "incomplete", "error": "; ".join(notes)}
         if cut:
             run.sources["slack"]["through"] = iso(datetime.fromtimestamp(cut, timezone.utc))
 
@@ -933,6 +946,10 @@ def main() -> int:
                 raise SourceError(f"unexpected output ({type(err).__name__}: {err})"[:300])
             # A source that read only part of its window sets its own state and `through`.
             run.sources[name] = {"state": "ok", "through": iso(now), **run.sources.get(name, {})}
+            if run.sources[name]["state"] != "ok":
+                before = previous_sources.get(name, {})
+                # Short since the first run that was short, across successive short runs.
+                run.sources[name]["since"] = before.get("since") if before.get("state") not in (None, "ok") else iso(now)
         except SourceError as err:
             del run.updates[mark:]  # a source counts whole or not at all
             before = previous_sources.get(name, {})
