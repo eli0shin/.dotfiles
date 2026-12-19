@@ -573,6 +573,8 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         "artifacts": result.get("artifacts") or [],
         "sources": result.get("sources") or [],
     }
+    if result.get("gaps"):
+        success["gaps"] = result["gaps"]  # sources this run couldn't read; their coverage is unknown
     try:
         sha = commit_in(tree, owned, result.get("commit_message") or f"{name}: {running['started']}")
     except Fail as err:
@@ -613,6 +615,8 @@ def describe(name: str, reference: datetime) -> dict:
         state = "stale"
     elif attempt.get("result") not in (None, "material", "quiet", "deferred", "waiting"):
         state = "failing"
+    elif success.get("gaps"):
+        state = "partial"
     else:
         state = "fresh"
 
@@ -627,12 +631,17 @@ def describe(name: str, reference: datetime) -> dict:
         "last_attempt": attempt or None,
         "latest_material": status.get("latest_material"),
         "consecutive_failures": status.get("consecutive_failures", 0),
+        "gaps": success.get("gaps") or [],
     }
     if running:
         entry["running"] = running
     if pending:
         entry["pending"] = {k: pending.get(k) for k in ("run_id", "sha", "error")}
     return entry
+
+
+def gap_text(gaps: list[dict]) -> str:
+    return "; ".join(f"{gap.get('source')} {gap.get('error') or gap.get('state')}" for gap in gaps)
 
 
 def status_line(entry: dict, reference: datetime) -> str:
@@ -651,6 +660,8 @@ def status_line(entry: dict, reference: datetime) -> str:
         parts.append(f"run {pending['run_id']} finished but hasn't landed in the Workbench: {pending['error']}")
     if entry["state"] in ("stale", "failing", "unavailable", "waiting"):
         parts.append("nothing after that is known, which is not the same as nothing happening")
+    if entry.get("gaps"):
+        parts.append(f"gaps: {gap_text(entry['gaps'])}; nothing is known from those sources after their own coverage")
     material = entry.get("latest_material")
     if material:
         artifacts = ", ".join(material.get("artifacts") or []) or "no artifact"
@@ -742,9 +753,12 @@ def summarize(name: str, attempt: dict) -> str:
     coverage = attempt.get("coverage") or {}
     if result in ("material", "quiet"):
         line = f"{name}: {result}, covers {coverage.get('from', '?')} – {coverage.get('through', '?')}"
+        status = load_status(name)
         if result == "material":
-            material = load_status(name).get("latest_material") or {}
-            line += f"; {', '.join(material.get('artifacts') or [])}"
+            line += f"; {', '.join((status.get('latest_material') or {}).get('artifacts') or [])}"
+        gaps = (status.get("last_success") or {}).get("gaps")  # the success this attempt just recorded
+        if gaps:
+            line += f"; gaps: {gap_text(gaps)}"
         return line
     return f"{name}: {result}: {attempt.get('error', '')}".rstrip(": ")
 
