@@ -7124,7 +7124,10 @@ test("the user takes a worker over and hands it back in the orchestrator's conve
     assert.equal(ended.status, 0, ended.stderr);
     assert.match(ended.stdout, /It sends one handoff/);
     assert.equal(runHandsOn(["--end", "ticket-one"]).status, 1, "nothing left to hand back");
-    assert.equal(runHandsOn(["--check", "ticket-one"]).status, 0);
+    // Its handoff is owed: a new session would never send it, so no restart yet.
+    const owed = runHandsOn(["--check", "ticket-one"]);
+    assert.equal(owed.status, 3);
+    assert.match(owed.stderr, /handoff has not arrived yet[\s\S]*resume it in its own session/);
 
     // Messages may be queued again, and wait for the handoff.
     const queued = runMessageWorker(["ticket-one", "Address review 81."]);
@@ -7141,6 +7144,7 @@ test("the user takes a worker over and hands it back in the orchestrator's conve
     assert.equal(handoffs.length, 1);
     assert.match(handoffs[0].text, /handed this worker back to you[\s\S]*Handoff:\nParser switched; the user kept the old flag; tests next\./);
     assert.equal(workerDirectionFile(worker).handoffOwed, undefined);
+    assert.equal(runHandsOn(["--check", "ticket-one"]).status, 0);
     assert.equal((await worker.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
     await worker.runInboxPoll();
     assert.match(worker.sentMessages.at(-1) ?? "", /Message from the orchestrator:\n\nAddress review 81\./);
@@ -7176,8 +7180,20 @@ test("an orchestrator leaves a worker the user directs alone: its PR updates wai
     assert.equal(await toolCall("gh pr merge 105 --squash"), undefined);
     assert.equal(await toolCall("gh pr view 104"), undefined);
 
-    // Handed back: the update that waited arrives.
-    await writeFile(join(directory, "direction", "worker-one.json"), JSON.stringify({ ...handsOn, director: "orchestrator", since: handsOn.since + 60_000 }));
+    // Handed back in the orchestrator's conversation, its handoff not in yet: still held.
+    await writeFile(join(directory, "direction", "worker-one.json"), JSON.stringify({ ...handsOn, director: "orchestrator", since: handsOn.since + 60_000, by: "orchestrator", handoffOwed: true }));
+    await parent.runInboxPoll();
+    await parent.runPoll();
+    assert.equal(parent.sentMessages.length, before, "its CI result still waits for the handoff");
+    const pending = (await promptSections(parent)).hands_on ?? "";
+    assert.match(pending, /handed these workers back to you; each owes its handoff[\s\S]*- branch-worker-one, PR #104: handed back at 2026-12-18T10:01:00Z; its handoff has not arrived yet\./);
+    assert.doesNotMatch(pending, /hands-on with these workers|hands-on --end/);
+    assert.match((await toolCall("gh pr merge 104 --squash"))?.reason ?? "", /handed worker branch-worker-one back at 2026-12-18T10:01:00Z, but its handoff has not arrived yet, so merging its PR \(104\) waits until it does\./);
+    assert.match((await toolCall("gh api -X PUT repos/eli0shin/repos/pulls/104/merge-async -f sha=abc104"))?.reason ?? "", /handoff has not arrived yet/);
+    assert.match((await toolCall("repos clean --no-focus branch-worker-one"))?.reason ?? "", /handoff has not arrived yet, so cleaning it up waits/);
+
+    // The handoff is in: the update that waited arrives.
+    await writeFile(join(directory, "direction", "worker-one.json"), JSON.stringify({ ...handsOn, director: "orchestrator", since: handsOn.since + 60_000, by: "orchestrator" }));
     await parent.runInboxPoll();
     assert.equal(parent.sentMessages.length, before + 1);
     assert.match(parent.sentMessages.at(-1) ?? "", /CI finished for worker PR #104\./);
@@ -7251,6 +7267,13 @@ test("a stack merge from above a worker the user directs is refused, while the P
       assert.match(await toolCall(command) ?? "", /which could take its PR along in a stack/, command);
     }
     assert.match(await toolCall(`${mergeAsync(106)} 2>&1 | tail -3`) ?? "", /would take its PR #105 along/);
+    // gh api fills {owner}/{repo} from the current repo.
+    const placeholder = (number: number, path = "{owner}/{repo}") => `gh api -X PUT repos/${path}/pulls/${number}/merge-async -f sha=abc${number} -f merge_method=squash`;
+    assert.match(await toolCall(placeholder(105)) ?? "", /merging its PR \(#105\)/);
+    assert.match(await toolCall(placeholder(106)) ?? "", /would take its PR #105 along/);
+    assert.match(await toolCall(placeholder(106, ":owner/:repo")) ?? "", /would take its PR #105 along/);
+    assert.equal(await toolCall(placeholder(104)), undefined);
+    assert.equal(await toolCall(placeholder(107)), undefined);
     assert.match(await toolCall(mergeAsync(105)) ?? "", /merging its PR \(#105\)/);
     // Ready work below the hold and in another stack keeps moving.
     assert.equal(await toolCall(mergeAsync(104)), undefined);
@@ -7264,9 +7287,19 @@ test("a stack merge from above a worker the user directs is refused, while the P
     assert.match(await toolCall(mergeAsync(106)) ?? "", /whose stack could not be read to rule out its PR/);
     parent.unavailablePrs.delete(106);
 
-    // Handed back: the whole stack may merge again. Nothing above was a real merge.
-    await writeFile(join(directory, "worker-held.json"), JSON.stringify({ ...held, director: "orchestrator", since: since + 60_000 }));
+    // Handed back from the orchestrator's conversation: held until its handoff is in.
+    await writeFile(join(directory, "worker-held.json"), JSON.stringify({ ...held, director: "orchestrator", since: since + 60_000, by: "orchestrator", handoffOwed: true }));
     await parent.runInboxPoll();
+    assert.match(await toolCall(mergeAsync(106)) ?? "", /handed worker stack-held back at .*handoff has not arrived yet, so merging #106, which would take its PR #105 along/);
+    assert.match(await toolCall(placeholder(105)) ?? "", /handoff has not arrived yet, so merging its PR \(#105\)/);
+    assert.match(await toolCall("gh stack merge --yes") ?? "", /handoff has not arrived yet/);
+    assert.equal(await toolCall(mergeAsync(104)), undefined);
+    assert.equal(await toolCall(mergeAsync(107)), undefined);
+
+    // The handoff is in: the whole stack may merge again. Nothing above was a real merge.
+    await writeFile(join(directory, "worker-held.json"), JSON.stringify({ ...held, director: "orchestrator", since: since + 60_000, by: "orchestrator" }));
+    await parent.runInboxPoll();
+    assert.equal(await toolCall(placeholder(105)), undefined);
     assert.equal(await toolCall(mergeAsync(106)), undefined);
     assert.equal(await toolCall("gh stack merge --yes"), undefined);
     assert.equal(parent.execCalls.some((call) => call.args.includes("merge-async")), false);

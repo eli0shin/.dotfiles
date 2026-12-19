@@ -136,6 +136,12 @@ if action == "check":
                   f"Leave it to them until it comes back with its handoff; when the user says here that they are done with it, run hands-on --end {ticket}.",
                   file=sys.stderr)
             raise SystemExit(3)
+        if direction and direction.get("handoffOwed") is True:
+            # A new session would never send the old one's handoff.
+            print(f"The user handed worker {ticket} back at {iso(direction['since'])}, but its handoff has not arrived yet. "
+                  "It sends it on its next run; resume it in its own session rather than starting a new one.",
+                  file=sys.stderr)
+            raise SystemExit(3)
     raise SystemExit(0)
 
 if not workers:

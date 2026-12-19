@@ -1132,6 +1132,8 @@ export type HandsOnWorker = {
   branch: string;
   since: number;
   prs: Array<Pick<WatchedPr, "repo" | "number" | "url">>;
+  // Handed back, its handoff not yet in: still held until it is.
+  owed?: boolean;
 };
 
 // The PRs a command would merge as it names them: gh pr merge, gh stack
@@ -1163,7 +1165,9 @@ export function mergeTargets(command: string): MergeTarget[] {
     if (gh < 0 || tokens[gh + 1] !== "api") continue;
     for (const token of tokens.slice(gh + 2)) {
       const match = token.match(/(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/);
-      if (match) targets.push({ ref: `#${match[2]}`, repo: match[1], number: Number(match[2]) });
+      // gh api fills {owner}/{repo} (or :owner/:repo) from the current repo.
+      const placeholder = match && /[{}:]/.test(match[1]!);
+      if (match) targets.push({ ref: `#${match[2]}`, ...(placeholder ? {} : { repo: match[1] }), number: Number(match[2]) });
     }
   }
   return targets;
@@ -1173,8 +1177,11 @@ function sameRepo(a: string | undefined, b: string): boolean {
   return a === undefined || a.toLowerCase() === b.toLowerCase();
 }
 
-export function handsOnRefusal(worker: Pick<HandsOnWorker, "branch" | "since">, what: string): string {
-  return `The user is hands-on with worker ${worker.branch} (directing it since ${new Date(worker.since).toISOString().replace(/\.\d{3}Z$/, "Z")}), so ${what} waits until they hand it back with a handoff.`;
+export function handsOnRefusal(worker: Pick<HandsOnWorker, "branch" | "since" | "owed">, what: string): string {
+  const at = new Date(worker.since).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return worker.owed
+    ? `The user handed worker ${worker.branch} back at ${at}, but its handoff has not arrived yet, so ${what} waits until it does.`
+    : `The user is hands-on with worker ${worker.branch} (directing it since ${at}), so ${what} waits until they hand it back with a handoff.`;
 }
 
 // What an orchestrator's command would do directly to a worker the user
@@ -3477,11 +3484,13 @@ export default function prWatch(pi: ExtensionAPI): void {
     return workerHeld() && !message.worker && !message.userAnswer && !message.direction;
   }
 
-  // On an orchestrator, the workers the user directs and their PRs.
+  // On an orchestrator, the workers the user directs, and those handed back
+  // whose handoff is not in yet, with their PRs. Both stay held, as on the
+  // worker's side (workerHeld).
   function handsOnWorkers(): Array<{ direction: WorkerDirection; prs: Array<Pick<WatchedPr, "repo" | "number" | "url">> }> {
     if (!state.orchestrationSessionId || standby) return [];
     return Object.values(workerDirections)
-      .filter((direction) => direction.director === "user")
+      .filter((direction) => direction.director === "user" || direction.handoffOwed === true)
       .map((direction) => ({ direction, prs: state.workerSnapshots?.[direction.workerSessionId]?.watchedPrs ?? [] }))
       .sort((a, b) => a.direction.since - b.direction.since);
   }
@@ -4070,19 +4079,24 @@ export default function prWatch(pi: ExtensionAPI): void {
     if (isWorker() && direction?.handoffOwed) return directionNotice(direction);
     const workers = handsOnWorkers();
     if (workers.length === 0) return undefined;
-    const lines = workers.map(({ direction: item, prs }) => {
-      const where = item.by === "worker" ? "in its own conversation" : "in your conversation";
-      const owned = prs.length > 0 ? `, PR ${prs.map((pr) => `#${pr.number}`).join(", ")}` : "";
-      return `- ${item.branch}${owned}: since ${isoTime(item.since)}, ${where}.`;
-    });
-    return `The user is hands-on with these workers, directing them in place of you:\n${lines.join("\n")}\n\nLeave each one to the user until it comes back with its handoff, a <worker-message>. Don't message, restart, merge or clean it up. Its PR updates and reports wait and arrive with the handoff. If the user tells you here that they are done with one, hand it back with \`~/.agents/skills/orchestrator/scripts/hands-on --end <branch>\`; it then sends its handoff.`;
+    const owned = (prs: Array<Pick<WatchedPr, "number">>) => prs.length > 0 ? `, PR ${prs.map((pr) => `#${pr.number}`).join(", ")}` : "";
+    const directed = workers.filter(({ direction }) => direction.director === "user").map(({ direction: item, prs }) =>
+      `- ${item.branch}${owned(prs)}: since ${isoTime(item.since)}, ${item.by === "worker" ? "in its own conversation" : "in your conversation"}.`);
+    const pending = workers.filter(({ direction }) => direction.director !== "user").map(({ direction: item, prs }) =>
+      `- ${item.branch}${owned(prs)}: handed back at ${isoTime(item.since)}; its handoff has not arrived yet.`);
+    const sections = [
+      ...(directed.length > 0 ? [`The user is hands-on with these workers, directing them in place of you:\n${directed.join("\n")}`] : []),
+      ...(pending.length > 0 ? [`The user handed these workers back to you; each owes its handoff, which it sends on its next run:\n${pending.join("\n")}`] : []),
+    ];
+    return `${sections.join("\n\n")}\n\nLeave each one alone until its handoff arrives, a <worker-message>. Don't message, restart, merge or clean it up. Its PR updates and reports wait and arrive with the handoff.${directed.length > 0 ? " If the user tells you here that they are done with one, hand it back with \`~/.agents/skills/orchestrator/scripts/hands-on --end <branch>\`; it then sends its handoff." : ""}`;
   }
 
   // An orchestrator's command can't merge or clean up a worker the user
   // directs, nor merge a PR stacked above one, which would take it along.
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash" || !state.orchestrationSessionId || standby) return undefined;
-    const workers = handsOnWorkers().map(({ direction, prs }) => ({ branch: direction.branch, since: direction.since, prs }));
+    const workers = handsOnWorkers().map(({ direction, prs }) =>
+      ({ branch: direction.branch, since: direction.since, prs, owed: direction.director !== "user" }));
     const command = String(event.input.command ?? "");
     const reason = handsOnBlock(command, workers) ?? await stackMergeBlock(command, workers, ctx);
     return reason ? { block: true, reason } : undefined;
