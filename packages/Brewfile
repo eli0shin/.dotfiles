@@ -5,6 +5,7 @@ tap "jnsahaj/lumen", trusted: true
 tap "FelixKratz/formulae", trusted: true
 tap "plannotator/tap", trusted: true
 tap "danielhopkins/formulae", trusted: true
+tap "shaharia-lab/tap", trusted: true
 
 brew "ast-grep"
 brew "bash"
@@ -40,6 +41,7 @@ brew "nmap"
 brew "nss"
 brew "pyenv"
 brew "shellcheck"
+brew "shaharia-lab/tap/slackcli"
 brew "smartmontools"
 brew "tcl-tk"
 brew "tectonic"

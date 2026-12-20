@@ -10,9 +10,6 @@ brew "ldcli"
 # tap "fanatics-gaming/homebrew-tap", "https://github.com/fanatics-gaming/homebrew-tap.git"
 # brew "fanatics-gaming/homebrew-tap/fbg-platform-tools"
 
-tap "shaharia-lab/tap", trusted: true
-brew "slackcli"
-
 brew "cairo"
 brew "create-dmg"
 brew "giflib"
