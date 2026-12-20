@@ -52,6 +52,9 @@ REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 SLACK_ID = re.compile(r"^[A-Z][A-Z0-9]{5,}$")
 SLACK_TS = re.compile(r"^\d{9,10}\.\d{1,6}$")
+# slackcli search prints no JSON when nothing matches, only this line among its progress on stderr.
+NO_MESSAGES = re.compile(r"^(?:✔\s*)?No messages found$")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 UNCHECKED = re.compile(r"^\s*[-*] \[ \] (.+)$", re.MULTILINE)
 CORRECTION = re.compile(r"^- (\S+) `([^`]+)` (resolved|mute|not-urgent)(?:\s+(?:—|--?)\s+(.*))?$")
 OOO = re.compile(r"\b(OOO|out of (the )?office|PTO|vacation)\b", re.IGNORECASE)
@@ -125,8 +128,12 @@ def day_label(moment: datetime) -> str:
 # --- reading sources --------------------------------------------------------
 
 
-def command(argv: list[str]):
-    """Runs one fixed read-only command and returns its JSON."""
+def command(argv: list[str], none_found: re.Pattern | None = None):
+    """Runs one fixed read-only command and returns its JSON.
+
+    With none_found, a run that exits 0, prints nothing on stdout and says on a stderr
+    line that nothing matched returns {}; any other output that isn't JSON is an error.
+    """
     label = " ".join(argv[:3])
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
@@ -137,6 +144,10 @@ def command(argv: list[str]):
     if done.returncode != 0:
         tail = " | ".join((done.stderr or done.stdout).strip().splitlines()[-2:])
         raise SourceError(f"{label}: exit {done.returncode}: {tail}"[:300])
+    if none_found and not done.stdout.strip():
+        lines = (ANSI.sub("", line).strip() for line in re.split(r"[\r\n]", done.stderr or ""))
+        if any(none_found.match(line) for line in lines):
+            return {}
     try:
         return json.loads(done.stdout)
     except json.JSONDecodeError:
@@ -533,7 +544,7 @@ def collect_slack(run: Run) -> None:
     for page in range(1, MAX_SEARCH_PAGES + 1):
         # Oldest first, so a cut-off search leaves only newer mentions for the next run.
         found = command(["slackcli", "search", "messages", f"<@{me}> after:{after}", "--limit=100", f"--page={page}",
-                         "--sort=timestamp", "--sort-dir=asc", "--json"])
+                         "--sort=timestamp", "--sort-dir=asc", "--json"], none_found=NO_MESSAGES)
         for match in found.get("matches") or []:
             ts, user = str(match.get("ts") or ""), match.get("user") or ""
             channel = match.get("channel") or {}

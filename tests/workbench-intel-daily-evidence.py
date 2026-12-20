@@ -52,6 +52,9 @@ elif tool == "slackcli":
     if args[:2] == ["auth", "whoami"]:
         out = {"status": "ok", "user_id": "U0ELI0001"}
     elif args[:2] == ["search", "messages"]:
+        if "search_raw" in fx:  # exactly what slackcli printed, JSON or not
+            raw = fx["search_raw"]
+            sys.stdout.write(raw["stdout"]); sys.stderr.write(raw["stderr"]); sys.exit(raw["code"])
         out = {"matches": fx["mentions"], "page": 1, "pages": 1}
     elif args[:2] == ["conversations", "read"]:
         out = {"messages": fx["threads"].get(f"{args[2]}:{opt('--thread-ts')}", [])}
@@ -644,6 +647,54 @@ class DailyEvidenceTests(Harness):
         self.assertIn("gaps: github unexpected output (KeyError", result.stdout)
         self.assertIn(f"slack:{THREAD}", self.ledger()["items"])
         self.assertFalse(any(k.startswith("pr:") for k in self.ledger()["items"]))
+
+    # slackcli 0.21 with no matching messages: nothing on stdout, exit 0, and on stderr its
+    # spinner, the result line and a version notice.
+    NONE_FOUND = ('- Searching for "<@U0ELI0001> after:2026-12-17"...\r\x1b[32m✔\x1b[39m No messages found\n'
+                  "A new version of slackcli is available: 0.22.0\n")
+
+    def test_a_search_with_no_mentions_reads_slack_whole_and_still_rechecks_open_asks(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["search_raw"] = {"stdout": "", "stderr": self.NONE_FOUND, "code": 0}
+        calls = len(self.calls())
+        result = self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ledger()["sources"]["slack"], {"state": "ok", "through": "2026-12-18T16:00:00Z"})
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
+                      self.calls()[calls:])
+        self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
+        self.assertEqual(self.item(f"slack:{THREAD}")["facts"]["checked"], "2026-12-18T16:00:00Z")
+        self.assertEqual(self.status(NAME)["state"], "fresh")
+        self.assertNotIn("## Gaps", self.digest())
+
+    def test_a_first_quiet_day_with_no_mentions_lands_without_a_slack_gap(self):
+        self.fixtures["search_raw"] = {"stdout": "", "stderr": "✔ No messages found\n", "code": 0}
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "ok")
+        self.assertFalse(any(k.startswith("slack:") for k in self.ledger()["items"]))
+
+    def test_search_output_that_only_looks_empty_is_still_a_slack_gap(self):
+        cases = {
+            "nothing at all": {"stdout": "", "stderr": "", "code": 0},
+            "progress but no result": {"stdout": "", "stderr": '- Searching for "x"...\n', "code": 0},
+            "the line inside other text": {"stdout": "", "stderr": "✔ No messages found in #widgets\n", "code": 0},
+            "stdout that isn't JSON": {"stdout": "rate limited\n", "stderr": self.NONE_FOUND, "code": 0},
+            "truncated JSON": {"stdout": '{"matches": [', "stderr": self.NONE_FOUND, "code": 0},
+            "a failed search": {"stdout": "", "stderr": self.NONE_FOUND, "code": 1},
+        }
+        for minute, (name, raw) in enumerate(cases.items()):
+            with self.subTest(name):
+                self.fixtures.pop("search_raw", None)
+                self.refresh(f"2026-12-18T15:{minute * 2:02d}:00Z")
+                self.fixtures["search_raw"] = raw
+                result = self.refresh(f"2026-12-18T15:{minute * 2 + 1:02d}:00Z")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                slack = self.ledger()["sources"]["slack"]
+                self.assertEqual(slack["state"], "failed")
+                self.assertEqual(slack["through"], f"2026-12-18T15:{minute * 2:02d}:00Z")  # the window is read again
+                self.assertIn("exit 1" if raw["code"] else "output isn't JSON", slack["error"])
+                self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
 
     def mentions(self, count, start=1797600000):
         """`count` synthetic mention threads, one a minute, each in its own channel."""
