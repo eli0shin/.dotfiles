@@ -62,7 +62,7 @@ Event channels are the channels where a community posts its meetups and parties:
 - `jira`: searches whose stories are evidence, such as the stories one person files in a project.
 - `covering`: a person whose work Eli agreed to cover while they're out. Until `until` has passed, their open PRs are `covering-pr` items and their in-progress stories are `jira` items. Give `github`, `jira` or both. Add the entry when Eli agrees to cover; the day after `until`, their work leaves the evidence.
 
-An entry that can't be read is listed in the day's file, and the rest of the file still counts.
+An entry that can't be read is listed in the day's file, and the rest of the file still counts. Until it is fixed, everything the file brought in stays as last read and none of it closes: the covered PRs and the stories from followed searches. The PRs of the people Eli covers are their own source, `covering`, and a followed search that Jira refuses is a gap in `jira`, so a wrong login or bad JQL leaves Eli's own PRs and stories current.
 
 When preparing a requested daily update, start from today's file, then verify against the source anything you report. The file isn't the briefing.
 

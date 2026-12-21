@@ -68,6 +68,8 @@ JIRA_SITE = re.compile(r"^[\w-]+(\.[\w-]+)+$")
 JIRA_PERSON = re.compile(r"^[\w.@:+-]+$")  # an account ID or address, quoted into JQL
 GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+JIRA_MISSING = re.compile(r"does not exist or you do not have permission", re.IGNORECASE)  # acli, of a story it can't show
+JIRA_MINE = "assigned to Eli and in progress"
 ACCEPTANCE = re.compile(r"^(acceptance|done when)\b", re.IGNORECASE)
 SLACK_JOINED = re.compile(r"^<@[A-Z0-9]+> has (joined|left) the channel$")
 WHATSAPP_JID = re.compile(r"^[\w.+-]+@[\w.]+$")
@@ -184,7 +186,7 @@ def snippet(text: str, limit: int = 160) -> str:
 
 class Run:
     def __init__(self, workbench: Path, now: datetime, ledger: dict, left_out: set[str] = frozenset(), whatsapp: bool = False,
-                 event_channels: dict | None = None, follow: dict | None = None, jira: bool = False):
+                 event_channels: dict | None = None, follow: dict | None = None, jira: bool = False, follow_whole: bool = True):
         self.workbench = workbench
         self.now = now
         self.ledger = ledger
@@ -193,6 +195,7 @@ class Run:
         self.whatsapp_reads: dict[str, str] = {}  # chat key -> the chat's last-message date as this run read it
         self.event_channels = event_channels or {}  # workspace ID -> its event channels, from the collector's settings
         self.follow = follow or read_follow(None, now)[0]  # what Eli follows beyond his own work, from the Workbench's follow.json
+        self.follow_whole = follow_whole  # whether every entry of follow.json was read; when not, what it named stays as last read
         self.jira = jira  # whether Jira is a source, from the collector's settings
         # After a long pause the run reads at most the daily update's week, and its coverage says so.
         self.since = max(parse(ledger.get("covers_through")) or now - FIRST_WINDOW, now - FIRST_WINDOW)
@@ -660,7 +663,6 @@ def collect_github(run: Run) -> None:
             "facts": {"repo": repo, "number": number},
         })
     collect_deployments(run, {k: v[:5] for k, v in finished.items() if v[5] == "MERGED"})
-    collect_covering(run)
 
     # Action items waiting on a PR: each PR's state. Without a whole read of the action
     # items, their blocker evidence stays as it was.
@@ -679,13 +681,17 @@ def collect_github(run: Run) -> None:
 
 
 def collect_covering(run: Run) -> None:
-    """The open PRs of each person whose work Eli covers (follow.json), until the cover ends."""
+    """The open PRs of each person whose work Eli covers (follow.json), until the cover ends. Its
+    own source, so a login GitHub can't search is a gap here and Eli's own PRs still land."""
     seen = set()
     for person in run.follow["covering"]:
         if not person["github"]:
             continue
-        found = gh("search", "prs", "--author", person["github"], "--state", "open", "--limit", "100",
-                   "--json", "number,title,url,repository,isDraft")
+        try:
+            found = gh("search", "prs", "--author", person["github"], "--state", "open", "--limit", "100",
+                       "--json", "number,title,url,repository,isDraft")
+        except SourceError as err:
+            raise SourceError(f"{person['name']}: {err}"[:300])
         for pr in found:
             repo = (pr.get("repository") or {}).get("nameWithOwner") or ""
             url = pr.get("url") or ""
@@ -698,6 +704,8 @@ def collect_covering(run: Run) -> None:
                 "phase": "draft" if pr.get("isDraft") else "open",
                 "facts": {"for": person["name"], "until": person["until"], "repo": repo, "number": pr["number"]},
             })
+    if not run.follow_whole:  # who Eli covers wasn't read whole: their PRs not found stay as last read
+        return
     for key in run.open_previous("covering-pr"):
         if key not in seen:
             run.updates.append({"key": key, "state": "gone", "resolution": "no longer open, or the cover ended"})
@@ -1204,17 +1212,24 @@ def collect_jira(run: Run) -> None:
                 stories[key] = story
                 why.setdefault(key, []).append(label)
 
-    search("assigned to Eli and in progress", 'assignee = currentUser() AND statusCategory = "In Progress"')
-    for name, jql in run.follow["jira"].items():
-        search(name, jql)
+    search(JIRA_MINE, 'assignee = currentUser() AND statusCategory = "In Progress"')
+    # A search follow.json names that Jira refuses is a gap of its own; Eli's stories still land.
+    followed = dict(run.follow["jira"])
     for person in run.follow["covering"]:
         if person["jira"]:
-            search(f"covering for {person['name']} until {person['until']}", f'assignee = "{person["jira"]}" AND statusCategory = "In Progress"')
+            followed[f"covering for {person['name']} until {person['until']}"] = f'assignee = "{person["jira"]}" AND statusCategory = "In Progress"'
+    failed, notes = set(), []
+    for name, jql in followed.items():
+        try:
+            search(name, jql)
+        except SourceError as err:
+            failed.add(name)
+            notes.append(f"{name}: {err}")
 
     # The stories Eli's open PRs and action items name, in the projects already seen: a token like
     # UTF-8 has a key's shape and names no story.
     before = run.open_previous("jira")
-    projects = {key.split("-")[0] for key in stories} | {key.removeprefix("jira:").split("-")[0] for key in before}
+    projects = {key.split("-")[0] for key in stories} | {key.removeprefix("jira:").split("-")[0] for key, item in run.previous.items() if item.get("kind") == "jira"}
     work = {u["key"]: u for u in run.updates if u.get("kind") in ("pr", "action") and u.get("state") == "open"}
     for kind, source in (("pr", "github"), ("action", "action items")):
         if run.sources.get(source, {}).get("state") not in ("ok", "incomplete"):  # not read this run: as last read
@@ -1226,17 +1241,27 @@ def collect_jira(run: Run) -> None:
                 why[key].append(label)
     # Read one by one: the named stories no search returned, then those recorded open that nothing
     # returned, least recently read first, to learn whether each is done.
+    def held(key: str) -> bool:
+        """A story follow.json brought in, when the file or the search that found it wasn't read
+        this run: it stays as last read."""
+        return any(label != JIRA_MINE and not label.startswith("named by ") and (not run.follow_whole or label in failed)
+                   for label in before[f"jira:{key}"].get("facts", {}).get("why") or [])
+
     named = [key for key in why if key not in stories]
-    recorded = sorted((key.removeprefix("jira:") for key in before if key.removeprefix("jira:") not in why),
+    recorded = sorted((key for key in (k.removeprefix("jira:") for k in before) if key not in why and not held(key)),
                       key=lambda key: before[f"jira:{key}"].get("facts", {}).get("checked") or "")
     views = (named + recorded)[:MAX_JIRA_VIEWS]
     if len(views) < len(named) + len(recorded):
-        run.sources["jira"] = {"state": "incomplete", "error": f"{len(named) + len(recorded) - len(views)} stories weren't read this run; they stay as last read"}
+        notes.append(f"{len(named) + len(recorded) - len(views)} stories weren't read this run; they stay as last read")
+    if notes:
+        run.sources["jira"] = {"state": "incomplete", "error": "; ".join(notes)[:600]}
     for key in views:
         try:
             stories[key] = command(["acli", "jira", "workitem", "view", key, "--fields", fields.removeprefix("key,"), "--json"])
-        except SourceError:
-            if f"jira:{key}" in before:  # a story that can no longer be read
+        except SourceError as err:
+            if not JIRA_MISSING.search(str(err)):  # any other failure leaves the source unread
+                raise
+            if f"jira:{key}" in before:
                 run.updates.append({"key": f"jira:{key}", "state": "gone", "resolution": "no longer readable in Jira"})
 
     for key, story in stories.items():
@@ -1261,6 +1286,7 @@ def collect_jira(run: Run) -> None:
 SOURCES = [
     ("action items", collect_action_items),
     ("github", collect_github),
+    ("covering", collect_covering),  # only while follow.json names someone Eli covers, or their PRs are still recorded
     ("slack", None),  # one source per signed-in workspace (slack_sources)
     ("mail", collect_mail),
     ("whatsapp", collect_whatsapp),  # only when its setting is on
@@ -1275,6 +1301,9 @@ def sources_for(run: Run) -> list:
     for name, collect in SOURCES:
         if name == "slack":
             sources += slack_sources(run)
+        elif name == "covering":
+            if run.follow["covering"] or run.open_previous("covering-pr"):
+                sources.append((name, collect))
         elif name not in ("whatsapp", "jira") or getattr(run, name):
             sources.append((name, collect))
     return sources
@@ -1562,7 +1591,7 @@ def main() -> int:
     if not jira:
         drop_jira(ledger)
     follow, follow_unread = read_follow(follow_path, now)
-    run = Run(workbench, now, ledger, owners, whatsapp, slack_event_channels(), follow, jira)
+    run = Run(workbench, now, ledger, owners, whatsapp, slack_event_channels(), follow, jira, not follow_unread)
     if run.since > now + timedelta(minutes=1):
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3

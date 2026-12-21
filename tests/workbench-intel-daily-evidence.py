@@ -42,6 +42,8 @@ out = None
 if tool == "gh":
     if args[:2] == ["search", "prs"] and opt("--author") != "@me":  # someone Eli covers for
         out = fx.get("covering_prs", {}).get(opt("--author"), [])
+        if out == "FAIL":  # a login GitHub can't search
+            print("Invalid search query. The listed users cannot be searched", file=sys.stderr); sys.exit(1)
     elif args[:2] == ["search", "prs"]:
         out = fx["merged"] if "--merged-at" in args else fx["open"]
     elif args[:2] == ["pr", "view"]:
@@ -85,8 +87,12 @@ elif tool == "acli":
         sys.stdout.write(fx.get("jira_status", "✓ Authenticated\n  Site: example.atlassian.net\n  Authentication Type: oauth\n")); sys.exit(0)
     elif args[:3] == ["jira", "workitem", "search"]:
         out = fx.get("jira_search", {}).get(opt("--jql"), [])
+        if out == "FAIL":  # JQL Jira refuses
+            print("✗ Error: failed to parse JQL query", file=sys.stderr); sys.exit(1)
     elif args[:3] == ["jira", "workitem", "view"]:
         out = fx.get("jira_view", {}).get(args[3])
+        if out is None or out == "FAIL":  # a story that isn't there, or a read that failed
+            print("✗ Error: request timed out" if out else "✗ Error: Issue does not exist or you do not have permission to see it."); sys.exit(1)
 if out is None:
     print("stub: unknown command " + " ".join(sys.argv), file=sys.stderr); sys.exit(9)
 print(json.dumps(out))
@@ -555,6 +561,20 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.item("jira:WID-7")["resolution"], "moved to Done")
         self.assertEqual(self.section("Jira stories"), "")
 
+        # A story Jira no longer shows leaves; one whose read fails stays, and Jira is unread for the run.
+        self.fixtures["open"][0]["title"] = "WID-7: Add the widget endpoint; WID-8"
+        self.fixtures["jira_view"]["WID-8"] = story("WID-8", "Widget metrics", "To Do", "new")
+        self.refresh("2026-12-18T16:10:00Z")
+        self.assertEqual(self.item("jira:WID-8")["state"], "open")
+        self.fixtures["jira_view"]["WID-8"] = "FAIL"
+        self.refresh("2026-12-18T16:15:00Z")
+        self.assertEqual((self.item("jira:WID-8")["state"], self.ledger()["sources"]["jira"]["state"]), ("open", "failed"))
+        self.assertEqual(self.events_at("2026-12-18T16:15:00Z"), [])
+        del self.fixtures["jira_view"]["WID-8"]
+        self.refresh("2026-12-18T16:20:00Z")
+        self.assertEqual((self.item("jira:WID-8")["state"], self.item("jira:WID-8")["resolution"]), ("gone", "no longer readable in Jira"))
+        self.assertEqual(self.ledger()["sources"]["jira"]["state"], "ok")
+
         # When Jira can't be read it is a gap of its own, and with its setting off it appears nowhere.
         self.fixtures["fail"] = {"acli": "unauthorized"}
         self.refresh("2026-12-18T16:30:00Z")
@@ -571,11 +591,12 @@ class DailyEvidenceTests(Harness):
         self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "2026-12-22"},
                                   {"name": "Past Cover", "github": "past-example", "until": "2026-12-01"}]})
         theirs = 'assignee = "alex@example.com" AND statusCategory = "In Progress"'
-        self.fixtures["covering_prs"] = {"alex-example": [
-            {"number": 44, "title": "Rotate the gear keys", "url": "https://github.com/example-org/gears/pull/44",
-             "repository": {"nameWithOwner": "example-org/gears"}, "isDraft": True}]}
-        self.fixtures["jira_search"] = {theirs: [{"key": "WID-9", "fields": {"summary": "Gear key rotation", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
-                                                                             "assignee": {"displayName": "Alex Kim"}, "description": None}}]}
+        prs = [{"number": 44, "title": "Rotate the gear keys", "url": "https://github.com/example-org/gears/pull/44",
+                "repository": {"nameWithOwner": "example-org/gears"}, "isDraft": True}]
+        stories = [{"key": "WID-9", "fields": {"summary": "Gear key rotation", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+                                               "assignee": {"displayName": "Alex Kim"}, "description": None}}]
+        self.fixtures["covering_prs"] = {"alex-example": prs}
+        self.fixtures["jira_search"] = {theirs: stories}
         self.refresh("2026-12-18T15:30:00Z")
         pr = self.item("covering-pr:example-org/gears#44")
         self.assertEqual((pr["kind"], pr["state"], pr["phase"], pr["facts"]["for"]), ("covering-pr", "open", "draft", "Alex Kim"))
@@ -586,9 +607,31 @@ class DailyEvidenceTests(Harness):
         self.assertEqual([c[3] for c in self.calls() if c[:3] == ["gh", "search", "prs"] and c[3:5] != ["--author", "@me"]], ["--author"])
         self.assertNotIn(["gh", "pr", "view", "https://github.com/example-org/gears/pull/44"], [c[:4] for c in self.calls()])
 
+        self.assertIn("github ok, covering ok, slack (Example) ok", self.digest())
+
+        # A login GitHub can't search and JQL Jira refuses are gaps of their own: Eli's own PRs and
+        # stories land, and the covered work stays as last read.
+        self.fixtures["covering_prs"]["alex-example"] = self.fixtures["jira_search"][theirs] = "FAIL"
+        self.refresh("2026-12-18T16:00:00Z")
+        sources = self.ledger()["sources"]
+        self.assertEqual((sources["github"]["state"], sources["covering"]["state"], sources["jira"]["state"]), ("ok", "failed", "incomplete"))
+        self.assertIn("Alex Kim: gh search prs: exit 1", sources["covering"]["error"])
+        self.assertIn("covering for Alex Kim until 2026-12-22: acli jira workitem: exit 1", sources["jira"]["error"])
+        self.assertEqual((pr["state"], self.item("jira:WID-9")["state"]), ("open", "open"))
+        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [])
+
+        # An entry of follow.json that can't be read closes nothing either.
+        self.fixtures["covering_prs"]["alex-example"], self.fixtures["jira_search"][theirs] = [], []
+        self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "Dec 22"}]})
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual((self.item("covering-pr:example-org/gears#44")["state"], self.item("jira:WID-9")["state"]), ("open", "open"))
+        self.assertIn("covering `Alex Kim`", self.section("follow.json entries I couldn't read"))
+        self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "2026-12-22"}]})
+        self.fixtures["covering_prs"]["alex-example"], self.fixtures["jira_search"][theirs] = prs, stories
+
         # The day after the cover ends, their work leaves the evidence and is no longer read.
         Path(self.env["CALLS"]).unlink()
-        self.fixtures["jira_view"] = {"WID-9": self.fixtures["jira_search"][theirs][0]}
+        self.fixtures["jira_view"] = {"WID-9": stories[0]}
         self.refresh("2026-12-23T15:30:00Z")
         self.assertEqual({("covering-pr:example-org/gears#44", "gone"), ("jira:WID-9", "gone")} - set(self.events_at("2026-12-23T15:30:00Z")), set())
         self.assertEqual(self.section("Covering for others", "2026-12-23"), "")
