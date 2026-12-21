@@ -26,9 +26,9 @@ Work only in tabs you opened or the user lent you; `tabs` lists both. Closing a 
 
 `handoff` (login, 2FA, captcha, payment) and `demonstrate` (the user shows you a flow) wait until the user clicks Continue. Wait in a background terminal so your turn can end, and tell the user what to do: they only learn to act from your message.
 
-1. Run `browse handoff` or `browse demonstrate`, with the tool's arguments, in a background terminal through hc; the hc skill shows how. The terminal's exit is the event that wakes you with the result.
+1. Run `browse handoff` or `browse demonstrate`, with the tool's arguments and a one-day timeout (`timeoutSeconds: 86400`), in a background terminal through hc; the hc skill shows how. The terminal's exit is the event that wakes you with the result.
 2. End your turn with the instructions: open the "Agents" tab group at the left of the tab strip, find the tab by its title, do the step, then click **Continue on the card**. The browse toolbar icon stops the agent and closes an agent tab, so steer the user to the card.
-3. When the event arrives, read `outcome` (`continued`, `timeout`, `closed` or `cancelled`), then re-read the page to confirm what changed. On `timeout`, start the wait again if the step is still pending.
+3. When the event arrives, read `outcome` (`continued`, `timeout`, `closed` or `cancelled`), then re-read the page to confirm what changed.
 
 ## Status
 
