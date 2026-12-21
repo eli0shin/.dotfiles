@@ -279,7 +279,7 @@ def hex_id(start: datetime) -> str:
 
 def examine_hex(path: Path, now: datetime) -> dict:
     """One Hex export's readiness and, when ready, what the model reads. Hex writes the export when the meeting ends."""
-    markdown = path.read_text()  # an OSError makes the whole Hex source a gap
+    markdown = path.read_text(errors="replace")  # an OSError makes the whole Hex source a gap
     title = next((line[2:].strip() for line in markdown.splitlines() if line.startswith("# ")), "") or path.stem
     fields = {}
     for line in markdown.splitlines():
@@ -329,12 +329,20 @@ def hex_paths() -> tuple[Path, Path]:
     return Path(exports).expanduser(), Path(os.environ.get("WORKBENCH_INTEL_HEX_STORE") or support / "meetings")
 
 
+def is_dir(path: Path) -> bool:
+    """Whether a directory is there. Unlike Path.is_dir, a refusal (macOS privacy, permissions) raises rather than reads as absent."""
+    try:
+        return path.is_dir() if path.stat() else False
+    except FileNotFoundError:
+        return False
+
+
 def gather_hex(exports: Path, store: Path, horizon: datetime, watched_ids: set, now: datetime) -> list[dict]:
     """Every Hex meeting since the horizon or still watched: its exports, and the recordings Hex holds without one.
 
     Raises OSError when the exports can't be read, such as macOS refusing access to Documents.
     """
-    files = {p for p in exports.iterdir() if p.is_file() and p.suffix == ".md" and not p.name.startswith(".")} if exports.is_dir() else set()
+    files = {p for p in exports.iterdir() if p.is_file() and p.suffix == ".md" and not p.name.startswith(".")} if is_dir(exports) else set()
     manifests = []
     for folder in (sorted(p for p in store.iterdir() if p.is_dir()) if store.is_dir() else []):
         try:
@@ -348,8 +356,9 @@ def gather_hex(exports: Path, store: Path, horizon: datetime, watched_ids: set, 
                 files.add(Path(export))  # an export Hex wrote somewhere else
     meetings: dict[str, dict] = {}
     for path in sorted(files):
-        if birth(path) < horizon - timedelta(days=1) and datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) < horizon:
-            continue  # cheap skip of the archive
+        if (birth(path) < horizon - timedelta(days=1) and datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) < horizon
+                and hex_id(hex_start(path, {})) not in watched_ids):
+            continue  # cheap skip of the archive; an unfinished recording is examined however old
         meeting = examine_hex(path, now)
         if meeting["created"] < horizon and meeting["id"] not in watched_ids:
             continue
@@ -798,7 +807,7 @@ def main() -> int:
         return fail(f"collector extension missing at {extension_path()}; run `dot stow`", 5)
     hex_exports, hex_store = hex_paths()
     try:
-        hex_used = hex_exports.is_dir() or hex_store.is_dir()
+        hex_used = is_dir(hex_exports) or is_dir(hex_store)
     except OSError:
         hex_used = True  # there, but unreadable: a gap, below
     if not recordings.is_dir() and not hex_used:
@@ -815,8 +824,12 @@ def main() -> int:
     horizon = max(since, now - HORIZON)
 
     def watched(entry: dict) -> bool:
-        """Unfinished at any age, so a late transcript is still read; finished, until the horizon passes."""
-        if entry.get("state") not in ("processed", "gone", "duplicate"):
+        """Unfinished at any age, so a late transcript is still read; finished, until the horizon passes.
+        A duplicate is watched as long as the recording it joined, so that evidence keeps naming it."""
+        if entry.get("state") == "duplicate":
+            primary = entries.get(entry.get("same_as"))
+            return bool(primary) and primary.get("state") != "duplicate" and watched(primary)
+        if entry.get("state") not in ("processed", "gone"):
             return True
         times = [t for t in (parse(entry.get("recorded")), parse(entry.get("processed"))) if t]
         return bool(times) and max(times) >= horizon
@@ -866,10 +879,9 @@ def main() -> int:
         if not twins:
             continue
         if has(hx["id"], "processed"):
-            joined.update({m["id"]: hx["id"] for m in twins if not has(m["id"], "artifact")})
+            joined.update({m["id"]: hx["id"] for m in twins if not has(m["id"], "processed")})
             continue
-        if has(hx["id"], "artifact"):
-            continue  # Hex's failed or stalled artifact stands beside MacParakeet's
+        # A failed or stalled artifact of the joining recording is retired when it joins (below).
         primary = next((m for m in twins if has(m["id"], "processed")), None) or next(
             (m for m in twins if m["state"] == "ready" and not has(m["id"], "artifact")
              and (entries.get(m["id"]) or {}).get("state") != "failed"), None)
@@ -890,6 +902,10 @@ def main() -> int:
         kept = {k: v for k, v in entry.items() if k in KEPT}
         if mid in joined:
             primary = recordings_by_id[joined[mid]]
+            if entry.get("artifact"):
+                # Its failed or stalled artifact said nothing was read; the meeting's evidence is now the other's.
+                for suffix in (".md", ".json"):
+                    (out_dir / f"{Path(entry['artifact']).stem}{suffix}").unlink(missing_ok=True)
             entries[mid] = {**base, "state": "duplicate", "same_as": joined[mid], "transcript": str(meeting["folder"])}
             if entry.get("state") != "duplicate" or entry.get("same_as") != joined[mid]:
                 summaries.append(f"{meeting['title']}, {eastern(meeting['created'])}: the {RECORDERS[meeting['recorder']]['app']} "

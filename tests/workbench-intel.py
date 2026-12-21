@@ -819,7 +819,7 @@ class MeetingsTests(MeetingsHarness):
             self.assertIsNone(call["env"][key])
         prompt = args[-1]
         self.assertIn("<skill name=\"search-meetings\">", prompt)
-        self.assertIn("Start with summaries and action items", prompt)
+        self.assertIn("Start with summaries, action items and notes", prompt)
         self.assertIn("MacParakeet's generated Action Items & Decisions, Summary.", prompt)
         # The model's copy holds the turns, results and invitee names, not paths or addresses.
         transcript = (material / "transcript.md").read_text()
@@ -1466,6 +1466,57 @@ class HexMeetingsTests(MeetingsHarness):
         self.assertEqual(self.ledger()[mid]["state"], "gone")
         self.assertNotIn("Also recorded", self.artifact(HEX_ID))
 
+    def test_a_macparakeet_twin_that_failed_first_joins_the_hex_evidence_when_it_succeeds(self):
+        mid = "CAFE5555-0000"
+        self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T15:31:00Z", duration_ms=1_830_000)
+        self.export()
+        for now in ("2026-12-18T16:30:00Z", "2026-12-18T17:00:00Z", "2026-12-18T17:30:00Z"):
+            self.refresh(now, STUB_MEETINGS_PI="nothing")
+        self.assertEqual((self.ledger()[mid]["state"], self.ledger()[HEX_ID]["state"]), ("failed", "duplicate"))
+        failed = self.ledger()[mid]["artifact"]
+        # MacParakeet's copy failed, so Hex's is processed on its own.
+        self.evidence_for(HEX_ID, [HEX_COMMITMENT])
+        self.refresh("2026-12-18T18:00:00Z")
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")
+        # MacParakeet's copy is never retried now: it joins Hex's evidence, and its failed artifact goes.
+        self.evidence_for(mid, [DECISION, COMMITMENT])
+        for now in ("2026-12-18T19:00:00Z", "2026-12-18T19:30:00Z"):
+            self.refresh(now)
+        self.assertEqual((self.ledger()[mid]["state"], self.ledger()[mid]["same_as"]), ("duplicate", HEX_ID))
+        self.assertNotIn("artifact", self.ledger()[mid])
+        self.assertEqual(sorted(self.git("ls-files", "meetings").split()),
+                         ["meetings/2026-12-18-1000-hex.json", "meetings/2026-12-18-1000-hex.md", "meetings/ledger.json"])
+        self.assertNotIn(failed, self.git("ls-files", "meetings"))
+        self.assertIn(f"Also recorded by MacParakeet ({mid})", self.artifact(HEX_ID))
+        self.assertEqual(len(self.calls()), 4)  # three failed attempts on MacParakeet's, one on Hex's
+        self.assert_no_gaps(self.refresh("2026-12-18T20:00:00Z").stdout)
+
+    def test_a_joined_recording_stays_named_as_long_as_the_evidence_it_joined(self):
+        mid = "CAFE6666-0000"
+        self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T15:31:00Z", duration_ms=1_830_000)
+        self.export()
+        self.refresh("2026-12-18T16:30:00Z")
+        report = self.artifact(mid)
+        self.assertIn("Also recorded by Hex", report)
+        # Hex's start is 30 days back before MacParakeet's processing is.
+        self.assertIn("meetings: unchanged", self.refresh("2027-01-17T15:45:00Z").stdout)
+        self.assertEqual((self.ledger()[HEX_ID]["state"], self.artifact(mid)), ("duplicate", report))
+        self.refresh("2027-01-17T17:00:00Z")  # both past the horizon: both leave the ledger together
+        self.assertEqual(self.ledger(), {})
+
+    def test_an_unfinished_hex_recording_is_examined_however_old(self):
+        self.export()
+        for now in ("2026-12-18T16:30:00Z", "2026-12-18T17:00:00Z", "2026-12-18T17:30:00Z"):
+            self.refresh(now, STUB_MEETINGS_PI="nothing")
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "failed")
+        for now in ("2027-01-18T12:00:00Z", "2027-01-20T12:00:00Z"):
+            self.refresh(now, STUB_MEETINGS_PI="nothing")
+            self.assertEqual(self.ledger()[HEX_ID]["state"], "failed")
+            self.assertEqual([g["source"] for g in self.last_result()["gaps"]], [f"recording {HEX_ID}"])
+        self.evidence_for(HEX_ID, [HEX_COMMITMENT])
+        self.refresh("2027-01-21T12:00:00Z")
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")
+
     def test_unrelated_meetings_from_both_apps_are_both_processed(self):
         self.recording("CAFE3333-0000", created="2026-12-18T14:30:00Z", duration_ms=1_800_000)  # 9:00 – 9:30 AM
         self.export()  # 10:00 – 10:30 AM
@@ -1492,6 +1543,20 @@ class HexMeetingsTests(MeetingsHarness):
         result = self.refresh("2026-12-18T18:00:00Z")
         self.assert_no_gaps(result.stdout)
         self.assertNotIn("unread", json.loads(self.git("show", "HEAD:meetings/ledger.json")))
+
+    def test_a_hex_folder_whose_existence_is_refused_is_a_gap_not_empty(self):
+        # macOS privacy refuses even a stat inside ~/Documents; Path.is_dir would read that as no folder.
+        locked = self.tmp / "Documents"
+        exports = locked / "Hex Meetings"
+        exports.mkdir(parents=True)
+        self.held(int(stamp("2026-12-18T15:00:00Z") * 1000), ended_at_ms=int(stamp("2026-12-18T15:30:00Z") * 1000))
+        locked.chmod(0)
+        try:
+            self.refresh("2026-12-18T16:30:00Z", WORKBENCH_INTEL_HEX_MEETINGS_DIR=str(exports))
+        finally:
+            locked.chmod(0o755)
+        [gap] = self.last_result()["gaps"]
+        self.assertEqual((gap["source"], gap["error"]), ("Hex recordings", f"can't read Hex meetings at {exports}: Permission denied"))
 
     def test_a_hex_recording_without_an_export_holds_coverage_then_stalls(self):
         start_ms = int(stamp("2026-12-18T15:00:20Z") * 1000)
