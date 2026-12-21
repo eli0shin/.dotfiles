@@ -1,5 +1,5 @@
 {
-  "description": "Daily-update evidence all day: action items, Slack mentions and Eli's replies in every workspace, Slack event channel posts, PRs and deploys, calendar, mail, WhatsApp when its setting is on, and reminders, reconciled in daily-evidence/ without a model",
+  "description": "Daily-update evidence all day: action items, Slack mentions and Eli's replies in every workspace, what Eli wrote in Slack, posts in Slack event channels and the channels he follows, PRs and deploys, the open work of people he covers for, calendar, mail, WhatsApp and Jira stories when their settings are on, and reminders, reconciled in daily-evidence/ without a model",
   "every_minutes": 30,
   "stale_after_minutes": 90,
   "timeout_minutes": 20,

@@ -1,1 +1,7 @@
-{}
+{
+  "collectors": {
+    "daily-evidence": {
+      "jira": true
+    }
+  }
+}

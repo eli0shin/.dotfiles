@@ -5,7 +5,8 @@
   },
   "collectors": {
     "daily-evidence": {
-      "whatsapp": false
+      "whatsapp": false,
+      "jira": false
     }
   }
 }
