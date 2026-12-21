@@ -3,8 +3,9 @@
 #
 # The dotfiles install some tools natively (claude, opencode) that Omarchy's
 # wrappers also put in mise's global config. mise's copy then fails to install
-# and warns in every shell, or shadows the native one. `mise unuse` warns when
-# it removes nothing, so it runs only when the tool is declared.
+# and warns in every shell, or shadows the native one. From mise v2026.11.11
+# (jdx/mise#15884), `mise unuse` warns when it removes nothing, so it runs only
+# when the tool is declared.
 set -euo pipefail
 
 tool="$1"
