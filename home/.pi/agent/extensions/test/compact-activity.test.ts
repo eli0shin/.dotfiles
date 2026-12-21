@@ -38,6 +38,11 @@ function notification(content = "PR DETAILS", customType = "pr-watch-harness") {
   return new CustomMessageComponent({ role: "custom", customType, content, display: true, timestamp: 0 },
     (_message, { expanded }) => new Text(`${expanded ? "▾" : "▸"} pr-watch-notification${expanded ? `\n${content}` : ""}`, 0, 0));
 }
+function message(label: string, content = "DETAILS") {
+  return new CustomMessageComponent({ role: "custom", customType: label, content, display: true, timestamp: 0 },
+    (_message, { expanded }) => new Text(`${expanded ? "▾" : "▸"} ${label}${expanded ? `\n${content}` : ""}`, 0, 0));
+}
+function collapsed(component: CustomMessageComponent) { return !(component as unknown as { _expanded: boolean })._expanded; }
 let id = 0;
 function tool(name = "bash", error = false, running = false) {
   const component = new ToolExecutionComponent(name, `tool-${++id}`, { path: "file.ts" }, {}, {
@@ -442,66 +447,112 @@ test("latest-group toggle changes only the most recent group without expanding t
   assert.equal(redraws(), 2);
 });
 
-test("latest-block toggle peeks at a PR notification without expanding older activity or nested outputs", () => {
+test("collapsible messages join the activity group around them as one collapsed line", () => {
+  // Shaped like the transcript in the recording's frame 06.
+  const run = (count: number) => Array.from({ length: count }, () => tool());
+  const children = [assistant([{ type: "text", text: "BEFORE" }]),
+    message("chief-of-staff-message"), ...run(23), message("chief-of-staff-message"), ...run(4),
+    message("chief-of-staff-message"), ...run(2), message("chief-of-staff-message"), ...run(7),
+    message("worker-message"), ...run(5), message("worker-message"),
+    assistant([{ type: "text", text: "AFTER" }])];
+  const { chat } = setup(children);
+  const output = lines(chat);
+  assert.deepEqual(output.filter((line) => line.includes("+")), [" + 41 commands, 6 messages"]);
+  assert.match(output.join("\n"), /BEFORE[\s\S]*\+ 41 commands, 6 messages[\s\S]*AFTER/);
+  assert.doesNotMatch(output.join("\n"), /chief-of-staff-message|worker-message|DETAILS/);
+});
+
+test("messages are counted after the tool kinds, and runs of messages alone are one line", () => {
+  assert.deepEqual(lines(setup([message("a"), message("b")]).chat), ["", " + 2 messages"]);
+  assert.deepEqual(lines(setup([message("a")]).chat), ["", " + 1 message"]);
+  assert.deepEqual(lines(setup([message("a"), tool("read"), thought(), tool("edit"), message("b"), tool(),
+    message("c")]).chat), ["", " + 1 command, 1 read, 1 edit, 3 messages"]);
+  // Visible prose still separates groups; a message joins the group it sits in.
+  const output = lines(setup([tool(), message("a"), assistant([{ type: "text", text: "PROSE" }]),
+    message("b"), tool("read")]).chat).join("\n");
+  assert.match(output, /\+ 1 command, 1 message[\s\S]*PROSE[\s\S]*\+ 1 read, 1 message/);
+});
+
+test("expanded groups show each message in place, collapsed and toggled on its own", () => {
+  const first = message("first-message", "FIRST DETAILS");
+  const second = message("second-message", "SECOND DETAILS");
+  const { chat, view } = setup([tool("grep"), first, tool("find"), second]);
+  view.toggleLatestGroup();
+  let output = lines(chat);
+  const order = ["− 2 commands, 2 messages", "grep file.ts", "▸ first-message", "find file.ts", "▸ second-message",
+    "− collapse"].map((text) => output.findIndex((line) => line.includes(text)));
+  assert.ok(order.every((index, i) => index >= 0 && (i === 0 || index > order[i - 1])), output.join("\n"));
+  assert.doesNotMatch(output.join("\n"), /DETAILS/);
+
+  const title = output.findIndex((line) => line.includes("▸ first-message"));
+  assert.equal(chat.handleMouse({ ...click(title, output.length), x: output[title].indexOf("▸") })?.handled, true);
+  output = lines(chat);
+  assert.match(output.join("\n"), /− 2 commands, 2 messages[\s\S]*▾ first-message[\s\S]*FIRST DETAILS[\s\S]*− collapse[\s\S]*find file\.ts[\s\S]*▸ second-message[\s\S]*− collapse/);
+  assert.doesNotMatch(output.join("\n"), /SECOND DETAILS/);
+  // The message's own footer closes only the message, not the group.
+  chat.handleMouse(click(output.findIndex((line) => line.includes("− collapse")), output.length));
+  output = lines(chat);
+  assert.match(output.join("\n"), /− 2 commands, 2 messages[\s\S]*▸ first-message[\s\S]*▸ second-message/);
+  assert.doesNotMatch(output.join("\n"), /DETAILS/);
+
+  first.setExpanded(true);
+  view.toggleLatestGroup();
+  assert.deepEqual(lines(chat), ["", " + 2 commands, 2 messages"], "closing the group hides open messages too");
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /FIRST DETAILS/, "reopening keeps each message's own state");
+});
+
+test("Ctrl+Shift+O opens the latest group without expanding the messages or tools inside it", () => {
   const older = tool();
   const notice = notification();
   const { chat, view, redraws } = setup([older, notice, assistant([{ type: "text", text: "AFTER" }])]);
   view.toggleLatestGroup(); // no preceding render
-  assert.match(lines(chat).join("\n"), /\+ 1 command[\s\S]*▾ pr-watch-notification[\s\S]*PR DETAILS[\s\S]*AFTER/);
-  assert.doesNotMatch(lines(chat).join("\n"), /FILE CONTENT/);
+  let output = lines(chat).join("\n");
+  assert.match(output, /− 1 command, 1 message[\s\S]*▸ pr-watch-notification[\s\S]*− collapse[\s\S]*AFTER/);
+  assert.doesNotMatch(output, /PR DETAILS/);
   assert.equal((older as unknown as { expanded: boolean }).expanded, false);
+  assert.equal(collapsed(notice), true);
   chat.invalidate();
-  assert.match(lines(chat).join("\n"), /PR DETAILS/, "invalidation preserves the peek");
+  assert.match(lines(chat).join("\n"), /− 1 command, 1 message/, "invalidation preserves the peek");
   view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /▸ pr-watch-notification/);
-  assert.doesNotMatch(lines(chat).join("\n"), /PR DETAILS/);
+  output = lines(chat).join("\n");
+  assert.match(output, /\+ 1 command, 1 message/);
+  assert.doesNotMatch(output, /pr-watch-notification/);
   assert.equal(redraws(), 2);
 });
 
-test("shortcut peeks auto-collapse across activity and PR notification boundaries", () => {
+test("a shortcut peek stays open while messages join it and closes when a newer group appears", () => {
   const { chat, view } = setup([tool()]);
   view.toggleLatestGroup();
   assert.match(lines(chat).join("\n"), /− 1 command/);
   chat.addChild(notification("FIRST PR DETAILS"));
-  assert.match(lines(chat).join("\n"), /\+ 1 command[\s\S]*▸ pr-watch-notification/);
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /FIRST PR DETAILS/);
+  assert.match(lines(chat).join("\n"), /− 1 command, 1 message[\s\S]*▸ pr-watch-notification/);
   chat.addChild(assistant([{ type: "text", text: "PROGRESS" }]));
-  assert.match(lines(chat).join("\n"), /FIRST PR DETAILS/, "prose alone does not end the peek");
-  chat.addChild(tool("read"));
-  assert.doesNotMatch(lines(chat).join("\n"), /FIRST PR DETAILS/);
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /− 1 read/);
+  assert.match(lines(chat).join("\n"), /− 1 command, 1 message/, "prose alone does not end the peek");
   chat.addChild(notification("SECOND PR DETAILS"));
-  assert.match(lines(chat).join("\n"), /\+ 1 read/);
+  assert.match(lines(chat).join("\n"), /\+ 1 command, 1 message[\s\S]*PROGRESS[\s\S]*\+ 1 message/);
   view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /SECOND PR DETAILS/);
-  chat.addChild(notification("THIRD PR DETAILS"));
-  assert.doesNotMatch(lines(chat).join("\n"), /SECOND PR DETAILS/);
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /THIRD PR DETAILS/);
+  chat.addChild(tool("read"));
+  assert.match(lines(chat).join("\n"), /− 1 read, 1 message/);
+  assert.doesNotMatch(lines(chat).join("\n"), /PR DETAILS/);
 });
 
-test("native expansion still owns PR notification peeks without opening activity groups", () => {
+test("native expansion opens messages inside groups without opening the groups", () => {
   const notice = notification();
   const { chat, view, setNativeExpanded } = setup([notice]);
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /PR DETAILS/);
   setNativeExpanded(true);
   notice.setExpanded(true); // native Ctrl+O updates all expandable chat children
-  chat.addChild(tool()); // even when no render occurs between Ctrl+O and new activity
-  assert.match(lines(chat).join("\n"), /PR DETAILS[\s\S]*\+ 1 command/);
+  chat.addChild(tool());
+  assert.deepEqual(lines(chat), ["", " + 1 command, 1 message"]);
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /▾ pr-watch-notification[\s\S]*PR DETAILS[\s\S]*bash file\.ts/);
 
   setNativeExpanded(false);
-  notice.setExpanded(false);
-  view.resetExpansion(false);
-  chat.children = [notice];
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /PR DETAILS/);
-  view.resetExpansion(false); // /activity collapse also resets at unchanged global state
-  assert.doesNotMatch(lines(chat).join("\n"), /PR DETAILS/);
+  view.resetExpansion(false); // /activity collapse closes groups and the messages inside them
+  assert.deepEqual(lines(chat), ["", " + 1 command, 1 message"]);
+  assert.equal(collapsed(notice), true);
   view.resetExpansion(true);
-  assert.match(lines(chat).join("\n"), /PR DETAILS/);
+  assert.match(lines(chat).join("\n"), /− 1 command, 1 message[\s\S]*PR DETAILS/);
 });
 
 test("clicking the title of any collapsible custom message toggles it, not just PR notifications", () => {
@@ -515,6 +566,8 @@ test("clicking the title of any collapsible custom message toggles it, not just 
       return box;
     });
   const { chat, view } = setup([review]);
+  assert.deepEqual(lines(chat), ["", " + 1 message"]);
+  chat.handleMouse(click(1, 2));
   let output = lines(chat);
   const title = output.findIndex((line) => line.includes("▸ code-review-result"));
   assert.ok(title >= 0);
@@ -523,13 +576,15 @@ test("clicking the title of any collapsible custom message toggles it, not just 
     "padding beside the title is not a toggle");
   assert.equal(chat.handleMouse({ ...click(title, output.length), x: start })?.handled, true);
   output = lines(chat);
-  assert.match(output.join("\n"), /▾ code-review-result · gpt-test[\s\S]*REVIEW FINDINGS[\s\S]*− collapse/);
+  assert.match(output.join("\n"), /▾ code-review-result · gpt-test[\s\S]*REVIEW FINDINGS[\s\S]*− collapse[\s\S]*− collapse/);
   chat.handleMouse({ ...click(output.findIndex((line) => line.includes("− collapse")), output.length), x: 2 });
-  assert.doesNotMatch(lines(chat).join("\n"), /REVIEW FINDINGS/);
-  view.toggleLatestGroup();
-  assert.match(lines(chat).join("\n"), /REVIEW FINDINGS/, "Ctrl+Shift+O peeks at it too");
+  output = lines(chat);
+  assert.match(output.join("\n"), /− 1 message[\s\S]*▸ code-review-result/, "the group stays open");
+  assert.doesNotMatch(output.join("\n"), /REVIEW FINDINGS/);
+  view.resetExpansion(true);
+  assert.match(lines(chat).join("\n"), /REVIEW FINDINGS/);
   view.resetExpansion(false);
-  assert.doesNotMatch(lines(chat).join("\n"), /REVIEW FINDINGS/);
+  assert.deepEqual(lines(chat), ["", " + 1 message"]);
 });
 
 test("custom messages that do not collapse are not shortcut targets", () => {
