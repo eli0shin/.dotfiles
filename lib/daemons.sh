@@ -18,12 +18,21 @@ _start_services() {
 
     info "Starting brew services..."
 
-    local services
+    local services platform
     services=$(jq -c '.[]' "$SERVICES_FILE")
+    platform="$(_current_platform)"
 
     while IFS= read -r svc_json; do
         local name script use_sudo
         name=$(echo "$svc_json" | jq -r '.name')
+
+        # An entry with "platforms" runs only on the platforms it lists.
+        if ! echo "$svc_json" | jq -e --arg platform "$platform" \
+            '(.platforms // null) == null or (.platforms | index($platform)) != null' >/dev/null; then
+            info "Skipping $name: not used on ${platform:-$(uname -s)}"
+            continue
+        fi
+
         script=$(echo "$svc_json" | jq -r '.script // empty')
         use_sudo=$(echo "$svc_json" | jq -r '.sudo // false')
 

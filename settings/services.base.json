@@ -1,6 +1,7 @@
 [
   {
     "name": "sketchybar",
+    "platforms": ["darwin"],
     "post_start": "sketchybar --reload"
   },
   {

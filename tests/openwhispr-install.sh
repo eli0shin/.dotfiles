@@ -30,11 +30,29 @@ tar -czf "$work_dir/release.tar.gz" -C "$work_dir/release" new
 cat > "$work_dir/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$*" >> "$HOME/gh.log"
+if [[ "$1 $2" == 'release view' ]]; then
+  printf '%s\n' "$TEST_TAG"
+  exit 0
+fi
+[[ "$1 $2 $3" == "release download $TEST_TAG" ]]
 while [[ "$1" != --dir ]]; do shift; done
 cp "$TEST_ARCHIVE" "$2/OpenWhispr-test-linux-x64.tar.gz"
 EOF
-chmod +x "$work_dir/bin/gh"
-export TEST_ARCHIVE="$work_dir/release.tar.gz"
+# The launch must not create a real scope in the user's systemd manager.
+cat > "$work_dir/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == '--user show-environment' ]]
+EOF
+cat > "$work_dir/bin/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HOME/systemd-run.log"
+while [[ "$1" != -- ]]; do shift; done
+shift
+exec "$@"
+EOF
+chmod +x "$work_dir/bin/gh" "$work_dir/bin/systemctl" "$work_dir/bin/systemd-run"
+export TEST_ARCHIVE="$work_dir/release.tar.gz" TEST_TAG=v1.0.0-test
 export PATH="$work_dir/bin:$PATH"
 
 new_home() {
@@ -80,7 +98,44 @@ if kill -0 "$main_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; then
 fi
 kill -0 "$unrelated_pid"
 [[ ! -e "$app_dir/marker" && -x "$app_dir/open-whispr" ]]
+[[ "$(< "$app_dir/.dotfiles-release")" == "$TEST_TAG" ]]
 printf 'PASS: stops renamed main process and /proc/self/exe child, preserves unrelated process\n'
+
+# The relaunched app runs in a scope of its own, so it outlives a calling
+# systemd service such as the daily dot update.
+for _ in {1..500}; do
+  [[ -s "$HOME/systemd-run.log" ]] && break
+  sleep 0.01
+done
+grep -Eq -- '^--user --scope .* -- .*/\.local/bin/open-whispr --hidden$' "$HOME/systemd-run.log" || {
+  printf 'FAIL: OpenWhispr was not relaunched in its own scope:\n%s\n' "$(cat "$HOME/systemd-run.log" 2>/dev/null)" >&2
+  exit 1
+}
+printf 'PASS: relaunches the app in its own systemd scope\n'
+
+# An installation already at the latest release is left alone, and so is the
+# running app: nothing is downloaded or stopped.
+new_home current
+cp "$work_dir/release/new/open-whispr" "$app_dir/open-whispr"
+printf '%s\n' "$TEST_TAG" > "$app_dir/.dotfiles-release"
+cp /bin/sleep "$app_dir/open-whispr-app"
+bash -c 'exec -a "$1" "$2" infinity' -- "$app_dir/open-whispr" "$app_dir/open-whispr-app" &
+current_pid=$!
+pids+=("$current_pid")
+for _ in {1..500}; do
+  [[ "$(readlink "/proc/$current_pid/exe")" == "$app_dir/open-whispr-app" ]] && break
+  sleep 0.01
+done
+[[ "$(readlink "/proc/$current_pid/exe")" == "$app_dir/open-whispr-app" ]]
+bash "$REPO_ROOT/scripts/install-openwhispr-fork.sh" > "$work_dir/current.log" 2>&1
+kill -0 "$current_pid"
+[[ "$(< "$app_dir/marker")" == 'old installation' ]]
+if grep -q 'release download' "$HOME/gh.log"; then
+  printf 'FAIL: downloaded a release that is already installed\n' >&2
+  exit 1
+fi
+grep -q "OpenWhispr $TEST_TAG is already installed" "$work_dir/current.log"
+printf 'PASS: leaves the current release and the running app alone\n'
 
 # Refuse to replace the installation when graceful shutdown does not finish.
 new_home stubborn
@@ -97,7 +152,8 @@ for _ in {1..500}; do
   sleep 0.01
 done
 [[ -e "$work_dir/ready" ]]
-if bash "$REPO_ROOT/scripts/install-openwhispr-fork.sh" > "$work_dir/stubborn.log" 2>&1; then
+if OPENWHISPR_STOP_TIMEOUT_SECONDS=1 \
+  bash "$REPO_ROOT/scripts/install-openwhispr-fork.sh" > "$work_dir/stubborn.log" 2>&1; then
   printf 'FAIL: installer replaced files while OpenWhispr remained running\n' >&2
   exit 1
 fi
@@ -111,4 +167,5 @@ printf 'PASS: shutdown timeout leaves installation unchanged and cleans temporar
 new_home stopped
 bash "$REPO_ROOT/scripts/install-openwhispr-fork.sh" > "$work_dir/stopped.log" 2>&1
 [[ ! -e "$app_dir/marker" && -x "$app_dir/open-whispr" ]]
+[[ "$(< "$app_dir/.dotfiles-release")" == "$TEST_TAG" ]]
 printf 'PASS: installs when no fork process is running\n'

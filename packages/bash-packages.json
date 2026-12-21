@@ -11,8 +11,15 @@
   },
   {
     "command": "claude",
+    "check": "readlink \"$HOME/.local/bin/claude\" | grep -q '/\\.local/share/claude/versions/'",
     "install": "curl -fsSL https://claude.ai/install.sh | bash",
-    "update": "claude update"
+    "update": "claude update",
+    "platforms": {
+      "linux": {
+        "install": "curl -fsSL https://claude.ai/install.sh | bash && { ! command -v mise >/dev/null || mise unuse --global claude; }",
+        "update": "claude update && { ! command -v mise >/dev/null || mise unuse --global claude; }"
+      }
+    }
   },
   {
     "command": "opencode",
