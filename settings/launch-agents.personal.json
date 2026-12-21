@@ -1,0 +1,10 @@
+[
+  {
+    "label": "com.elioshinsky.slackcli-keepalive",
+    "script": "~/.local/bin/slackcli-keepalive",
+    "run_at_load": true,
+    "start_interval_seconds": 60,
+    "stdout_log": "~/Library/Logs/dotfiles/slackcli-keepalive.log",
+    "stderr_log": "~/Library/Logs/dotfiles/slackcli-keepalive.err.log"
+  }
+]
