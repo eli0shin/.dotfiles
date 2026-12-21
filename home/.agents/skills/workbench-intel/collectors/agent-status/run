@@ -131,6 +131,48 @@ def read_roster(run_dir: Path) -> dict:
     return roster
 
 
+class LeaveOut:
+    """The runner's `leave_out` setting (COLLECTORS.md): machines, by herdr-core id, whose sessions
+    and repo owners whose PRs and runs this collector neither reads nor records. Without it, nothing
+    is left out. This machine is never left out: its sessions are what a run must read."""
+
+    def __init__(self, value: str | None):
+        setting = json.loads(value) if value else {}
+        self.machines = set(setting.get("machines") or [])
+        self.owners = {o.lower() for o in setting.get("repo_owners") or []}
+
+    def machine(self, machine: dict | None) -> bool:
+        machine = machine or {}
+        return not machine.get("local") and machine.get("id") in self.machines
+
+    def repo(self, repo: str) -> bool:
+        return repo.split("/", 1)[0].lower() in self.owners
+
+    def roster(self, roster: dict) -> dict:
+        """The roster without left-out machines, their sessions, or PRs from left-out owners."""
+        sessions = [s for s in roster["sessions"] if not self.machine(s.get("machine"))]
+        kept = {s["id"] for s in sessions}
+        machines = [m for m in roster["machines"] if not self.machine(m)]
+        for s in sessions:
+            s["prs"] = [ref for ref in s.get("prs") or [] if not (PR_REF.match(ref) and self.repo(ref))]
+            s["workers"] = [w for w in s.get("workers") or [] if w in kept]
+        return {**roster, "machines": machines, "sessions": sessions,
+                "unconfirmed": [r for r in roster.get("unconfirmed") or [] if not self.machine(r.get("machine"))],
+                "complete": all(m.get("sessions_known") and m.get("layout") == "read" for m in machines)}
+
+    def evidence(self, evidence: dict) -> dict:
+        """A transcript's evidence without links to left-out owners' PRs and runs."""
+        if not self.owners:
+            return evidence
+        out = dict(evidence)
+        for key in ("linked_prs", "linked_runs"):
+            if key in out:
+                out[key] = [x for x in out[key] or [] if not self.repo(x.removeprefix("https://github.com/"))]
+        if isinstance(out.get("prior"), dict):
+            out["prior"] = self.evidence(out["prior"])
+        return out
+
+
 def chief_session() -> str | None:
     """The Chief of Staff's session id, from the role's record."""
     root = os.environ.get("PI_CHIEF_OF_STAFF_STATE_DIR")
@@ -708,6 +750,9 @@ def main() -> int:
     except Failure as error:
         print(error, file=sys.stderr)
         return 3
+    # Left-out machines and repo owners appear nowhere: no session, PR, run, machine line or gap.
+    leave_out = LeaveOut(os.environ.get("WORKBENCH_INTEL_LEAVE_OUT"))
+    roster = leave_out.roster(roster)
 
     cache = read_json(cache_path, {})
     if cache.get("version") != CACHE_VERSION:
@@ -740,6 +785,7 @@ def main() -> int:
                                                   previous_item, previous_through)
                 evidence[s["id"]]["failed_since"] = evidence[s["id"]].get("failed_since") or iso(now)
         session_cache[s["id"]] = {"fingerprint": fingerprint, "evidence": evidence[s["id"]]}
+        evidence[s["id"]] = leave_out.evidence(evidence[s["id"]])
 
     # PRs: a changed session's, and any still-open one older than PR_REFRESH.
     def due(entry: dict | None, session_changed: bool, finished) -> bool:

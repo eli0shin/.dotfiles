@@ -22,6 +22,7 @@ Keeps evidence about every live Pi session [`pi-roster`](../../../../.local/bin/
 - Open PRs, through `ghp` and the cache it shares with PR Watch, also once their last read is 30 minutes old. Merged and closed PRs are read once.
 - Each local worker's and orchestrator's pr-watch state file.
 - Other machines' transcripts and state files aren't read; those entries say so.
+- Nothing from `WORKBENCH_INTEL_LEAVE_OUT` ([SKILL.md](../../SKILL.md#left-out)): a left-out machine is dropped from the roster this run uses, with its sessions, its `Machines:` entry and any gap for it, and a left-out owner's PRs and runs are neither read nor listed, even when a session watches or links them. Entries already in the artifact for either leave it on the next run. pi-roster still lists them all.
 
 The per-session cache in `$WORKBENCH_INTEL_COLLECTOR_STATE/cache.json` only saves reads, and is disposable: deleting it costs one full reread and changes nothing in the artifact. It holds no coverage, and a failed transcript, PR or run read is retried on the next run. Each run's roster is saved in its run directory. A run fails, and coverage stops, when `pi-roster` fails or this machine's sessions are unknown.
 

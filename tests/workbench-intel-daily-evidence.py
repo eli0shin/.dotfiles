@@ -570,6 +570,54 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.ledger()["deployment_backlog"], {})
         self.assertNotIn("deployments of example-org/widgets", [g["source"] for g in self.status(NAME)["gaps"]])
 
+    # --- left-out repo owners ------------------------------------------
+
+    def leave_out(self, *owners):
+        """The skill's merged config.json, as `dot merge` writes it."""
+        write(Path(self.env["WORKBENCH_INTEL_CONFIG"]),
+              json.dumps({"leave_out": {"machines": {}, "repo_owners": list(owners)}}))
+
+    def test_a_left_out_repo_owners_prs_and_deploys_appear_nowhere_and_are_not_read(self):
+        work_open, work_merged, work_blocker = (f"https://github.com/Work-Org/mono/pull/{n}" for n in (5, 6, 7))
+        write(self.workbench / ".tickets/waiting/003-ship-mono.md",
+              f"---\nAssigned-To: Eli\nTags: []\nBlocked-By: []\nWaiting-On:\n  - {work_blocker}\n  - {BLOCKER_PR}\n---\n\n# ship mono\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "work ticket")
+        self.fixtures["open"].append({"number": 5, "title": "Work change", "url": work_open,
+                                      "repository": {"nameWithOwner": "Work-Org/mono"}, "isDraft": False})
+        self.fixtures["merged"] = [{"number": 6, "title": "Work merge", "url": work_merged,
+                                    "repository": {"nameWithOwner": "Work-Org/mono"}, "closedAt": "2026-12-18T15:10:00Z"}]
+        self.fixtures["views"].update({
+            work_open: {"reviewDecision": "APPROVED", "isDraft": False, "mergeable": "MERGEABLE", "statusCheckRollup": []},
+            work_merged: {"body": "", "mergeCommit": {"oid": "6" * 40}, "mergedAt": "2026-12-18T15:10:00Z", "baseRefName": "main"},
+            work_blocker: {"state": "OPEN", "title": "Work blocker"},
+        })
+        self.fixtures["api"]["repos/Work-Org/mono/deployments?per_page=100&page=1"] = "FAIL"  # this login can't read it
+        self.leave_out()  # the work profile's merged config: nothing left out, so work is recorded as before
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("gaps: deployments of Work-Org/mono", result.stdout)
+        self.assertTrue({"pr:Work-Org/mono#5", "pr:Work-Org/mono#6", "deploy:Work-Org/mono#6"} <= set(self.ledger()["items"]))
+        self.assertIn("Work-Org/mono#7 open", self.section("Waiting on others"))
+
+        self.leave_out("work-org")
+        calls = len(self.calls())
+        result = self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("gaps", result.stdout)
+        self.assertEqual(self.status(NAME)["state"], "fresh")
+        # Gone from the ledger, its changes and cursors, and today's file; the rest stays. The action
+        # item's Waiting-On list is its ticket's own words, kept as written.
+        ledger = self.ledger()
+        self.assertIn(work_blocker, ledger["items"]["action:003"]["facts"].pop("waiting_on"))
+        self.assertNotIn("work-org", json.dumps(ledger).lower())
+        self.assertNotIn("work-org", self.digest().replace(work_blocker, "").lower())
+        self.assertIn("pr:example-org/widgets#12", self.ledger()["items"])
+        self.assertEqual(self.item("action:003")["facts"]["blockers"], [{"pr": "pr:example-org/gears#7", "state": "open"}])
+        self.assertIn("example-org/gears#7 open", self.section("Waiting on others"))
+        # And not read: no work PR view or deployment read reaches GitHub.
+        self.assertFalse([c for c in self.calls()[calls:] if "work-org" in json.dumps(c).lower()])
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
+
     def test_a_merged_blocker_is_recorded_on_the_waiting_action_item(self):
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["views"][BLOCKER_PR] = {"state": "MERGED", "title": "Gear config"}
