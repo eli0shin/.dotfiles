@@ -15,6 +15,12 @@ if [[ "$platform" == "Darwin" ]]; then
 fi
 
 if [[ "$platform" == "Linux" ]]; then
+    # Without systemd (a container such as devbox), whatever starts the
+    # container runs tailscaled.
+    if [[ ! -d "${TAILSCALE_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]]; then
+        echo "Skipping the Tailscale service: requires systemd."
+        exit 0
+    fi
     if ! systemctl is-active --quiet homebrew.tailscale.service; then
         echo "Starting Tailscale service..."
         sudo --preserve-env=HOME,XDG_CACHE_HOME "$(command -v brew)" services start tailscale

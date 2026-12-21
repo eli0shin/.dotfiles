@@ -6,11 +6,6 @@ LAUNCH_AGENTS_FILE="$SETTINGS_DIR/launch-agents.json"
 LAUNCH_AGENTS_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/launch-agents"
 LAUNCH_AGENTS_LABELS_FILE="$LAUNCH_AGENTS_STATE_DIR/labels.txt"
 _start_services() {
-    if ! _is_macos && ! _has_systemd; then
-        warn "Skipping brew services: requires macOS or Linux with systemd"
-        return 0
-    fi
-
     if [[ ! -f "$SERVICES_FILE" ]]; then
         return 0
     fi
@@ -43,6 +38,13 @@ _start_services() {
             else
                 warn "Failed to reconcile $name"
             fi
+            continue
+        fi
+
+        # Script entries check their own prerequisites; brew services need a
+        # service manager.
+        if ! _is_macos && ! _has_systemd; then
+            warn "Skipping $name: brew services require macOS or Linux with systemd"
             continue
         fi
 
