@@ -170,6 +170,7 @@ class Run:
         self.ledger = ledger
         self.left_out = left_out  # repo owners whose PRs and deploys are neither read nor recorded
         self.whatsapp = whatsapp  # whether WhatsApp is a source, from the collector's settings
+        self.whatsapp_reads: dict[str, str] = {}  # chat key -> the chat's last-message date as this run read it
         # After a long pause the run reads at most the daily update's week, and its coverage says so.
         self.since = max(parse(ledger.get("covers_through")) or now - FIRST_WINDOW, now - FIRST_WINDOW)
         self.previous: dict = ledger.get("items", {})
@@ -249,6 +250,7 @@ def drop_whatsapp(ledger: dict) -> None:
     ledger["items"] = {k: i for k, i in (ledger.get("items") or {}).items() if i.get("kind") != "whatsapp"}
     ledger["events"] = [e for e in ledger.get("events") or [] if e.get("kind") != "whatsapp"]
     ledger["sources"] = {name: s for name, s in (ledger.get("sources") or {}).items() if name != "whatsapp"}
+    ledger.pop("whatsapp_read", None)
 
 
 # --- action items -----------------------------------------------------------
@@ -753,25 +755,36 @@ def collect_whatsapp(run: Run) -> None:
     if not newest_at or run.now - newest_at > WHATSAPP_STALE:
         raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: WhatsApp Desktop isn't syncing",
                           state="stale", since=iso(newest_at))
-    since = run.window("whatsapp")
-    floor = since - OVERLAP
+    # WhatsApp Desktop receives a backlog late (after sleep or time offline), and each message keeps
+    # the time it was sent, so new chats are looked for over at least a day, however recent the last
+    # read. The cursor keeps that from re-reading a chat whose last message hasn't changed.
+    floor = min(run.window("whatsapp"), run.now - WHATSAPP_STALE) - OVERLAP
+    read_at = run.ledger.get("whatsapp_read") or {}
     chats = {c["jid"]: c for c in command(["apple", "whatsapp", "chats", "--limit", "0", "--json"])
              if c.get("type") == "chat" and WHATSAPP_JID.match(str(c.get("jid") or "")) and isinstance(c.get("id"), int)}
     known = run.open_previous("whatsapp")
     by_key = {whatsapp_key(jid): chat for jid, chat in chats.items()}
-    # Chats with a message in the window, oldest activity first, so the ones left over are the newest
-    # and the next run starts at them. A chat's `date` is its last message.
-    fresh = sorted(((key, chat) for key, chat in by_key.items()
-                    if not chat.get("archived") and (parse(chat.get("date")) or floor) > floor),
-                   key=lambda kv: parse(kv[1]["date"]))
+
+    def changed(key: str, chat: dict) -> bool:
+        """A chat whose last message (its `date`) is newer than what was read: within the lookback, or
+        after an open item's last activity however old, such as Eli's reply synced late from his phone."""
+        last = parse(chat.get("date"))
+        if not last or chat.get("archived") or iso(last) == read_at.get(key):
+            return False
+        activity = parse((known.get(key) or {}).get("activity"))
+        return last > floor or bool(activity and last > activity)
+
+    # Oldest activity first, so the ones left over are the newest and the next run starts at them.
+    fresh = sorted(((key, chat) for key, chat in by_key.items() if changed(key, chat)), key=lambda kv: parse(kv[1]["date"]))
     read = fresh[:MAX_CHATS]
     if len(read) < len(fresh):
         start = parse(fresh[len(read)][1]["date"])
         run.sources["whatsapp"] = {"state": "incomplete", "through": iso(start),
                                    "error": f"read {len(read)} of {len(fresh)} chats with new messages; the rest, from {eastern(start)}, are read next run"}
-    done = {key for key, _ in read}
+    pending = {key for key, _ in fresh[len(read):]}
     for key, chat in read:
         found = command(["apple", "whatsapp", "export", str(chat["id"]), "--limit", WHATSAPP_READ, "--json"])
+        run.whatsapp_reads[key] = iso(parse(chat["date"]))
         messages = [m for m in found.get("messages") or [] if parse(m.get("date"))]
         previous = run.previous.get(key, {})
         incoming = [m for m in messages if not m.get("from_me")]
@@ -794,16 +807,17 @@ def collect_whatsapp(run: Run) -> None:
             update["state"] = "replied"
             update["resolution"] = f"Eli replied on WhatsApp {eastern(replies[0])}"
         run.updates.append(update)
-    # The chat list is the re-read of every other open chat: no message since means nothing changed.
-    for key, item in known.items():
+    # The chat list re-reads every other open chat: a last message no newer than what was read means
+    # nothing changed. One left for the next run by the cap stays as last read.
+    for key in known:
         chat = by_key.get(key)
-        if key in done:
+        if key in run.whatsapp_reads or key in pending:
             continue
         if not chat:
             run.updates.append({"key": key, "state": "gone", "resolution": "no longer on this Mac's WhatsApp"})
         elif chat.get("archived"):
             run.updates.append({"key": key, "state": "gone", "resolution": "archived in WhatsApp"})
-        elif (parse(chat.get("date")) or floor) <= floor:
+        else:
             run.updates.append({"key": key, "facts": {"checked": iso(run.now)}})
 
 
@@ -1182,6 +1196,10 @@ def main() -> int:
         ledger["deployments_read"] = {**ledger.get("deployments_read", {}), **run.deploy_reads}
         backlog = {**ledger.get("deployment_backlog", {}), **run.deploy_backlogs}
         ledger["deployment_backlog"] = {repo: b for repo, b in backlog.items() if b}
+    if run.whatsapp and run.sources["whatsapp"]["state"] in ("ok", "incomplete"):
+        # Only chats still inside any later lookback need their cursor.
+        reads = {**ledger.get("whatsapp_read", {}), **run.whatsapp_reads}
+        ledger["whatsapp_read"] = {k: d for k, d in sorted(reads.items()) if (parse(d) or now) > now - FIRST_WINDOW}
 
     digest = out / f"{now.astimezone(EASTERN).date().isoformat()}.md"
     covers_from = iso(run.since)
