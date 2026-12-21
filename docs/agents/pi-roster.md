@@ -12,7 +12,7 @@ pi-roster --timeout 5     # seconds to wait for each hc reply (default 10)
 ```
 
 - It exits 1, with `pi-roster: <reason>` on stderr, only when this machine's core fails to answer, or `hc` is missing. Unreachable machines and unreadable layouts are reported in the output, and it still exits 0.
-- From Pi or Node, `execFile("pi-roster", [], { timeout: 30000 })` and parse stdout. From a scheduled job, run it the same way. Scheduled jobs run outside an hc terminal, so the roster reads hc only when a core's socket exists (`${XDG_STATE_HOME:-~/.local/state}/herdr-core/default/default.sock`). Without a core, it returns a `not_running` machine and no sessions, because asking hc would start a core.
+- From Pi or Node, `execFile("pi-roster", [], { timeout: 30000 })` and parse stdout. From a scheduled job, run it the same way. Scheduled jobs run outside an hc terminal, so the roster reads hc only when a core's socket exists (`${XDG_STATE_HOME:-~/.local/state}/herdr-core/default/default.sock`, or on Linux `$XDG_RUNTIME_DIR/herdr-core/default.sock`). Without a core, it returns a `not_running` machine and no sessions, because asking hc would start a core.
 - Cost: one `hc connect` making `server.status`, one `terminal.list` and one `doc.get herdr-app` per connected machine. It reads no transcript, session file or PR, and makes no per-terminal call, so it is cheap enough for every refresh tick.
 
 ## Output (version 1)

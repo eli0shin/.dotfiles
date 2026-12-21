@@ -120,6 +120,14 @@ class AgentStatusTests(unittest.TestCase):
         agents = self.signals(HC_TERMINAL_ID="", XDG_STATE_HOME=str(Path(self.root.name) / "state"))
         self.assertEqual([a["terminal"] for a in agents], ["t3", "t6", "t7"])
 
+    def test_a_running_core_in_the_linux_runtime_dir_is_read(self):
+        runtime = Path(self.root.name) / "run"
+        socket = runtime / "herdr-core/default.sock"
+        socket.parent.mkdir(parents=True)
+        socket.touch()
+        agents = self.signals(HC_TERMINAL_ID="", XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual([a["terminal"] for a in agents], ["t3", "t6", "t7"])
+
     def test_watch_state_comes_from_the_sessions_state_file(self):
         pr = {"repo": "o/r", "number": 7, "url": "https://github.com/o/r/pull/7"}
         stale = {"watchedPrs": [{"pr": {**pr, "number": 1, "url": "https://github.com/o/r/pull/1"}}]}
