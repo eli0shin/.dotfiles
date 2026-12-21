@@ -12,6 +12,7 @@ complete -c dot -n "__fish_use_subcommand" -a "edit" -d "Open dotfiles in editor
 complete -c dot -n "__fish_use_subcommand" -a "package" -d "Manage packages"
 complete -c dot -n "__fish_use_subcommand" -a "merge" -d "Merge config files (*.base.json, *.base.md)"
 complete -c dot -n "__fish_use_subcommand" -a "service" -d "Manage brew services"
+complete -c dot -n "__fish_use_subcommand" -a "launch-agent" -d "Manage user LaunchAgents"
 complete -c dot -n "__fish_use_subcommand" -a "pmset" -d "Manage power settings"
 complete -c dot -n "__fish_use_subcommand" -a "automount" -d "Manage macOS network automounts"
 complete -c dot -n "__fish_use_subcommand" -a "defaults" -d "Manage macOS defaults"
@@ -42,6 +43,11 @@ complete -c dot -n "__fish_seen_subcommand_from package" -l npm -d "Target npm (
 # service subcommands
 complete -c dot -n "__fish_seen_subcommand_from service" -a "start" -d "Start services from services.json"
 complete -c dot -n "__fish_seen_subcommand_from service" -a "list" -d "List configured and running services"
+
+# launch-agent subcommands
+complete -c dot -n "__fish_seen_subcommand_from launch-agent" -a "install" -d "Install and load LaunchAgents"
+complete -c dot -n "__fish_seen_subcommand_from launch-agent" -a "unload" -d "Unload managed LaunchAgents"
+complete -c dot -n "__fish_seen_subcommand_from launch-agent" -a "list" -d "List configured LaunchAgents"
 
 # apply/show subcommands for settings commands
 complete -c dot -n "__fish_seen_subcommand_from pmset" -a "apply show" -d "apply or show"
