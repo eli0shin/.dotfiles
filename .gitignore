@@ -39,7 +39,6 @@ home/.pi/agent/mcp.json
 home/.config/opencode/opencode.json
 home/.config/opencode/otel.json
 home/.config/review/config.json
-home/.agents/skills/workbench-intel/config.json
 settings/automounts.json
 settings/defaults.json
 settings/keyboard.json
