@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
-import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, STANDING_LIMITS, writeAssignment } from "../chief-of-staff/assignments.ts";
+import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
 import { exchange, queueToSession, readChiefMailState, sessionMailDirectory, writeChiefMailState, type ExchangeRequest } from "../chief-of-staff/mail.ts";
 import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
@@ -241,9 +241,6 @@ test("an errand that prepares a form reports itself and stays pending until the 
     const started = await chief.call(ERRAND_TOOL, {
       title: "Laptop request form",
       task: "Fill in the synthetic equipment request form with the details in the task folder.",
-      expected: "The form filled in and saved as a draft, with a list of anything left blank.",
-      limits: ["Prepare the form, never submit it."],
-      authorized: ["Upload the scanned receipt to the draft."],
       destination: "the equipment portal's draft requests",
       hands_on: true,
       cwd: workFolder,
@@ -274,13 +271,14 @@ test("an errand that prepares a form reports itself and stays pending until the 
     const assignment = lastText(errand);
     assert.match(assignment, /^<chief-of-staff-message>\nNot a user message/);
     assert.match(assignment, /Assignment: a1/);
-    assert.match(assignment, /Prepare the form, never submit it\./);
-    for (const limit of STANDING_LIMITS) assert.ok(assignment.includes(limit), `standing limit carried: ${limit}`);
-    assert.match(assignment, /Hands-on review: .*the final step \(submit, send, merge, publish\) waits for the user's approval, even when it is listed as authorized/);
-    assert.match(assignment, /Authorized by the user for this work; go ahead with these without asking again:\n- Upload the scanned receipt to the draft\./);
+    // The assignment is the task, the user's words and where it lands: no limits, authorizations or promised result.
+    assert.doesNotMatch(assignment, /Limits|Authorized by the user|Expected result|Ask before/);
+    assert.match(assignment, /Hands-on review: .*the final step \(submit, send, merge, publish\) waits for the user's approval\./);
     assert.match(assignment, /> fill it in but don't submit until I look/);
     const sections = await errand.sections();
-    assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form[\s\S]*Prepare the form, never submit it\./);
+    assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form[\s\S]*Hands-on review: /);
+    assert.doesNotMatch(sections.chief_of_staff_assignment ?? "", /Limits:|ask the Chief|Ask before/);
+    assert.match(sections.chief_of_staff_assignment ?? "", /A decision that is the user's goes to the user/);
     await errand.tick();
     await chief.tick();
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
@@ -341,12 +339,12 @@ test("a closed target is refused before anything is recorded, and one that close
   try {
     await chief.start();
     await assert.rejects(chief.call(ASSIGN_TOOL, {
-      session: "gone-session", title: "Compare vendors", task: "Compare the two synthetic vendors.", expected: "A table.",
+      session: "gone-session", title: "Compare vendors", task: "Compare the two synthetic vendors.",
     }), /No live Pi session matches gone-session/);
     assert.deepEqual(await allAssignments(root), []);
 
     assert.match(await chief.call(ASSIGN_TOOL, {
-      session: "research-peer", title: "Compare vendors", task: "Compare the two synthetic vendors.", expected: "A table of price and support terms.",
+      session: "research-peer", title: "Compare vendors", task: "Compare the two synthetic vendors.",
     }), /^Recorded a1 and queued it for independent session machine-here\/research-peer/);
     // It closes before its Pi reads the assignment.
     listing.sessions = [];
@@ -374,7 +372,7 @@ test("a report that arrives after the assignment was recorded stopped reopens it
   const peer = peerSession("slow-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "slow-peer", title: "Draft summary", task: "Summarize the synthetic notes.", expected: "A summary." });
+    await chief.call(ASSIGN_TOOL, { session: "slow-peer", title: "Draft summary", task: "Summarize the synthetic notes." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -419,7 +417,7 @@ test("a late message about a resolved assignment is recorded and marked, and the
   const peer = peerSession("after-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "after-peer", title: "Check a number", task: "Check the synthetic total.", expected: "Yes or no." });
+    await chief.call(ASSIGN_TOOL, { session: "after-peer", title: "Check a number", task: "Check the synthetic total." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -445,9 +443,9 @@ test("routing more work to an owner reuses its link, and each assignment is trac
   const peer = peerSession("helper-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "helper-peer", title: "First task", task: "Do the first synthetic thing.", expected: "Done." });
+    await chief.call(ASSIGN_TOOL, { session: "helper-peer", title: "First task", task: "Do the first synthetic thing." });
     const linkId = (await readChiefMailState(root)).links[`${HERE}/helper-peer`]!.linkId;
-    const second = await chief.call(ASSIGN_TOOL, { session: "machine-here/t4", title: "Second task", task: "Do the second synthetic thing.", expected: "Done too." });
+    const second = await chief.call(ASSIGN_TOOL, { session: "machine-here/t4", title: "Second task", task: "Do the second synthetic thing." });
     assert.match(second, /^Recorded a2 .* It also owns a1 \("First task", dispatched\); each is tracked on its own\./);
     assert.equal((await readChiefMailState(root)).links[`${HERE}/helper-peer`]!.linkId, linkId, "the same link");
 
@@ -494,7 +492,7 @@ test("an errand that stops without a report is found by the next Chief, and resu
   const workFolder = mkdtempSync(join(tempRoot, "stopped-folder-"));
   const first = chiefSession("chief-one", root, { roster, launcher, newSessionId: () => "errand-crash" });
   await first.start();
-  await first.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", expected: "A list.", cwd: workFolder });
+  await first.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", cwd: workFolder });
   listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-crash" }));
   const errand = peerSession("errand-crash", root);
   await first.tick();
@@ -550,13 +548,13 @@ test("a launch that fails leaves the assignment failed, and a run that errors is
   const chief = chiefSession("chief-fail", root, { roster, launcher: failing.launcher, newSessionId: () => "errand-fail" });
   try {
     await chief.start();
-    await assert.rejects(chief.call(ERRAND_TOOL, { title: "Will not start", task: "Anything.", expected: "Nothing." }),
+    await assert.rejects(chief.call(ERRAND_TOOL, { title: "Will not start", task: "Anything." }),
       /Recorded a1, but its session did not start: hc reports the core is not running\. resume_assignment tries again/);
     assert.equal((await readAssignment(root, "a1"))?.status, "failed");
 
     listing.sessions.push(rosterSession({ terminal: "t5", sessionId: "error-peer" }));
     const peer = peerSession("error-peer", root);
-    await chief.call(ASSIGN_TOOL, { session: "error-peer", title: "Flaky run", task: "Try the synthetic step.", expected: "Its output." });
+    await chief.call(ASSIGN_TOOL, { session: "error-peer", title: "Flaky run", task: "Try the synthetic step." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -585,14 +583,18 @@ test("a map starts one orchestrator, which receives it only once it is an orches
   try {
     await chief.start();
     const started = await chief.call(ORCHESTRATOR_TOOL, {
-      map: "042-synthetic-map", cwd: repo, expected: "The map's tickets landed on main.",
+      map: "042-synthetic-map", cwd: repo,
       quotes: [{ text: "go ahead and run that map", source: "Workbench conversation, Dec 18" }],
     });
     assert.match(started, /Recorded and started orchestrator a1 for map 042-synthetic-map/);
     assert.equal(launches[0]!.command, "/orchestrate");
     assert.match(launches[0]!.space, /· 042-synthetic-map$/);
-    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "042-synthetic-map", cwd: repo, expected: "Again." }),
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "042-synthetic-map", cwd: repo }),
       /a1 .* already carries map 042-synthetic-map .* Route to that owner/);
+    assert.equal(launches.length, 1);
+    // A new effort has no map: the user's request is the assignment, and the orchestrator writes the map.
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { cwd: repo, title: "Synthetic effort" }), /Say what the effort is/);
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { cwd: repo, task: "Make the synthetic switch reversible." }), /short title/);
     assert.equal(launches.length, 1);
 
     listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "orch-new", cwd: repo }));
@@ -638,7 +640,7 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
   try {
     await chief.start();
     await chief.call(LINK_TOOL, { session: "linked-only" });
-    await chief.call(ASSIGN_TOOL, { session: "orch-managed", title: "Run the synthetic map", task: "Run map 042-synthetic-map.", expected: "Its tickets landed.", map: "042-synthetic-map" });
+    await chief.call(ASSIGN_TOOL, { session: "orch-managed", title: "Run the synthetic map", task: "Run map 042-synthetic-map.", map: "042-synthetic-map" });
     await chief.tick();
     await linked.start();
     await orchestrator.start();
@@ -708,7 +710,7 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
   const blocks = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<(session-message|assignment-notice)>[\s\S]*?<\/\1>/g) ?? []);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "promo-peer", title: "Synthetic effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.call(ASSIGN_TOOL, { session: "promo-peer", title: "Synthetic effort", task: "Look into the synthetic effort." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -786,7 +788,7 @@ async function changeRoleThenExit(name: string, change: (sessionId: string) => v
   const peer = peerSession(sessionId, root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: sessionId, title: "Quick effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.call(ASSIGN_TOOL, { session: sessionId, title: "Quick effort", task: "Look into the synthetic effort." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -842,7 +844,7 @@ test("an assigned session that stops orchestrating reports its runs again", asyn
   };
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "demo-peer", title: "Synthetic check", task: "Check the synthetic effort.", expected: "What it needs." });
+    await chief.call(ASSIGN_TOOL, { session: "demo-peer", title: "Synthetic check", task: "Check the synthetic effort." });
     await peer.start();
     await deliver();
     await peer.run("Orchestrating it.");
@@ -857,7 +859,7 @@ test("an assigned session that stops orchestrating reports its runs again", asyn
     await deliver();
     assert.equal((await readAssignment(root, "a1"))?.reports, true, "the roster showed it an ordinary session again");
     await peer.tick();
-    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Reporting: the reply that ends a turn the Chief's messages started reaches the Chief on its own/);
+    assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Reporting: the reply that ends each of your turns reaches the Chief on its own/);
     await peer.run("It needs a map.");
     await chief.tick();
     assert.equal(reports(), 1);
@@ -888,7 +890,7 @@ test("after compaction the Chief gets its open assignments back", async () => {
   const chief = chiefSession("chief-compact", root, { roster });
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "compact-peer", title: "Keep me", task: "A synthetic task.", expected: "A synthetic result." });
+    await chief.call(ASSIGN_TOOL, { session: "compact-peer", title: "Keep me", task: "A synthetic task." });
     await chief.emit("session_compact", {});
     const hidden = chief.sent.find((item) => item.message.customType === "chief-mail-open");
     assert.match(hidden?.message.content ?? "", /### Open assignments[\s\S]*a1 · routed to a session · "Keep me" · dispatched/);
@@ -936,7 +938,7 @@ test("a session's own reports are its Pi's alone, and an old Chief's exchange le
   const root = machineRoot("exchange");
   const directory = sessionMailDirectory(root, "plain-peer");
   mkdirSync(directory, { recursive: true });
-  writeFileSync(join(directory, "assignments.json"), JSON.stringify({ version: 1, assignments: [{ id: "a1", kind: "session", title: "t", expected: "e", limits: [], handsOn: false, reports: true }] }));
+  writeFileSync(join(directory, "assignments.json"), JSON.stringify({ version: 1, assignments: [{ id: "a1", kind: "session", title: "t", limits: [], handsOn: false, reports: true }] }));
   // A Chief from before assignments sends no list: what is there stays.
   await exchange(root, { version: 1, links: [{ sessionId: "plain-peer", linkId: "link-1", state: "linked", since: 1 }], deliver: [], awaiting: [], acknowledge: [], receipts: [] });
   assert.equal(JSON.parse(readFileSync(join(directory, "assignments.json"), "utf8")).assignments.length, 1);
@@ -950,23 +952,17 @@ test("a session's own reports are its Pi's alone, and an old Chief's exchange le
 test("pi-mail assignments prints every assignment, open ones first, for agent status", async () => {
   const root = machineRoot("cli");
   const owner = { key: `${HERE}/cli-peer`, machineId: HERE, sessionId: "cli-peer", local: true };
-  const first = await createAssignment(root, { kind: "session", title: "Old", task: "t", expected: "e", owner, reports: true, launched: false });
+  const first = await createAssignment(root, { kind: "session", title: "Old", task: "t", owner, reports: true, launched: false });
   resolveAssignment(first, "done", "Accepted.");
   await writeAssignment(root, first);
-  await createAssignment(root, { kind: "errand", title: "New", task: "t", expected: "e", owner, reports: true, launched: true });
+  await createAssignment(root, { kind: "errand", title: "New", task: "t", owner, reports: true, launched: true });
   const cli = resolve(import.meta.dirname, "../chief-of-staff/mail-cli.ts");
   const result = spawnSync(process.execPath, [cli, "assignments"], { env: { ...process.env, PI_CHIEF_OF_STAFF_STATE_DIR: root }, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).map((item: any) => [item.id, item.status]), [["a2", "prepared"], ["a1", "done"]]);
 });
 
-test("standing limits keep the user's specific authority and never ask twice for what the user authorized", () => {
-  assert.match(STANDING_LIMITS.join("\n"), /only with the user's specific authority for that message/);
-  assert.match(STANDING_LIMITS.join("\n"), /unless the user authorized that specific step/);
-  assert.doesNotMatch(STANDING_LIMITS.join("\n"), /^Never /m);
-});
-
-test("turns the user starts by typing in an assigned session stay theirs, and a run of failures is reported once", async () => {
+test("every stop of an assigned session is reported, whoever started the run, and a run of failures is reported once", async () => {
   const root = machineRoot("quiet");
   const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "chat-peer" })]);
   const chief = chiefSession("chief-quiet", root, { roster });
@@ -974,13 +970,13 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
   const reports = () => chief.sent.reduce((count, item) => count + ((item.message.content as string).match(/Report: automatic/g)?.length ?? 0), 0);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "chat-peer", title: "Side check", task: "Check the synthetic config.", expected: "Yes or no." });
+    await chief.call(ASSIGN_TOOL, { session: "chat-peer", title: "Side check", task: "Check the synthetic config." });
     await chief.tick();
     await peer.start();
     await peer.tick();
     await chief.tick();
 
-    // The user chats in that session about something else: not a report, even if the run fails.
+    // A stop is a stop: a run the user typed is reported like any other, as a worker's is to its orchestrator.
     const typed = (text: string) => peer.branch.push({ type: "message", id: `u-${text}`, message: { role: "user", content: [{ type: "text", text }] } });
     await peer.emit("agent_start");
     typed("unrelated: what's the weather API called?");
@@ -991,29 +987,29 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
     peer.branch.push({ type: "message", id: "a-typed-err", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" } });
     await peer.emit("agent_settled", { aborted: false });
     await chief.tick();
-    assert.equal(reports(), 0);
-    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+    assert.equal(reports(), 2);
+    assert.match(chief.sent.map((item) => item.message.content).join("\n"), /It's the synthetic forecast API\./);
+    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
 
-    // In a run the user typed, the model can still report on purpose.
+    // A deliberate message arrives as itself, beside the run's own stop.
     await peer.emit("agent_start");
     typed("tell the chief the config is fine");
     await peer.call(PEER_TOOL, { message: "The synthetic config is fine.", assignment: "a1" });
     peer.branch.push({ type: "message", id: "a-told", message: { role: "assistant", content: [{ type: "text", text: "Told the Chief." }], stopReason: "stop" } });
     await peer.emit("agent_settled", { aborted: false });
     await chief.tick();
-    assert.equal(reports(), 0, "a deliberate message, not an automatic report");
-    assert.match(lastText(chief), /Assignment: a1 · routed to a session · "Side check" · now reported[\s\S]*The synthetic config is fine\./);
-    assert.doesNotMatch(lastText(chief), /Told the Chief\./);
+    assert.equal(reports(), 3);
+    assert.match(chief.sent.map((item) => item.message.content).join("\n"), /Assignment: a1 · routed to a session · "Side check" · now reported[\s\S]*The synthetic config is fine\./);
 
-    // A harness-started run reports; repeated failures report once until a run works.
+    // Repeated failures report once until a run works.
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
     await chief.tick();
-    assert.equal(reports(), 1);
+    assert.equal(reports(), 4);
     await peer.run("Config checks out.");
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529 again" });
     await chief.tick();
-    assert.equal(reports(), 3);
+    assert.equal(reports(), 6);
     assert.match(lastText(chief), /provider returned 529 again/);
   } finally {
     await chief.shutdown();
@@ -1026,7 +1022,7 @@ test("turns the user starts by typing in an assigned session stay theirs, and a 
 test("a run that ends after asking for help stays waiting on the answer, and a late receipt leaves a result standing", async () => {
   const root = machineRoot("help-settle");
   const owner = { key: `${HERE}/form-peer`, machineId: HERE, sessionId: "form-peer", local: true };
-  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", owner, handsOn: true, reports: true, launched: true });
   const base = { version: 1 as const, linkId: "l", from: "session" as const, quotes: [], createdAt: 1, direction: "from-session" as const, peer: owner.key, assignment: assignment.id };
   const sentId = `${"1".padStart(20, "0")}-${"a".repeat(32)}`;
   assignment.messages.push(sentId);
@@ -1037,7 +1033,7 @@ test("a run that ends after asking for help stays waiting on the answer, and a l
   assert.equal(assignment.events.at(-1)?.kind, "report");
 
   // The result comes back before the receipt for the assignment does.
-  const other = await createAssignment(root, { kind: "errand", title: "Form 2", task: "t", expected: "e", owner, handsOn: true, reports: true, launched: true });
+  const other = await createAssignment(root, { kind: "errand", title: "Form 2", task: "t", owner, handsOn: true, reports: true, launched: true });
   other.messages.push(sentId);
   other.pending.push(sentId);
   applyOwnerMessage(other, { ...base, assignment: other.id, id: `${"3".padStart(20, "0")}-${"d".repeat(32)}`, text: "Filled in; not submitted.", expectsReply: false, report: "settled" });
@@ -1060,7 +1056,7 @@ test("an errand that asks for help mid-run and ends its turn is shown waiting on
   const peer = peerSession("asking-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form.", expected: "A draft.", hands_on: true });
+    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form.", hands_on: true });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -1099,22 +1095,22 @@ test("an assignment whose message would not fit, or has a bad quote, is refused 
     await chief.start();
     // Each field is within its own limit; rendered together they are not.
     await assert.rejects(chief.call(ORCHESTRATOR_TOOL, {
-      map: "077-synthetic-map", cwd: repo, task: "x".repeat(12_000), expected: "y".repeat(4_000),
+      map: "077-synthetic-map", cwd: repo, task: "x".repeat(12_000), destination: "y".repeat(4_000),
     }), /The message is \d+ characters; the limit is 16000/);
     await nothingWritten();
     await assert.rejects(chief.call(ERRAND_TOOL, {
-      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      title: "Quoted", task: "A synthetic task.",
       quotes: [{ text: "go ahead", source: "   " }],
     }), /Each quoted decision needs its words and its source/);
     await nothingWritten();
-    await assert.rejects(chief.call(ASSIGN_TOOL, { session: "nobody", title: "t", task: "t", expected: "e" }), /No live Pi session/);
+    await assert.rejects(chief.call(ASSIGN_TOOL, { session: "nobody", title: "t", task: "t" }), /No live Pi session/);
     await nothingWritten();
 
     // The corrected retries: the map is not held by a phantom, and ids start at a1.
-    assert.match(await chief.call(ORCHESTRATOR_TOOL, { map: "077-synthetic-map", cwd: repo, task: "Run it.", expected: "Landed." }),
+    assert.match(await chief.call(ORCHESTRATOR_TOOL, { map: "077-synthetic-map", cwd: repo, task: "Run it." }),
       /Recorded and started orchestrator a1 for map 077-synthetic-map/);
     assert.match(await chief.call(ERRAND_TOOL, {
-      title: "Quoted", task: "A synthetic task.", expected: "A result.",
+      title: "Quoted", task: "A synthetic task.",
       quotes: [{ text: "go ahead", source: "Workbench conversation, Dec 18" }],
     }), /Recorded and started errand a2/);
     assert.deepEqual((await openAssignments(root)).map((item) => [item.id, item.task.length > 0]), [["a1", true], ["a2", true]]);
@@ -1139,7 +1135,7 @@ test("an orchestrator whose launch failed is resumed as an orchestrator and rece
   const chief = chiefSession("chief-orch-resume", root, { roster, launcher, newSessionId: () => "orch-resumed" });
   try {
     await chief.start();
-    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "088-synthetic-map", cwd: repo, expected: "Landed." }), /did not start: hc run failed/);
+    await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "088-synthetic-map", cwd: repo }), /did not start: hc run failed/);
     assert.equal((await readAssignment(root, "a1"))?.status, "failed");
 
     fail = false;
@@ -1187,8 +1183,8 @@ test("the user takes one assignment over in its session: the Chief's mail about 
   const peer = peerSession("form-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Equipment form", task: "Fill in the synthetic equipment form.", expected: "A saved draft." });
-    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Travel form", task: "Fill in the synthetic travel form.", expected: "A saved draft." });
+    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Equipment form", task: "Fill in the synthetic equipment form." });
+    await chief.call(ASSIGN_TOOL, { session: "form-peer", title: "Travel form", task: "Fill in the synthetic travel form." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -1262,7 +1258,7 @@ test("the user takes an assignment over and hands it back in the Chief's convers
   const peer = peerSession("draft-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "draft-peer", title: "Release notes", task: "Draft synthetic release notes.", expected: "A draft." });
+    await chief.call(ASSIGN_TOOL, { session: "draft-peer", title: "Release notes", task: "Draft synthetic release notes." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -1331,8 +1327,8 @@ test("a handoff still owed on one assignment never takes a report about another"
   const peer = peerSession("two-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Budget sheet", task: "Fill in the synthetic budget sheet.", expected: "A draft." });
-    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Vendor list", task: "List the synthetic vendors.", expected: "A list." });
+    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Budget sheet", task: "Fill in the synthetic budget sheet." });
+    await chief.call(ASSIGN_TOOL, { session: "two-peer", title: "Vendor list", task: "List the synthetic vendors." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -1375,16 +1371,16 @@ test("assignments record the evidence they act on, and each dispatch names the o
   try {
     await chief.start();
     const evidence = ["meeting:2026-12-18-synthetic@r1#C1"];
-    const first = await chief.call(ERRAND_TOOL, { title: "Prep the outline", task: "Draft the synthetic outline.", expected: "An outline.", evidence });
+    const first = await chief.call(ERRAND_TOOL, { title: "Prep the outline", task: "Draft the synthetic outline.", evidence });
     assert.match(first, /Recorded and started errand a1/);
     assert.doesNotMatch(first, /Other assignments on the same evidence/);
     assert.deepEqual((await readAssignment(root, "a1"))?.evidence, ["meeting:2026-12-18-synthetic@r1#c1"]);
     // The Chief chose to dispatch again: it goes through, with the earlier one in view.
-    const second = await chief.call(ERRAND_TOOL, { title: "Prep it again", task: "Draft it.", expected: "An outline.", evidence: [" Meeting:2026-12-18-synthetic@R1#c1 "] });
+    const second = await chief.call(ERRAND_TOOL, { title: "Prep it again", task: "Draft it.", evidence: [" Meeting:2026-12-18-synthetic@R1#c1 "] });
     assert.match(second, /Recorded and started errand a2/);
     assert.match(second, /Other assignments on the same evidence: a1 \("Prep the outline", dispatched\) on meeting:2026-12-18-synthetic@r1#c1\./);
     await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "Outline accepted." });
-    assert.match(await chief.call(ERRAND_TOOL, { title: "Again", task: "Draft it.", expected: "An outline.", evidence }),
+    assert.match(await chief.call(ERRAND_TOOL, { title: "Again", task: "Draft it.", evidence }),
       /errand a3.*Other assignments on the same evidence: a2 \("Prep it again", dispatched\) on [^;]+; a1 \("Prep the outline", done: Outline accepted\.\)/s);
     assert.match(await chief.call(ASSIGNMENTS_TOOL), /evidence: meeting:2026-12-18-synthetic@r1#c1/);
     assert.equal(launches.length, 3);
@@ -1405,8 +1401,8 @@ test("an errand follows the talk-to-the-user contract: a turn it yields reaches 
   const reports = () => chief.sent.filter((item) => /Report: automatic/.test(item.message.content));
   try {
     await chief.start();
-    await chief.call(ERRAND_TOOL, { title: "Rename the photos", task: "Rename the synthetic photos by date.", expected: "The photos renamed, with a count." });
-    await chief.call(ASSIGN_TOOL, { session: "routed-quiet", title: "Tidy the notes", task: "Tidy the synthetic notes.", expected: "Tidied." });
+    await chief.call(ERRAND_TOOL, { title: "Rename the photos", task: "Rename the synthetic photos by date." });
+    await chief.call(ASSIGN_TOOL, { session: "routed-quiet", title: "Tidy the notes", task: "Tidy the synthetic notes." });
     listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-quiet", title: "Rename the photos" }));
     await chief.tick();
     await errand.start();
@@ -1492,7 +1488,7 @@ test("a question an errand on another machine asks the user in a run it yields s
   }
   try {
     await chief.start();
-    await chief.call(ERRAND_TOOL, { title: "Book the venue", task: "Book a synthetic venue.", expected: "The booking, or what blocks it.", machine: "devbox" });
+    await chief.call(ERRAND_TOOL, { title: "Book the venue", task: "Book a synthetic venue.", machine: "devbox" });
     assert.equal(launches[0]!.machine.id, AWAY);
     listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-ask", machine: { name: "devbox", id: AWAY, local: false } }));
     await chief.tick();

@@ -750,8 +750,9 @@ test("the takeover reads only as much dialogue as the configured budget", async 
 
 // --- Compaction -------------------------------------------------------------------------
 
-function compactionEvent() {
+function compactionEvent(session?: { getBranch(): any[] }) {
   return {
+    branchEntries: session?.getBranch() ?? [],
     preparation: {
       messagesToSummarize: [
         { role: "user", content: "Decide the digest cadence later; first the garden radio.", timestamp: Date.parse("2026-01-02T10:00:00Z") },
@@ -783,7 +784,7 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   await pi.call(BECOME_TOOL);
   await pi.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Digest" }, { op: "add_thread", title: "Garden" }] });
 
-  const result: any = await pi.beforeCompact(compactionEvent());
+  const result: any = await pi.beforeCompact(compactionEvent(session));
   assert.match(request, /<working-map [^>]*>\n\n## t1 · Digest · active[\s\S]*## t2 · Garden · active/);
   assert.match(request, /## Not yet on the map\n/);
   assert.match(request, /One entry for every thread the conversation discussed, not just the latest/);
@@ -794,7 +795,9 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   assert.match(request, /<session-message> block is mail from a session linked to the Chief[^\n]*stays attributed to that session and its source/);
   assert.match(request, /<date>2026-01-02<\/date>/);
   const summary: string = result.compaction.summary;
-  assert.match(summary, /^## Not yet on the map\n\(none\)\n\n## Working map\n/);
+  // The conversation itself follows the checkpoint word for word, without tool calls or results.
+  assert.match(summary, /^## Not yet on the map\n\(none\)\n\n<recent-conversation>\n[^\n]*word for word[^\n]*\n\n\[User · [^\]]+\]\nChief\?\n<\/recent-conversation>\n\n## Working map\n/);
+  assert.doesNotMatch(summary.split("## Working map")[0]!, /update_working_map|toolResult/);
   assert.match(summary, /## t1 · Digest · active[\s\S]*## t2 · Garden · active/);
   assert.match(summary, new RegExp(`## Transcript\\nThe full conversation stays in \`${session.getSessionFile()!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\``));
   assert.equal(result.compaction.firstKeptEntryId, "kept");

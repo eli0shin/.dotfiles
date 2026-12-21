@@ -19,7 +19,7 @@ Only the process holding the Chief role reads or writes this. Every minute (`TIC
 | `workbench-intel status --json` collectors | `collector:<name>` | its `state`, and for `partial` the gap sources; a running collector keeps its last |
 | the same, `latest_change`, for every collector but the agent inventory (`agent-status`, read, not announced) and `meetings` (announced per file, next row) | `material:<name>` | the change's commit; the line is its summary and artifact paths, such as a dated FFS report or the day's daily-evidence file |
 | `meetings/ledger.json` | `meeting:<recording>` | revision and state; the line names the meeting and its evidence file, or why it has none |
-| `readQuestionHistory` on this machine | `question:<store>/<id>` | its state |
+| `readQuestionHistory` on this machine, leaving out the Chief's own store | `question:<store>/<id>` | its state |
 
 A version is the evidence, never a polling time: a run that only moved `covers_through` is no change, and `checkedAt` (when the sources were last read) is kept apart from the journal. No content of an artifact is copied: a meeting's items, the day's events and the triage's sessions stay in their files.
 

@@ -1,8 +1,8 @@
 // What reaches the Chief of Staff from the background collectors (map 002,
 // D8, D9). Only the process holding the Chief role does any of this; every
 // other session is untouched.
-//   - Every minute it reads the collectors' artifacts and the question
-//     history (intel.ts) and records what changed. Every change goes to the
+//   - Every minute it reads the collectors' artifacts and the other
+//     sessions' question history (intel.ts) and records what changed. Every change goes to the
 //     Chief as an <intel-notice> as soon as a round finds it, the way Chief
 //     mail does: steered into a running turn, or starting one when idle.
 //     Nothing ranks, filters or holds a change; what it means, what to do
@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { coordinationRoot, readQuestionHistory } from "../questions/store.ts";
+import { coordinationRoot, readQuestionHistory, sessionStore } from "../questions/store.ts";
 import { openAssignments } from "./assignments.ts";
 import {
   NOTICE_MARKER,
@@ -168,7 +168,12 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
       lastError = message(error);
       return undefined;
     }
-    applyRound(state, await gatherFacts(await sources(), state.facts), now());
+    // The Chief's own questions and their answers are already in its
+    // conversation; other sessions' reach it as evidence.
+    const read = await sources();
+    const own = sessionId ? sessionStore(sessionId) : undefined;
+    const others = own && Array.isArray(read.questions) ? { ...read, questions: read.questions.filter((question) => question.store !== own) } : read;
+    applyRound(state, await gatherFacts(others, state.facts), now());
     const transcript = await inTranscript(ctx);
     if (transcript.onDisk) confirmNotices(state, transcript.ids, now());
     lastError = undefined;

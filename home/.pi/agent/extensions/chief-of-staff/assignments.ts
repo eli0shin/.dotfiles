@@ -1,5 +1,5 @@
 // The Chief of Staff's assignments: work it handed to a session, with what
-// was asked, its limits, who owns it and what result was promised. They are
+// was asked and who owns it. They are
 // written before anything is sent or started, and they belong to the role,
 // not a Pi session, so a replacement Chief carries on with them:
 //   <chief root>/assignments/open/<id>.json    every assignment not resolved
@@ -34,15 +34,6 @@ export type AssignmentStatus = OpenStatus | (typeof CLOSED_STATUSES)[number];
 // ended with, a run that ended in an error, and its Pi exiting.
 export const REPORT_KINDS = ["settled", "failed", "stopped"] as const;
 export type ReportKind = (typeof REPORT_KINDS)[number];
-
-// Every assignment carries these, whoever writes it and whatever it says.
-// The user's own authorizations, listed with the assignment, go ahead
-// without a second approval; a hands-on review still waits for the user.
-export const STANDING_LIMITS = [
-  "No load or stress tests on the user's machine, including forcing CPU saturation to reproduce a flake.",
-  "Write to anyone as the user (Slack, email or any other message) only with the user's specific authority for that message.",
-  "Ask before an irreversible step, anything that reaches other people, or new work, unless the user authorized that specific step.",
-];
 
 export type AssignmentOwner = {
   // <machine core id>/<Pi session id>, the mail link's key.
@@ -88,10 +79,6 @@ export type Assignment = {
   kind: AssignmentKind;
   title: string;
   task: string;
-  limits: string[];
-  // Specific actions the user authorized for this work, in their words.
-  authorized: string[];
-  expected: string;
   destination?: string;
   handsOn: boolean;
   // Who directs it now, when the user has ever taken it over (direction.ts).
@@ -127,9 +114,6 @@ export type AssignmentBrief = {
   id: string;
   kind: AssignmentKind;
   title: string;
-  expected: string;
-  limits: string[];
-  authorized?: string[];
   destination?: string;
   handsOn: boolean;
   reports: boolean;
@@ -141,7 +125,7 @@ const MAX_EVENTS = 200;
 const MAX_TITLE = 200;
 const MAX_FIELD = 4_000;
 const MAX_TASK = 12_000;
-const MAX_LIMITS = 12;
+const MAX_EVIDENCE = 12;
 const ASSIGNMENT_ID = /^a[1-9]\d{0,8}$/;
 
 export function isAssignmentId(value: unknown): value is string {
@@ -177,9 +161,7 @@ function isMissing(error: unknown): boolean {
 export function isAssignmentBrief(value: unknown): value is AssignmentBrief {
   return isObject(value) && isAssignmentId(value.id) &&
     (ASSIGNMENT_KINDS as readonly unknown[]).includes(value.kind) &&
-    typeof value.title === "string" && typeof value.expected === "string" &&
-    Array.isArray(value.limits) && value.limits.every((limit) => typeof limit === "string") &&
-    (value.authorized === undefined || (Array.isArray(value.authorized) && value.authorized.every((item) => typeof item === "string"))) &&
+    typeof value.title === "string" &&
     (value.destination === undefined || typeof value.destination === "string") &&
     typeof value.handsOn === "boolean" && typeof value.reports === "boolean" &&
     (value.direction === undefined || isAssignmentDirection(value.direction));
@@ -249,9 +231,6 @@ export type AssignmentDraft = {
   kind: AssignmentKind;
   title: string;
   task: string;
-  expected: string;
-  limits?: string[];
-  authorized?: string[];
   destination?: string;
   handsOn?: boolean;
   quotes?: Quote[];
@@ -267,19 +246,13 @@ export type AssignmentDraft = {
 export function checkDraft(draft: AssignmentDraft): AssignmentDraft {
   const title = clean(draft.title, MAX_TITLE, "title");
   const task = clean(draft.task, MAX_TASK, "task");
-  const expected = clean(draft.expected, MAX_FIELD, "expected result");
   if (!title) throw new Error("The assignment needs a short title");
   if (!task) throw new Error("The assignment needs its task: what the session is to do");
-  if (!expected) throw new Error("The assignment needs its expected result: what comes back, and in what form");
-  const limits = (draft.limits ?? []).map((limit) => clean(limit, MAX_FIELD, "limit")).filter(Boolean);
-  if (limits.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} limits fit in one assignment`);
-  const authorized = (draft.authorized ?? []).map((item) => clean(item, MAX_FIELD, "authorization")).filter(Boolean);
-  if (authorized.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} authorizations fit in one assignment`);
   const destination = clean(draft.destination, MAX_FIELD, "destination") || undefined;
   const map = clean(draft.map, MAX_TITLE, "map") || undefined;
   const evidence = [...new Set((draft.evidence ?? []).map((key) => evidenceKey(clean(key, MAX_TITLE, "evidence key"))).filter(Boolean))];
-  if (evidence.length > MAX_LIMITS) throw new Error(`At most ${MAX_LIMITS} evidence keys fit in one assignment`);
-  return { ...draft, title, task, expected, limits, authorized, destination, map, evidence };
+  if (evidence.length > MAX_EVIDENCE) throw new Error(`At most ${MAX_EVIDENCE} evidence keys fit in one assignment`);
+  return { ...draft, title, task, destination, map, evidence };
 }
 
 // Writes a new assignment, prepared, with the next free id. check sees the
@@ -306,9 +279,6 @@ export async function createAssignment(
       kind: draft.kind,
       title: draft.title,
       task: draft.task,
-      limits: draft.limits ?? [],
-      authorized: draft.authorized ?? [],
-      expected: draft.expected,
       ...(draft.destination ? { destination: draft.destination } : {}),
       handsOn: draft.handsOn ?? false,
       quotes: draft.quotes ?? [],
@@ -420,9 +390,6 @@ export function brief(assignment: Assignment): AssignmentBrief {
     id: assignment.id,
     kind: assignment.kind,
     title: assignment.title,
-    expected: assignment.expected,
-    limits: [...STANDING_LIMITS, ...assignment.limits],
-    ...((assignment.authorized ?? []).length > 0 ? { authorized: [...assignment.authorized] } : {}),
     ...(assignment.destination ? { destination: assignment.destination } : {}),
     handsOn: assignment.handsOn,
     reports: assignment.reports,
@@ -589,23 +556,21 @@ export function kindWords(kind: AssignmentKind): string {
   return kind === "errand" ? "errand" : kind === "orchestrator" ? "new orchestrator" : "routed to a session";
 }
 
-// Prepare-only work stays prepared, whatever else was authorized.
-export const HANDS_ON = "Hands-on review: the user reviews the result in person before it is final. Prepare it and stop there; the final step (submit, send, merge, publish) waits for the user's approval, even when it is listed as authorized.";
+// Prepare-only work stays prepared until the user has reviewed it.
+export const HANDS_ON = "Hands-on review: the user reviews the result in person before it is final. Prepare it and stop there; the final step (submit, send, merge, publish) waits for the user's approval.";
 
 // The message that hands the assignment to its owner.
 export function assignmentText(assignment: Assignment, peerTool: string): string {
-  const item = brief(assignment);
-  const lines = [`Assignment ${assignment.id}: ${assignment.title}`, "", assignment.task, "", `Expected result: ${assignment.expected}`];
-  if (assignment.map) lines.push(`Project map: ${assignment.map}`);
-  if (assignment.destination) lines.push(`Deliver it to: ${assignment.destination}`);
-  lines.push("", "Limits, for everything you do on this assignment and anything you hand on:", ...item.limits.map((limit) => `- ${limit}`));
-  if (item.authorized) {
-    lines.push("", "Authorized by the user for this work; go ahead with these without asking again:", ...item.authorized.map((action) => `- ${action}`));
-  }
+  const lines = [`Assignment ${assignment.id}: ${assignment.title}`, "", assignment.task];
+  const pointers = [
+    ...(assignment.map ? [`Project map: ${assignment.map}`] : []),
+    ...(assignment.destination ? [`Deliver it to: ${assignment.destination}`] : []),
+  ];
+  if (pointers.length > 0) lines.push("", ...pointers);
   if (assignment.handsOn) lines.push("", HANDS_ON);
   lines.push("", assignment.reports
-    ? `Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends a turn the Chief's messages started reaches the Chief of Staff on its own. When you need a decision first, ask with ${peerTool} and expects_reply.`
-    : `Reporting: send the Chief of Staff the result, a blocker or a decision you need with ${peerTool}. Your turns, their errors and your exit are not sent to it.`);
+    ? "Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends each of your turns reaches the Chief of Staff on its own."
+    : `Reporting: send the Chief of Staff the result or a blocker with ${peerTool}. Your turns, their errors and your exit are not sent to it.`);
   return lines.join("\n");
 }
 
@@ -616,11 +581,9 @@ export function describeAssignment(assignment: Assignment, options: { where?: st
     `  owner: ${assignment.owner.key}${assignment.owner.local ? " (this machine)" : ` (machine ${assignment.owner.machineName ?? assignment.owner.machineId})`}`,
   ];
   if (options.where) lines.push(`  where: ${options.where}`);
-  lines.push(`  expected: ${assignment.expected}`);
   if (assignment.destination) lines.push(`  destination: ${assignment.destination}`);
   if (assignment.map) lines.push(`  map: ${assignment.map}`);
   if ((assignment.evidence ?? []).length > 0) lines.push(`  evidence: ${assignment.evidence!.join(", ")}`);
-  if ((assignment.authorized ?? []).length > 0) lines.push(`  authorized: ${assignment.authorized.join("; ")}`);
   if (assignment.handsOn) lines.push("  hands-on review by the user before it is final");
   const direction = assignment.direction;
   if (direction?.director === "user") {

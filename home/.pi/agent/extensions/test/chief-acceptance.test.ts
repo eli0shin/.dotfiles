@@ -471,8 +471,6 @@ test("a day with the Chief: three threads, evidence while talking, a review read
     const started = await first.call(ERRAND_TOOL, {
       title: "Synthetic access form",
       task: "Fill in the synthetic access request form from the notes in the folder.",
-      expected: "The form saved as a draft, and what was left blank.",
-      limits: ["Never submit it."],
       destination: "the synthetic portal's drafts",
       hands_on: true,
       cwd: elsewhere,
@@ -486,7 +484,7 @@ test("a day with the Chief: three threads, evidence while talking, a review read
     await first.tick();
     await errand.start();
     assert.equal(errand.received.length, 1, "the errand gets its assignment as Chief mail");
-    assert.match(errand.received[0]!.content, /^<chief-of-staff-message>\nNot a user message[\s\S]*Assignment: a1[\s\S]*Never submit it\./);
+    assert.match(errand.received[0]!.content, /^<chief-of-staff-message>\nNot a user message[\s\S]*Assignment: a1[\s\S]*Hands-on review: /);
     assert.equal(errand.activeTools().includes(BECOME_TOOL), false, "a session outside the Workbench never takes the role");
 
     // D9: evidence and a session's message arrive while the user is talking;
@@ -664,7 +662,7 @@ test("a managed orchestrator's worker reports, PR events and ordinary turns neve
     assert.deepEqual(fromSessions(), []);
 
     // An ordinary session given work reports the run Chief mail started.
-    await chief.call(ASSIGN_TOOL, { session: ownerId, title: "Synthetic effort", task: "Look into the synthetic effort.", expected: "What it needs." });
+    await chief.call(ASSIGN_TOOL, { session: ownerId, title: "Synthetic effort", task: "Look into the synthetic effort." });
     await chief.tick();
     await owner.tick();
     await chief.tick();
@@ -830,8 +828,8 @@ test("a hands-on detour: the session's own label reaches pi-roster and the agent
     await chief.start();
     say(chiefSession, "user", "Be my chief of staff.");
     await chief.call(BECOME_TOOL);
-    await chief.call(ASSIGN_TOOL, { session: formsId, title: "Synthetic form", task: "Fill in the synthetic form.", expected: "A saved draft." });
-    await chief.call(ASSIGN_TOOL, { session: formsId, title: "Synthetic survey", task: "Answer the synthetic survey.", expected: "Saved answers." });
+    await chief.call(ASSIGN_TOOL, { session: formsId, title: "Synthetic form", task: "Fill in the synthetic form." });
+    await chief.call(ASSIGN_TOOL, { session: formsId, title: "Synthetic survey", task: "Answer the synthetic survey." });
     await chief.tick();
     await forms.start();
     await forms.tick();

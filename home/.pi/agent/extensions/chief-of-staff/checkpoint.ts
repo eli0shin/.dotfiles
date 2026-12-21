@@ -3,8 +3,14 @@
 // its working map already holds them. The checkpoint holds what the map does
 // not yet, for every thread discussed, and the current map follows it
 // verbatim, so compaction loses no thread to a summary of the latest one.
+// Pi's kept tail is the last keepRecentTokens of everything, and a tool
+// result stays with its call, so a Chief that has been reading evidence
+// keeps tool output and none of the conversation. The checkpoint therefore
+// also carries the last of the conversation itself, word for word: what the
+// user and the Chief said, without tool calls, results or harness input.
 import type { ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { datedConversation, transcriptPointer } from "../orchestrator.ts";
+import { DEFAULT_DIALOGUE_BUDGET_TOKENS, readRecentDialogue } from "../session-history/recent-dialogue.ts";
 import { readWorkingMap, renderWorkingMap, type WorkingMap } from "./working-map.ts";
 
 const SUMMARY_MAX_TOKENS = 16_384;
@@ -24,6 +30,7 @@ Who speaks:
 - A [Harness] <assignment-notice> block is the harness reporting on work the Chief handed out (its assignments): status, never a decision.
 - A <date> line gives the day of the user messages after it.
 - A <previous-dialogue> block, or a "Working memory" tool result, is a recovered record of earlier sessions, not something said in this one.
+- The recent conversation follows your checkpoint word for word, so don't quote it at length; say where each thread stands.
 
 Use exactly these sections, in this order. Write "(none)" under an empty section.
 
@@ -54,10 +61,45 @@ export function chiefSummaryRequest(
   focus: string | undefined,
 ): string {
   let request = `<conversation>\n${datedConversation(messages)}\n</conversation>\n\n${map}\n\n`;
-  if (previousSummary) request += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n${UPDATE_INSTRUCTIONS}\n\n`;
+  // The last checkpoint's verbatim conversation is read again from the session file, not summarized twice.
+  const previous = previousSummary?.replace(RECENT_CONVERSATION, "").trim();
+  if (previous) request += `<previous-summary>\n${previous}\n</previous-summary>\n\n${UPDATE_INSTRUCTIONS}\n\n`;
   request += CHIEF_SUMMARY_PROMPT;
   if (focus?.trim()) request += `\n\nAdditional focus from the user: ${focus.trim()}`;
   return request;
+}
+
+const RECENT_CONVERSATION = /\n*<recent-conversation>[\s\S]*<\/recent-conversation>/;
+
+// The last of the conversation being summarized, as it was said: the user's
+// and the Chief's own words up to where Pi's kept tail starts, within the
+// same token budget as that tail. Read from the session file, like a
+// successor's takeover. Empty when there is no file or nothing was said.
+export async function recentConversation(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<string> {
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  if (!sessionFile) return "";
+  const entries = event.branchEntries;
+  const kept = entries.findIndex((entry) => entry.id === event.preparation.firstKeptEntryId);
+  const until = kept > 0 ? entries[kept - 1]!.timestamp : undefined;
+  const budget = event.preparation.settings?.keepRecentTokens;
+  let dialogue;
+  try {
+    dialogue = await readRecentDialogue({
+      sessionFile,
+      ...(until ? { until } : {}),
+      budgetTokens: Number.isSafeInteger(budget) && budget > 0 ? budget : DEFAULT_DIALOGUE_BUDGET_TOKENS,
+    });
+  } catch {
+    return "";
+  }
+  if (dialogue.status !== "ok") return "";
+  const turns = dialogue.items.flatMap((item) => (item.type === "turn" && item.text.trim() ? [item] : []));
+  if (turns.length === 0) return "";
+  const lines = turns.map((turn) => {
+    const who = turn.role === "user" ? (turn.kind === "answer" ? `User, answering "${turn.question ?? ""}"` : "User") : "Chief of Staff";
+    return `[${who} · ${turn.ref.timestamp}]\n${turn.text.trim()}`;
+  });
+  return `\n\n<recent-conversation>\nWhat you and the user said to each other up to this compaction, word for word and oldest first, with tool calls, their results and harness input left out. It is this conversation: carry on from where it stops.${dialogue.start === "root" ? "" : " Older turns are in the transcript."}\n\n${lines.join("\n\n")}\n</recent-conversation>`;
 }
 
 // The map as it stands at compaction, after the checkpoint.
@@ -98,7 +140,7 @@ export async function chiefCompaction(event: SessionBeforeCompactEvent, ctx: Ext
     if (!summary) return fallBack("empty summary");
     return {
       compaction: {
-        summary: summary + mapSection(rendered) + transcriptPointer(ctx.sessionManager.getSessionFile()),
+        summary: summary + await recentConversation(event, ctx) + mapSection(rendered) + transcriptPointer(ctx.sessionManager.getSessionFile()),
         firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore,
         usage: response.usage,

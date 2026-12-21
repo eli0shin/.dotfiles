@@ -558,7 +558,7 @@ test("a revised meeting gets new evidence keys, and its notice names open work o
     await chief.start();
     await chief.tick();
     await createAssignment(root, {
-      kind: "errand", title: "Draft the rollout note", task: "Draft it.", expected: "A draft.",
+      kind: "errand", title: "Draft the rollout note", task: "Draft it.",
       evidence: ["meeting:rec-1@r1#C1"], reports: true, launched: true,
       owner: { key: "machine-here/errand-1", machineId: "machine-here", sessionId: "errand-1", local: true },
     });
