@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# The browser `slackcli auth login-auto` launches, through SLACKCLI_BROWSER (set in config.fish).
+#
+# Chrome's Device Bound Session Credentials bind Slack's `dbd` cookie to the browser that signed
+# in, so the copy slackcli saves stops working within minutes of each login. Turning the feature
+# off on the command line keeps it off however slackcli's profile was made: `slackcli auth logout`
+# deletes the profile, and with it the same setting in its chrome://flags.
+exec "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --disable-features=DeviceBoundSessions "$@"
