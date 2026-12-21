@@ -132,6 +132,8 @@ class Harness(unittest.TestCase):
             "LAUNCHCTL_LOADED": str(self.tmp / "launchctl.loaded"),
             "RUN_LOG": str(self.tmp / "runs.log"),
             "WORKBENCH_INTEL_NOW": "2026-12-18T18:00:00Z",
+            # Never the skill's own merged config: a test writes its own here.
+            "WORKBENCH_INTEL_CONFIG": str(self.tmp / "config.json"),
         }
         self.workbench.mkdir()
         self.git("init", "-q", "-b", "main")
@@ -1877,6 +1879,107 @@ class AgentStatusTests(Harness):
         self.assertNotIn("last_read", ship)
         entry = self.status("agent-status")
         self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
+
+    def leave_out(self, machines=None, repo_owners=()):
+        """The skill's merged config.json, as `dot merge` writes it."""
+        write(Path(self.env["WORKBENCH_INTEL_CONFIG"]),
+              json.dumps({"leave_out": {"machines": machines or {}, "repo_owners": list(repo_owners)}}))
+
+    def work_roster(self, work_state="connected"):
+        """A local orchestrator with a local worker and a worker on work-mac, and work PRs and runs."""
+        self.prs = {"https://github.com/o/r/pull/7": pr(7)}  # the work PRs can't be read here
+        self.runs_fixture = {"o/r/55": {"url": "https://github.com/o/r/actions/runs/55", "status": "completed",
+                                       "conclusion": "success", "workflowName": "Deploy", "jobs": []}}
+        orchestrator = self.session("cccccccc", "Workers started.", role="orchestrator", orchestration="orch-1", tab="orchestrate",
+                                    workers=[f"{CORE}/t2", "wm-core/t3"])
+        self.session("dddddddd", "Opened https://github.com/o/r/pull/7 and https://github.com/Fanatics-Gaming/mono/pull/12; "
+                     "deploy https://github.com/o/r/actions/runs/55 and https://github.com/fanatics-gaming/mono/actions/runs/66.",
+                     role="worker", orchestration="orch-1", orchestrator=orchestrator["id"], tab="worker",
+                     prs=["o/r#7", "fanatics-gaming/mono#11"])
+        remote = self.session("eeeeeeee", "Work stuff.", role="worker", orchestration="orch-1", orchestrator=orchestrator["id"],
+                              machine="wm-core", tab="work", prs=["fanatics-gaming/mono#13"])
+        remote["machine"]["name"] = "work-mac"
+        known = work_state == "connected"
+        self.machines = [{"name": "work-mac", "id": "wm-core", "host": "work", "local": False, "state": work_state,
+                          "why": None if known else "ssh: timed out", "since_ms": None if known else NOW_MS,
+                          "sessions_known": known, "layout": "read" if known else None}]
+        self.unconfirmed = [{"id": "wm-core/t9", "terminal": "wm-core/t9", "machine": {"name": "work-mac", "id": "wm-core", "local": False},
+                             "session_file": "/s/work.jsonl", "reason": "exited", "hands_on": {"since_ms": NOW_MS, "from": "orchestrator"}}]
+        self.save_fixtures()
+
+    def test_without_a_leave_out_setting_work_machines_and_repos_are_recorded_as_before(self):
+        self.work_roster()
+        self.leave_out()  # the work profile's merged config: nothing left out
+        self.cli("refresh", "agent-status")
+        self.assertIn("synthetic / work (on work-mac)", self.places())
+        self.assertEqual(self.item("synthetic / orchestrate")["workers"], 2)
+        self.assertEqual({p["pr"] for p in self.artifact()["prs"]},
+                         {"o/r#7", "Fanatics-Gaming/mono#12", "fanatics-gaming/mono#11", "fanatics-gaming/mono#13"})
+        self.assertEqual(self.status("agent-status")["state"], "partial")  # the work PRs and run can't be read here
+
+    def test_left_out_machines_and_repo_owners_appear_nowhere_and_leave_no_gap(self):
+        self.work_roster()
+        self.cli("refresh", "agent-status")  # before the setting: work-mac's sessions and work PRs are in the artifact
+        self.assertIn("synthetic / work (on work-mac)", self.places())
+        self.leave_out(machines={"wm-core": "work-mac"}, repo_owners=["fanatics-gaming"])
+        ghp_calls, gh_calls = len(self.calls("GHP")), len(self.calls("GH"))
+
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:10:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("agent-status: changed", result.stdout)
+        self.assertNotIn("gaps", result.stdout)
+        self.assertEqual(self.places(), {"synthetic / orchestrate", "synthetic / worker"})  # work-mac's sessions left
+        self.assertEqual(self.item("synthetic / orchestrate")["workers"], 1)
+        worker = self.item("synthetic / worker")
+        self.assertEqual((worker["prs"], [r["ref"] for r in worker["runs"]]), (["o/r#7"], ["o/r/55"]))
+        self.assertEqual([p["pr"] for p in self.artifact()["prs"]], ["o/r#7"])
+        self.assertEqual([m["id"] for m in self.artifact()["coverage"]["machines"]], [CORE])
+        self.assertTrue(self.artifact()["coverage"]["complete"])
+        for name in ("status.json", "status.md"):
+            text = (self.workbench / "agents" / name).read_text().lower()
+            self.assertNotIn("work-mac", text)
+            self.assertNotIn("wm-core", text)
+            self.assertNotIn("fanatics-gaming", text.replace("https://github.com/fanatics-gaming/mono/", ""))  # only its own words
+        self.assertIn("Machines: this machine read.", (self.workbench / "agents/status.md").read_text())
+        # Not read: no work PR or run reaches GitHub.
+        self.assertFalse([c for c in self.calls("GHP")[ghp_calls:] if "anatics" in c.lower()])
+        self.assertEqual(len(self.calls("GH")), gh_calls)  # o/r/55 is completed; work run 66 isn't read
+        self.assertNotIn("gaps", self.result())
+        entry = self.status("agent-status")
+        self.assertEqual((entry["state"], entry["gaps"]), ("fresh", []))
+        self.assertEqual(entry["last_success"]["summary"], "2 sessions (2 idle); 1 PR")
+
+        # work-mac unreachable: still nothing about it, no carried sessions and no gap.
+        self.machines[0].update({"state": "unreachable", "why": "ssh: timed out", "since_ms": NOW_MS,
+                                 "sessions_known": False, "layout": None})
+        self.save_fixtures()
+        result = self.cli("refresh", "agent-status", WORKBENCH_INTEL_NOW="2026-12-18T18:20:00Z")
+        self.assertIn("agent-status: unchanged", result.stdout)
+        self.assertEqual(self.status("agent-status")["state"], "fresh")
+        self.assertNotIn("work-mac", (self.workbench / "agents/status.md").read_text())
+
+    def test_a_broken_leave_out_setting_fails_the_run_rather_than_record_what_it_leaves_out(self):
+        self.work_roster()
+        write(Path(self.env["WORKBENCH_INTEL_CONFIG"]), json.dumps({"leave_out": {"repo_owners": "fanatics-gaming"}}))
+        result = self.cli("refresh", "agent-status")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("leave_out must be", result.stdout)
+        self.assertFalse((self.workbench / "agents").exists())
+        self.assertEqual(self.calls("ROSTER"), [])
+
+    def test_the_skills_config_layers_leave_out_work_only_on_the_personal_profile(self):
+        skill = CLI.parent.parent
+        for profile, expected in (("personal", {"machines": {"e56589bcb3e2278719f4371509f08b15": "work-mac"},
+                                                "repo_owners": ["fanatics-gaming"]}),
+                                  ("work", {"machines": {}, "repo_owners": []})):
+            dotfiles = self.tmp / profile
+            write(dotfiles / ".dotprofile", profile + "\n")
+            for layer in ("base", "personal", "work"):
+                shutil.copy(skill / f"config.{layer}.json", write(dotfiles / f"config.{layer}.json", ""))
+            merged = subprocess.run([str(ROOT / "scripts/merge-config.sh"), str(dotfiles / "config.base.json")],
+                                    env={**os.environ, "DOTFILES_DIR": str(dotfiles)}, capture_output=True, text=True)
+            self.assertEqual(merged.returncode, 0, merged.stderr)
+            self.assertEqual(json.loads((dotfiles / "config.json").read_text())["leave_out"], expected, profile)
 
     def test_collectors_lists_agent_status(self):
         self.assertIn("agent-status: Agent evidence all day", self.cli("collectors").stdout)

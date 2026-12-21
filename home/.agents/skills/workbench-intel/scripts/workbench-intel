@@ -74,6 +74,34 @@ def collectors_dir() -> Path:
     return env_path("WORKBENCH_INTEL_COLLECTORS_DIR", SKILL_DIR / "collectors")
 
 
+def config_path() -> Path:
+    """The skill's merged config: `dot merge` writes config.json from config.base.json and the
+    machine's profile layer (config.personal.json or config.work.json) beside this skill."""
+    return env_path("WORKBENCH_INTEL_CONFIG", SKILL_DIR / "config.json")
+
+
+OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+
+
+def leave_out() -> dict:
+    """The `leave_out` setting of the merged config: machines, by herdr-core id, and repo owners
+    whose sessions, PRs, runs and deploys no collector reads or records. No config leaves nothing out."""
+    path = config_path()
+    if not path.exists():
+        return {"machines": [], "repo_owners": []}
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        raise Fail(f"{path} can't be read: {err}")
+    setting = (config.get("leave_out") if isinstance(config, dict) else None) or {}
+    machines = (setting.get("machines") or {}) if isinstance(setting, dict) else None
+    owners = (setting.get("repo_owners") or []) if isinstance(setting, dict) else None
+    if not isinstance(machines, dict) or not isinstance(owners, list) \
+            or not all(isinstance(o, str) and OWNER.match(o) for o in owners):
+        raise Fail(f"{path}: leave_out must be {{\"machines\": {{<herdr-core id>: <label>}}, \"repo_owners\": [<owner>]}}")
+    return {"machines": sorted(machines), "repo_owners": sorted({o.lower() for o in owners})}
+
+
 def now() -> datetime:
     fixed = os.environ.get("WORKBENCH_INTEL_NOW")
     return parse_time(fixed) if fixed else datetime.now(timezone.utc).replace(microsecond=0)
@@ -509,6 +537,10 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     collector_state.mkdir(parents=True, exist_ok=True)
     result_path = run_dir / "result.json"
     previous = status.get("last_success") or {}
+    try:
+        left_out = leave_out()
+    except Fail as err:
+        return record_attempt(name, status, running, "unavailable", error=str(err))
     base = head()
     tree = add_worktree(name, base)
     env = {
@@ -523,6 +555,7 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         "WORKBENCH_INTEL_RESULT": str(result_path),
         "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(tree / p) for p in owned] + [str(run_dir)]),
         "WORKBENCH_INTEL_PREVIOUS_THROUGH": (previous.get("coverage") or {}).get("through") or "",
+        "WORKBENCH_INTEL_LEAVE_OUT": json.dumps(left_out),
     }
     env.pop("WORKBENCH_INTEL_MODEL", None)
     model = pi_model(name)

@@ -160,10 +160,11 @@ def snippet(text: str, limit: int = 160) -> str:
 
 
 class Run:
-    def __init__(self, workbench: Path, now: datetime, ledger: dict):
+    def __init__(self, workbench: Path, now: datetime, ledger: dict, left_out: set[str] = frozenset()):
         self.workbench = workbench
         self.now = now
         self.ledger = ledger
+        self.left_out = left_out  # repo owners whose PRs and deploys are neither read nor recorded
         # After a long pause the run reads at most the daily update's week, and its coverage says so.
         self.since = max(parse(ledger.get("covers_through")) or now - FIRST_WINDOW, now - FIRST_WINDOW)
         self.previous: dict = ledger.get("items", {})
@@ -184,6 +185,48 @@ class Run:
 
     def open_previous(self, kind: str) -> dict:
         return {k: v for k, v in self.previous.items() if v.get("kind") == kind and v.get("state") == "open"}
+
+    def leaves_out(self, repo) -> bool:
+        return left_out(self.left_out, repo)
+
+
+# --- left out ---------------------------------------------------------------
+
+
+def left_out_owners() -> set[str]:
+    """The repo owners in the runner's `leave_out` setting (COLLECTORS.md). Without it, none."""
+    setting = json.loads(os.environ.get("WORKBENCH_INTEL_LEAVE_OUT") or "{}")
+    return {o.lower() for o in setting.get("repo_owners") or []}
+
+
+def left_out(owners: set[str], repo) -> bool:
+    return bool(owners) and str(repo or "").split("/", 1)[0].lower() in owners
+
+
+def item_repo(key: str, item: dict | None = None) -> str:
+    """The owner/name a PR or deploy item is about, from its key or its facts; empty for any other item."""
+    match = re.match(r"^(?:pr|deploy):([\w.-]+/[\w.-]+)#\d+$", key)
+    return match.group(1) if match else str(((item or {}).get("facts") or {}).get("repo") or "")
+
+
+def drop_left_out(ledger: dict, owners: set[str]) -> None:
+    """Left-out owners' PRs and deploys leave the ledger with their changes, cursors and gaps, so they
+    appear nowhere in daily-evidence/ from this run on."""
+    if not owners:
+        return
+    gone = lambda repo: left_out(owners, repo)
+    ledger["items"] = {k: i for k, i in (ledger.get("items") or {}).items() if not gone(item_repo(k, i))}
+    for item in ledger["items"].values():
+        facts = item.get("facts") or {}
+        if facts.get("blockers"):
+            facts["blockers"] = [b for b in facts["blockers"] if not gone(item_repo(b.get("pr") or ""))]
+    ledger["events"] = [e for e in ledger.get("events") or [] if not gone(item_repo(e.get("key") or ""))
+                        and not (e.get("change") == "blocker" and gone(e.get("detail")))]
+    for cursor in ("deployments_read", "deployment_backlog"):
+        if isinstance(ledger.get(cursor), dict):
+            ledger[cursor] = {repo: v for repo, v in ledger[cursor].items() if not gone(repo)}
+    ledger["sources"] = {name: s for name, s in (ledger.get("sources") or {}).items()
+                         if not (name.startswith("deployments of ") and gone(name.removeprefix("deployments of ")))}
 
 
 # --- action items -----------------------------------------------------------
@@ -238,7 +281,7 @@ def collect_action_items(run: Run) -> None:
                 run.tracked.setdefault(pr_key(repo, number), ident)
             for channel, sec, frac, thread in SLACK_LINK.findall(text):
                 run.tracked.setdefault(f"slack:{channel}:{thread or f'{sec}.{frac}'}", ident)
-            prs = [pr_key(m.group(1), m.group(2)) for m in map(PR_URL.search, waiting) if m]
+            prs = [pr_key(m.group(1), m.group(2)) for m in map(PR_URL.search, waiting) if m and not run.leaves_out(m.group(1))]
             if prs:
                 run.waiting_prs[key] = prs
     run.actions_read = True
@@ -454,7 +497,7 @@ def collect_github(run: Run) -> None:
     for pr in found:
         repo = (pr.get("repository") or {}).get("nameWithOwner") or ""
         url = pr.get("url") or ""
-        if not REPO.match(repo) or not PR_URL.fullmatch(url):
+        if not REPO.match(repo) or not PR_URL.fullmatch(url) or run.leaves_out(repo):
             continue
         key = pr_key(repo, pr["number"])
         open_keys.add(key)
@@ -479,7 +522,7 @@ def collect_github(run: Run) -> None:
     finished = {}
     for pr in merged:
         repo = (pr.get("repository") or {}).get("nameWithOwner") or ""
-        if REPO.match(repo) and PR_URL.fullmatch(pr.get("url") or ""):
+        if REPO.match(repo) and PR_URL.fullmatch(pr.get("url") or "") and not run.leaves_out(repo):
             finished[pr_key(repo, pr["number"])] = (repo, pr["number"], pr["url"], pr.get("title") or "", parse(pr.get("closedAt")), "MERGED")
     for key, item in run.open_previous("pr").items():
         if key in open_keys or key in finished:
@@ -989,7 +1032,9 @@ def main() -> int:
         return 3
     fixed = os.environ.get("WORKBENCH_INTEL_NOW")
     now = (parse(fixed) if fixed else datetime.now(timezone.utc)).replace(second=0, microsecond=0)
-    run = Run(workbench, now, ledger)
+    owners = left_out_owners()
+    drop_left_out(ledger, owners)
+    run = Run(workbench, now, ledger, owners)
     if run.since > now + timedelta(minutes=1):
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3

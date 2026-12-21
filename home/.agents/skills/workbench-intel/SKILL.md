@@ -49,6 +49,10 @@ When Eli corrects an item ("that ask is handled", "ignore that PR", "the failing
 
 The `meetings` collector leaves one evidence file per recording in `meetings/`, and `meetings/ledger.json` says which recordings are still pending. Before you rely on a meeting's decisions, commitments or owners, read [its README](collectors/meetings/README.md) for what each status proves.
 
+## Left out
+
+On Eli's personal Mac, the `agent-status` and `daily-evidence` collectors leave out the work Mac and work repos entirely; the other collectors don't apply the setting. The skill's merged `config.json` (written by `dot merge` from `config.base.json` and this machine's profile layer, `config.personal.json` or `config.work.json`) lists them under `leave_out`: `machines` by herdr-core id, so a rename doesn't undo it, and `repo_owners`, the GitHub owners whose repos are left out. `agent-status` reads no session on a left-out machine and no PR or run in a left-out owner's repos, and `daily-evidence` no PR or deploy there. They appear nowhere in the artifacts, not even as a gap or an unreachable machine, so an absent work session or PR says nothing about it. The work profile leaves nothing out. pi-roster itself still lists every machine. Change the layers only when Eli asks, then run `dot merge`.
+
 ## Refresh now
 
 When a result must be current, refresh the collector in a background terminal and end your turn:

@@ -37,6 +37,7 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
    - `WORKBENCH_INTEL_WRITE_ROOTS`: the owned paths in the worktree plus the run directory, colon-separated.
    - `WORKBENCH_INTEL_PREVIOUS_THROUGH`: the coverage end of the last landed success, empty on the first run.
    - `WORKBENCH_INTEL_MODEL`: set only when the schedule names a Pi model for this collector.
+   - `WORKBENCH_INTEL_LEAVE_OUT`: the `leave_out` setting from the skill's merged `config.json` (SKILL.md), as `{"machines": [<herdr-core id>], "repo_owners": [<lowercase owner>]}`. `agent-status` and `daily-evidence` neither read nor record anything from these: no item, no gap. Other collectors ignore it; one that reads sessions or GitHub should apply it the same way. Empty lists when the config is absent; a config that can't be read fails the run as `unavailable` rather than record what it leaves out.
    - Orchestration and hc terminal variables are removed: a collector is nobody's worker.
 6. When `run` fails, times out, or writes no valid result, saves its edits to owned paths in the run directory (`partial.patch` and `partial-untracked/`) and removes the worktree. Nothing reaches the checkout.
 7. When `run` exits 0 with a valid result, commits only the owned paths in the worktree with the result's `commit_message`. It then lands that commit with `git merge --ff-only`, first replaying it onto any newer checkout commits. The fast-forward keeps every uncommitted edit in the checkout, staged or not, and refuses rather than overwrite one:
