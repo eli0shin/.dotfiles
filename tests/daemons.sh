@@ -47,7 +47,7 @@ else
     echo 'SKIP: Linux Tailscale helper install check'
 fi
 
-TAILSCALE_LAN_SCRIPT="$TEST_ROOT/tailscale-lan" \
+TAILSCALE_LAN_SCRIPT="$TEST_ROOT/tailscale-lan" TAILSCALE_SYSTEMD_RUN_DIR="$TEST_ROOT" \
     PATH="$TEST_ROOT/stub:$PATH" bash "$(dirname "$0")/../scripts/services/tailscale.sh"
 [[ ! -s "$COMMAND_LOG" ]] || {
     echo "FAIL: converged Tailscale setup triggered sudo" >&2
@@ -60,4 +60,42 @@ TAILSCALE_LAN_SCRIPT="$TEST_ROOT/tailscale-lan" \
     exit 1
 }
 
-printf 'PASS: converged service setup does not use sudo\n'
+# Linux without systemd (a container) skips the Tailscale service: whatever
+# starts the container runs tailscaled.
+: > "$COMMAND_LOG"
+TAILSCALE_LAN_SCRIPT="$TEST_ROOT/tailscale-lan" TAILSCALE_SYSTEMD_RUN_DIR="$TEST_ROOT/no-systemd" \
+    PATH="$TEST_ROOT/stub:$PATH" bash "$(dirname "$0")/../scripts/services/tailscale.sh" >/dev/null
+[[ ! -s "$COMMAND_LOG" ]] || {
+    echo "FAIL: Tailscale setup without systemd used sudo" >&2
+    exit 1
+}
+
+# Without macOS or systemd, setup still runs script entries, which check their
+# own prerequisites, and skips brew services.
+(
+    # shellcheck source=../lib/common.sh
+    source "$(dirname "$0")/../lib/common.sh"
+    # shellcheck source=../lib/daemons.sh
+    source "$(dirname "$0")/../lib/daemons.sh"
+    _is_macos() { false; }
+    _has_systemd() { false; }
+    info() { :; }
+    success() { :; }
+    warn() { printf 'warn %s\n' "$1" >> "$COMMAND_LOG"; }
+    brew() { printf 'brew %s\n' "$*" >> "$COMMAND_LOG"; }
+    cat > "$TEST_ROOT/script-service" <<STUB
+#!/usr/bin/env bash
+printf 'script ran\n' >> "$COMMAND_LOG"
+STUB
+    chmod +x "$TEST_ROOT/script-service"
+    SERVICES_FILE="$TEST_ROOT/services.json"
+    printf '[{"name": "brew-svc"}, {"name": "script-svc", "script": "%s"}]\n' \
+        "$TEST_ROOT/script-service" > "$SERVICES_FILE"
+    : > "$COMMAND_LOG"
+    _start_services
+    grep -qxF 'script ran' "$COMMAND_LOG" || { echo "FAIL: script service skipped without systemd" >&2; exit 1; }
+    grep -q '^warn Skipping brew-svc' "$COMMAND_LOG" || { echo "FAIL: brew service not skipped without systemd" >&2; exit 1; }
+    ! grep -q '^brew ' "$COMMAND_LOG" || { echo "FAIL: brew services ran without systemd" >&2; exit 1; }
+)
+
+printf 'PASS: converged service setup does not use sudo; script services run without systemd\n'
