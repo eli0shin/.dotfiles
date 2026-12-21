@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
-import { allAssignments, applyDelivery, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
+import { allAssignments, applyDelivery, assignmentText, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
 import { exchange, queueToSession, readChiefMailState, sessionMailDirectory, writeChiefMailState, type ExchangeRequest } from "../chief-of-staff/mail.ts";
 import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
@@ -571,6 +571,36 @@ test("a launch that fails leaves the assignment failed, and a run that errors is
   } finally {
     await chief.shutdown();
     setChiefRole("chief-fail", undefined);
+  }
+});
+
+test("a new effort starts an orchestrator with no map, and the user's request is its assignment", async () => {
+  const root = machineRoot("orchestrator-effort");
+  const { roster } = liveRoster();
+  const { launches, launcher } = fakeLauncher(root);
+  const repo = mkdtempSync(join(tempRoot, "effort-checkout-"));
+  const chief = chiefSession("chief-effort", root, { roster, launcher, newSessionId: () => "orch-effort" });
+  try {
+    await chief.start();
+    const started = await chief.call(ORCHESTRATOR_TOOL, {
+      cwd: repo, title: "Synthetic switch", task: "Make the synthetic switch reversible.",
+      quotes: [{ text: "get an orchestrator going for the switch", source: "Workbench conversation, Dec 21" }],
+    });
+    assert.match(started, /Recorded and started orchestrator a1: a new session/);
+    assert.match(started, /the effort's map, which it writes with the user/);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0]!.command, "/orchestrate");
+    assert.match(launches[0]!.space, /· Synthetic switch$/);
+    const recorded = await readAssignment(root, "a1");
+    assert.equal(recorded?.kind, "orchestrator");
+    assert.equal(recorded?.map, undefined);
+    assert.equal(recorded?.task, "Make the synthetic switch reversible.");
+    const message = assignmentText(recorded!, PEER_TOOL);
+    assert.match(message, /^Assignment a1: Synthetic switch\n\nMake the synthetic switch reversible\./);
+    assert.doesNotMatch(message, /Project map:/);
+  } finally {
+    await chief.shutdown();
+    setChiefRole("chief-effort", undefined);
   }
 });
 
