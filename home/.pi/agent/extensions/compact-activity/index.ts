@@ -363,6 +363,11 @@ export class ActivityView extends Container {
   invalidate(): void {
     this.splits = new WeakMap();
     super.invalidate();
+    // hc stand-ins are not in the transcript, and collapsed groups do not render
+    // them, so a theme change would otherwise leave them in the old colors.
+    for (const child of this.source.children) {
+      if (child instanceof UserMessageComponent) this.hcNotices.get(child)?.invalidate();
+    }
   }
 
   refresh(): void {

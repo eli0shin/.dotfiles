@@ -590,6 +590,28 @@ test("Pi's native expansion opens hc notices inside groups without opening the g
   assert.match(lines(chat).join("\n"), /<hc>t2n3 exited<\/hc>/);
 });
 
+test("hc notices take the new theme's colors when the theme changes while their group is collapsed", () => {
+  try {
+    initTheme("dark");
+    const { chat, view } = setup([tool(), ...user("<hc>t2n3 exited</hc>")]);
+    lines(chat);
+    view.toggleLatestGroup();
+    const dark = chat.render(80).find((line) => line.includes("▸ hc"))!;
+    view.toggleLatestGroup();
+    lines(chat);
+    initTheme("light");
+    chat.invalidate(); // Pi invalidates the whole UI on a theme change
+    view.toggleLatestGroup();
+    const light = chat.render(80).find((line) => line.includes("▸ hc"))!;
+    const fresh = setup([tool(), ...user("<hc>t2n3 exited</hc>")]);
+    fresh.view.toggleLatestGroup();
+    assert.notEqual(light, dark);
+    assert.equal(light, fresh.chat.render(80).find((line) => line.includes("▸ hc")));
+  } finally {
+    initTheme();
+  }
+});
+
 test("Ctrl+Shift+O opens the latest group without expanding the messages or tools inside it", () => {
   const older = tool();
   const notice = notification();
