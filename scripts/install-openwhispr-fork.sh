@@ -9,6 +9,12 @@ desktop_dir="$HOME/.local/share/applications"
 icon_dir="$HOME/.local/share/icons/hicolor/512x512/apps"
 autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles"
+# The release tag the installed app came from, kept inside the app dir so a
+# restored backup brings its own tag back.
+release_file="$app_dir/.dotfiles-release"
+# Electron can take tens of seconds to exit after TERM (longer when it crashes
+# on the way out and dumps core).
+stop_timeout_seconds="${OPENWHISPR_STOP_TIMEOUT_SECONDS:-90}"
 
 if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
   printf 'OpenWhispr fork supports Linux x86_64 only.\n' >&2
@@ -19,6 +25,14 @@ command -v gh >/dev/null || {
   printf 'GitHub CLI (gh) is required to install OpenWhispr.\n' >&2
   exit 1
 }
+
+# `dot update` runs this every day; reinstalling an unchanged release would
+# restart the running app each time, and fail whenever it is slow to quit.
+release_tag=$(gh release view --repo "$repo" --json tagName --jq .tagName)
+if [[ -x "$app_dir/open-whispr" && "$(cat "$release_file" 2>/dev/null)" == "$release_tag" ]]; then
+  printf 'OpenWhispr %s is already installed.\n' "$release_tag"
+  exit 0
+fi
 
 mkdir -p "$cache_root"
 work_dir=$(mktemp -d "$cache_root/openwhispr-install.XXXXXX")
@@ -37,7 +51,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-gh release download \
+gh release download "$release_tag" \
   --repo "$repo" \
   --pattern 'OpenWhispr-*-linux-x64.tar.gz' \
   --dir "$work_dir"
@@ -73,9 +87,9 @@ mapfile -t running_pids < <(fork_pids)
 if (( ${#running_pids[@]} )); then
   kill -TERM "${running_pids[@]}" 2>/dev/null || true
 fi
-for _ in {1..50}; do
-  [[ -z "$(fork_pids)" ]] && break
-  sleep 0.1
+stop_deadline=$((SECONDS + stop_timeout_seconds))
+while [[ -n "$(fork_pids)" ]] && (( SECONDS < stop_deadline )); do
+  sleep 0.2
 done
 if [[ -n "$(fork_pids)" ]]; then
   printf 'OpenWhispr is still running; quit it before updating. Installation unchanged.\n' >&2
@@ -91,6 +105,7 @@ if ! mv "${extracted_dirs[0]}" "$app_dir"; then
   [[ -n "$backup_dir" ]] && mv "$backup_dir" "$app_dir"
   exit 1
 fi
+printf '%s\n' "$release_tag" > "$release_file"
 
 mkdir -p "$bin_dir" "$desktop_dir" "$icon_dir" "$autostart_dir"
 cat > "$bin_dir/open-whispr" <<'EOF'
@@ -125,5 +140,11 @@ Categories=Utility;
 X-GNOME-Autostart-enabled=true
 EOF
 
-"$bin_dir/open-whispr" --hidden >"${XDG_CACHE_HOME:-$HOME/.cache}/openwhispr-fork-launch.log" 2>&1 &
+# A process left behind by a systemd service is killed when the service ends,
+# and the daily `dot update` is one. A scope of its own outlives the caller.
+launch=("$bin_dir/open-whispr" --hidden)
+if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+  launch=(systemd-run --user --scope --quiet --collect --unit="app-open-whispr-$$" -- "${launch[@]}")
+fi
+"${launch[@]}" >"${XDG_CACHE_HOME:-$HOME/.cache}/openwhispr-fork-launch.log" 2>&1 &
 printf 'Installed OpenWhispr from %s.\n' "$repo"

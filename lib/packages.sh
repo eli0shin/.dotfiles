@@ -349,6 +349,15 @@ _process_bash_packages_file() {
     for pkg_json in "${package_records[@]}"; do
         local cmd install_script update_cmd check_cmd
         cmd=$(echo "$pkg_json" | jq -r '.command')
+
+        # A package with only platform commands, none for this platform, is
+        # not used here (such as a macOS app on Linux).
+        if [[ -n "$platform" ]] && echo "$pkg_json" | jq -e --arg platform "$platform" \
+            'has("platforms") and (has("install") or has("update") | not) and (.platforms | has($platform) | not)' >/dev/null; then
+            info "Skipping $cmd: not used on $platform"
+            continue
+        fi
+
         install_script=$(echo "$pkg_json" | jq -r --arg platform "$platform" '(.platforms[$platform].install | select(. != "")) // .install // empty')
         update_cmd=$(echo "$pkg_json" | jq -r --arg platform "$platform" '(.platforms[$platform].update | select(. != "")) // .update // empty')
         check_cmd=$(echo "$pkg_json" | jq -r '.check // empty')

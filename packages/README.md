@@ -67,4 +67,4 @@ Bash packages may override `install` and/or `update` for `darwin` and `linux`:
 }
 ```
 
-Missing or empty platform commands fall back to the top-level command. If no command is available for the current platform, the package is skipped with a warning.
+Missing or empty platform commands fall back to the top-level command. A package with no top-level `install` or `update` is used only on the platforms it lists; elsewhere it is skipped without a warning (`aerospace` on Linux). If a package used on this platform has no install command, it is skipped with a warning.

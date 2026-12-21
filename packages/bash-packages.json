@@ -11,13 +11,27 @@
   },
   {
     "command": "claude",
+    "check": "readlink \"$HOME/.local/bin/claude\" | grep -q '/\\.local/share/claude/versions/'",
     "install": "curl -fsSL https://claude.ai/install.sh | bash",
-    "update": "claude update"
+    "update": "claude update",
+    "platforms": {
+      "linux": {
+        "install": "curl -fsSL https://claude.ai/install.sh | bash && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" claude",
+        "update": "claude update && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" claude"
+      }
+    }
   },
   {
     "command": "opencode",
+    "check": "test -x \"$HOME/.opencode/bin/opencode\"",
     "install": "curl -fsSL https://opencode.ai/v2/install | bash",
-    "update": "opencode upgrade"
+    "update": "opencode upgrade",
+    "platforms": {
+      "linux": {
+        "install": "curl -fsSL https://opencode.ai/v2/install | bash && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" opencode",
+        "update": "\"$HOME/.opencode/bin/opencode\" upgrade && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" opencode"
+      }
+    }
   },
   {
     "command": "browse",

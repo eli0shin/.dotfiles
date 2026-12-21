@@ -97,5 +97,5 @@ Auto-installed hooks run `dot merge` on checkout/merge to regenerate config file
 - `home/.config/opencode/config.base.json` - OpenCode settings (base layer)
 - `settings/defaults.base.json` - macOS defaults (Finder, Dock, etc.)
 - `settings/keyboard.base.json` - Key remappings (e.g., caps_lock → escape)
-- `settings/services.base.json` - Brew services to auto-start
+- `settings/services.base.json` - Brew services to auto-start (an entry's `platforms` list, such as `["darwin"]`, limits where it runs)
 - `packages/Brewfile` - Core brew packages
