@@ -179,6 +179,27 @@ bash tests/quickshell-logs.sh   # Linux only
 journalctl --user -u dotfiles-quickshell-logs.service
 ```
 
+## Daily dot update on Linux
+
+On Linux machines with systemd, `dot service start` installs the
+`dotfiles-update.timer` systemd user timer. It runs `dot update` around 04:00
+every day, or at the next boot after a missed run, and logs to the journal. The
+service runs `dot` through the login shell so it finds tools on the same PATH an
+interactive session does. Setup also enables lingering, so the timer runs while
+you are logged out. Unattended runs need passwordless sudo for the steps that
+use it.
+
+```bash
+bash tests/dot-update.sh   # Linux with systemd only
+systemctl --user start dotfiles-update.service   # run one update now
+journalctl --user -u dotfiles-update.service
+```
+
+After the Brewfiles, `dot package install` upgrades every outdated formula
+installed before one of its dependencies. `brew bundle` can upgrade a
+dependency without upgrading all its dependents, which leaves those linked
+against the old version.
+
 ## Share work-Mac herdr-core through devbox
 
 On the Mac, keep this script running in a dedicated terminal/pane:
