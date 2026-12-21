@@ -1,9 +1,10 @@
 {
   "defaultProvider": "claude-bridge",
-  "defaultModel": "claude-opus-5-5",
+  "defaultModel": "claude-opus-5-6",
   "skills": ["~/.agents/skills-personal"],
   "compaction": {
     "modelOverrides": {
+      "claude-bridge/claude-opus-5-6": { "reserveTokens": 500000 },
       "opencode-go/deepseek-v4-pro": { "reserveTokens": 500000 },
       "opencode-go/glm-5.3": { "reserveTokens": 500000 },
       "opencode-go/glm-5.3-flash": { "reserveTokens": 500000 },
@@ -19,7 +20,7 @@
     }
   },
   "enabledModels": [
-    "claude-bridge/claude-opus-5-5",
+    "claude-bridge/claude-opus-5-6",
     "claude-bridge/claude-fable-5-2",
     "openai-codex/gpt-6.2-sol",
     "openai-codex/gpt-6.3-astra",

@@ -52,6 +52,21 @@ export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMem
 	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false };
 }
 
+/** A JSON object file in Pi's agent dir, such as settings.json or roles.json, read only for
+ *  the model names it holds. A missing file, unparseable JSON or a non-object reads as {}, so
+ *  the extension always starts; a leading BOM is skipped, as Pi's own settings loader does. */
+export function readAgentJsonObject(name: string): Record<string, unknown> {
+	const path = join(getAgentDir(), name);
+	if (!existsSync(path)) return {};
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf-8").replace(/^\uFEFF/, ""));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+	} catch (e) {
+		console.error(`claude-bridge: failed to parse ${path}: ${e}`);
+		return {};
+	}
+}
+
 export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }

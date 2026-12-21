@@ -1,14 +1,14 @@
 {
   "worker": {
-    "default": "claude-bridge/claude-opus-5-5",
+    "default": "claude-bridge/claude-opus-5-6",
     "eligible": [
-      "claude-bridge/claude-opus-5-5"
+      "claude-bridge/claude-opus-5-6"
     ]
   },
   "review": {
-    "default": "claude-bridge/claude-opus-5-5",
+    "default": "claude-bridge/claude-opus-5-6",
     "eligible": [
-      "claude-bridge/claude-opus-5-5",
+      "claude-bridge/claude-opus-5-6",
       "openai-codex/gpt-6.2-sol"
     ]
   }

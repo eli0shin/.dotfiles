@@ -20,22 +20,32 @@ import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 
 const DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTDIR = join(DIR, ".test-output", "context-size");
 mkdirSync(OUTDIR, { recursive: true });
 
-const MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-fable-5-2", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-4-5"];
+const MODELS = ["claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-fable-5-2", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-4-5"];
 const VARIANTS = ["bare", "1m"];
 const PER_CALL_MS = 120_000;
 const PROMPT = 'Reply with just the word "yes".';
 
-// Read SDK + bundled CC version for the saved report.
+// Run the Claude Code the bridge runs: `claude` on PATH unless
+// CLAUDE_CODE_EXECUTABLE names another. The SDK's bundled copy lags behind and
+// may not know the newest models. A path is made absolute, because each probe
+// runs in its own temporary cwd.
+const executableOverride = process.env.CLAUDE_CODE_EXECUTABLE;
+const CLAUDE_EXECUTABLE = !executableOverride ? "claude" : executableOverride.includes("/") ? resolve(executableOverride) : executableOverride;
+
+// Read SDK + launched CC version for the saved report.
 let sdkVersion = "?", claudeCodeVersion = "?";
 try {
 	const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.resolve("@anthropic-ai/claude-agent-sdk")), "utf8"));
 	sdkVersion = pkg.version;
-	claudeCodeVersion = pkg.claudeCodeVersion ?? "?";
+} catch {}
+try {
+	claudeCodeVersion = execFileSync(CLAUDE_EXECUTABLE, ["--version"], { encoding: "utf8" }).trim();
 } catch {}
 
 function iso() { return new Date().toISOString().replace(/[:.]/g, "-"); }
@@ -61,6 +71,7 @@ async function probe(requestedId) {
 				strictMcpConfig: true,
 				maxTurns: 1,
 				persistSession: false,
+				pathToClaudeCodeExecutable: CLAUDE_EXECUTABLE,
 				abortController: ac,
 			},
 		})) {

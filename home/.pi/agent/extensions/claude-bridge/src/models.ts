@@ -1,6 +1,7 @@
 // Model selection + display-order policy for the model picker. The picker is
-// driven by pi-ai's anthropic catalog: models appear (and disappear) with it,
-// no per-model code here. Extracted from index.ts so tests can import without
+// driven by pi-ai's anthropic catalog: models appear (and disappear) with it.
+// The one exception is CATALOG_GAPS below, for models Claude Code serves before
+// pi-ai ships them. Extracted from index.ts so tests can import without
 // activating the extension.
 // `resolveModel` resolves family shortcuts (opus/sonnet/fable) to the newest
 // matching id regardless of sort order; sort order only drives picker display.
@@ -13,6 +14,58 @@ const ONE_M_CONTEXT = 1_000_000;
 // shortcuts like "opus-4-5" from the bare id.
 function isDatedAlias(id: string): boolean {
 	return /-20\d{6}$/.test(id);
+}
+
+// Models Claude Code already serves but the installed pi-ai catalog doesn't
+// list yet. Each copies its predecessor's catalog entry under the new id and
+// name, and only while the catalog lacks the id, so a pi-ai release that ships
+// the model replaces the copy with its own entry. A gap model registers only
+// where Pi's settings or roles name it (bridgeModelsNamed), because an account may
+// not serve it yet: the work profile, on an Enterprise plan, keeps its model
+// list. Delete a row once the installed Pi's catalog has it.
+const CATALOG_GAPS: { id: string; name: string; copyOf: string }[] = [
+	// Claude Code 2.1.354 added it; Pi 1.10.0's catalog stops at opus-5-5.
+	{ id: "claude-opus-5-6", name: "Claude Opus 5.6", copyOf: "claude-opus-5-5" },
+];
+
+export function fillCatalogGaps<T extends { id: string; name: string }>(
+	piAiModels: T[],
+	wanted: ReadonlySet<string>,
+	gaps: { id: string; name: string; copyOf: string }[] = CATALOG_GAPS,
+): T[] {
+	const additions = gaps.flatMap((gap) => {
+		if (!wanted.has(gap.id) || piAiModels.some((m) => m.id === gap.id)) return [];
+		const base = piAiModels.find((m) => m.id === gap.copyOf);
+		return base ? [{ ...base, id: gap.id, name: gap.name }] : [];
+	});
+	return [...piAiModels, ...additions];
+}
+
+// Model ids this provider is asked for by name: Pi's default model when the
+// default provider is this one, enabledModels entries written as
+// "<provider>/<id>", and every role's default and eligible models in roles.json.
+// roles.json comes from the dotfiles profile alone, so a role's model stays
+// registered after /model or /scoped-models rewrites the startup or cycling
+// choice. Patterns are not expanded.
+export function bridgeModelsNamed(
+	provider: string,
+	settings: Record<string, unknown>,
+	roles: Record<string, unknown>,
+): Set<string> {
+	const named = [
+		...(settings.defaultProvider === provider && typeof settings.defaultModel === "string" ? [`${provider}/${settings.defaultModel}`] : []),
+		...(Array.isArray(settings.enabledModels) ? settings.enabledModels : []),
+		...Object.values(roles).flatMap((role) => {
+			if (!role || typeof role !== "object") return [];
+			const { default: def, eligible } = role as { default?: unknown; eligible?: unknown };
+			return [def, ...(Array.isArray(eligible) ? eligible : [])];
+		}),
+	];
+	const ids = new Set<string>();
+	for (const entry of named) {
+		if (typeof entry === "string" && entry.startsWith(`${provider}/`)) ids.add(entry.slice(provider.length + 1));
+	}
+	return ids;
 }
 
 // Family tiers for display order: flagship families first; unknown families
@@ -78,7 +131,8 @@ export type ClaudeCodeRuntimeModel = {
 //   requests, or pi's status bar and compaction threshold misreport.
 // [1m] ids verified to serve 1M on every plan (sonnet-5-5 measured on Pro with
 // and without Extra Usage; opus-5-5 on Max per its run notes; fable-5-2 on
-// Enterprise with overage allowed). A new model
+// Enterprise with overage allowed; opus-5-6 on Max with Extra Usage, Claude Code 2.1.354).
+// A new model
 // serves 200K until someone measures it (diag/context-size.mjs) and adds it
 // here. Known exception unrelated to long context: fable-5 is not included
 // with Pro account without Extra Usage.
@@ -86,6 +140,7 @@ const MEASURED_ONE_M = new Set([
 	"claude-fable-5",
 	"claude-fable-5-1",
 	"claude-fable-5-2",
+	"claude-opus-5-6",
 	"claude-opus-5-5",
 	"claude-opus-5",
 	"claude-opus-4-8",

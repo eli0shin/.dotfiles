@@ -7,7 +7,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { applyLongContext, buildModels, claudeCodeModelId, resolveClaudeCodeRuntimeModel, resolveModel } from "../src/models.js";
+import { applyLongContext, buildModels, claudeCodeModelId, fillCatalogGaps, resolveClaudeCodeRuntimeModel, resolveModel, bridgeModelsNamed } from "../src/models.js";
 import { getModels } from "@earendil-works/pi-ai/compat";
 
 const PRO = { plan: "pro", longContextExtraUsage: false };
@@ -77,6 +77,75 @@ describe("MODELS projection", () => {
 	});
 });
 
+describe("fillCatalogGaps", () => {
+	const gap = { id: "claude-opus-9-1", name: "Claude Opus 9.1", copyOf: "claude-opus-9" };
+	const wanted = new Set(["claude-opus-9-1"]);
+
+	it("copies the predecessor's entry under the new id and name", () => {
+		const base = oneM("claude-opus-9", { thinkingLevelMap: { xhigh: "xhigh" } });
+		const filled = fillCatalogGaps([base], wanted, [gap]);
+		assert.deepEqual(find(filled, "claude-opus-9-1"), { ...base, id: "claude-opus-9-1", name: "Claude Opus 9.1" });
+		assert.equal(find(filled, "claude-opus-9"), base);
+	});
+
+	it("adds nothing the settings don't name", () => {
+		assert.deepEqual(fillCatalogGaps([oneM("claude-opus-9")], new Set(), [gap]).map((m) => m.id), ["claude-opus-9"]);
+	});
+
+	it("defers to the catalog once it ships the model", () => {
+		const shipped = oneM("claude-opus-9-1", { name: "From pi-ai" });
+		const filled = fillCatalogGaps([oneM("claude-opus-9"), shipped], wanted, [gap]);
+		assert.deepEqual(filled.filter((m) => m.id === "claude-opus-9-1"), [shipped]);
+	});
+
+	it("adds nothing when the predecessor is missing", () => {
+		assert.deepEqual(fillCatalogGaps([oneM("claude-opus-8")], wanted, [gap]).map((m) => m.id), ["claude-opus-8"]);
+	});
+
+	it("makes a named opus-5-6 a registered 1M model with opus-5-5's metadata", () => {
+		const registered = applyLongContext(buildModels(fillCatalogGaps(getModels("anthropic"), new Set(["claude-opus-5-6"]))), PRO);
+		const opus56 = find(registered, "claude-opus-5-6");
+		const opus55 = find(registered, "claude-opus-5-5");
+		assert.equal(opus56.name, "Claude Opus 5.6 1M");
+		assert.equal(opus56.contextWindow, 1000000);
+		assert.deepEqual(opus56.thinkingLevelMap, opus55.thinkingLevelMap);
+		assert.equal(resolveClaudeCodeRuntimeModel(opus56, PRO).cliModelId, "claude-opus-5-6[1m]");
+		assert.equal(resolveModel(registered, "opus")?.id, "claude-opus-5-6");
+	});
+
+	it("leaves opus-5-6 out where the settings don't name it", () => {
+		const registered = buildModels(fillCatalogGaps(getModels("anthropic"), new Set(["claude-opus-5-5"])));
+		assert.equal(find(registered, "claude-opus-5-6"), undefined);
+		assert.equal(resolveModel(registered, "opus")?.id, "claude-opus-5-5");
+	});
+});
+
+describe("bridgeModelsNamed", () => {
+	const named = (settings, roles = {}) => [...bridgeModelsNamed("claude-bridge", settings, roles)];
+
+	it("takes the default model only under this provider", () => {
+		assert.deepEqual(named({ defaultProvider: "claude-bridge", defaultModel: "claude-opus-5-6" }), ["claude-opus-5-6"]);
+		assert.deepEqual(named({ defaultProvider: "anthropic", defaultModel: "claude-opus-5-6" }), []);
+	});
+
+	it("takes enabledModels entries for this provider and ignores the rest", () => {
+		assert.deepEqual(named({ enabledModels: ["claude-bridge/claude-opus-5-6", "anthropic/claude-opus-9", "claude-opus-7", 3] }), ["claude-opus-5-6"]);
+	});
+
+	it("takes every role's default and eligible models, whatever the settings say", () => {
+		const roles = {
+			worker: { default: "claude-bridge/claude-opus-5-6", eligible: ["claude-bridge/claude-fable-5-2"] },
+			review: { default: "openai-codex/gpt-6.2-sol", eligible: ["claude-bridge/claude-opus-5-6"] },
+		};
+		assert.deepEqual(named({ defaultProvider: "openai-codex", defaultModel: "gpt-6.2-sol" }, roles), ["claude-opus-5-6", "claude-fable-5-2"]);
+	});
+
+	it("reads missing or malformed fields as naming nothing", () => {
+		assert.deepEqual(named({}), []);
+		assert.deepEqual(named({ defaultProvider: "claude-bridge", defaultModel: 5, enabledModels: "x" }, { worker: null, review: { eligible: "x" } }), []);
+	});
+});
+
 describe("resolveModel", () => {
 	const models = buildModels(getModels("anthropic"));
 
@@ -99,7 +168,7 @@ describe("resolveModel", () => {
 
 describe("Claude Code runtime policy", () => {
 	it("measured-1M ids send [1m] on every plan", () => {
-		for (const id of ["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5"]) {
+		for (const id of ["claude-opus-5-6", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5"]) {
 			assert.deepEqual(resolveClaudeCodeRuntimeModel(oneM(id), PRO), { cliModelId: `${id}[1m]`, contextWindow: 1000000 });
 		}
 	});

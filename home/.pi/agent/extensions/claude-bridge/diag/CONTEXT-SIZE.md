@@ -42,6 +42,15 @@ options and auth:
   `overageStatus: "rejected"`, `overageDisabledReason: "org_level_disabled"`
 - Date: 2026-09-28
 
+The Opus 5.6 rows come from a later run, same options and auth, with the
+`claude-opus-5-6` and `claude-opus-5-6[1m]` ids only:
+
+- Claude Agent SDK 0.3.308 driving Claude Code 2.1.354 (the first release that
+  knows Opus 5.6) through `pathToClaudeCodeExecutable`
+- Plan: Max, Extra Usage enabled (`organizationType: "claude_max"`,
+  `hasExtraUsageEnabled: true` in `~/.claude.json`)
+- Date: 2026-12-21
+
 ## Served context windows
 
 Four conditions, each run with the probe above. Values are tokens; `1M` =
@@ -53,6 +62,8 @@ the footnote below the table).
 |---------------------------|------------------|-----------------|------------------|-----------------|
 | `claude-sonnet-5-5`       | 1M               | 1M              | —                | —               |
 | `claude-sonnet-5-5[1m]`  | 1M               | 1M              | —                | —               |
+| `claude-opus-5-6`         | —                | —               | —                | 1M              |
+| `claude-opus-5-6[1m]`    | —                | —               | —                | 1M              |
 | `claude-opus-5-5`         | 1M               | 1M              | 1M               | —               |
 | `claude-opus-5-5[1m]`    | 1M               | 1M              | 1M               | —               |
 | `claude-opus-5`           | 1M               | 1M              | 200K             | —               |
