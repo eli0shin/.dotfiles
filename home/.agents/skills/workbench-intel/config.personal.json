@@ -7,7 +7,23 @@
   },
   "collectors": {
     "daily-evidence": {
-      "whatsapp": true
+      "whatsapp": true,
+      "slack_event_channels": {
+        "T041V0SMM": {
+          "url": "https://baltimoretech.slack.com",
+          "channels": {
+            "C073VTBRC": "meetups-and-events",
+            "C041V0SP3": "announcements"
+          }
+        },
+        "T04CSTKMT": {
+          "url": "https://dctech.slack.com",
+          "channels": {
+            "C04F23Z27": "meetups-and-events",
+            "C04CSTKN1": "dctech-announce"
+          }
+        }
+      }
     }
   }
 }

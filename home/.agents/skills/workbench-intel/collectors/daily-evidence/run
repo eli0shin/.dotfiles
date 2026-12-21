@@ -44,6 +44,8 @@ MAX_THREADS = 40  # Slack threads read per run
 RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
 MAX_CHATS = 40  # WhatsApp chats read per run
 WHATSAPP_READ = "50"  # of each chat's newest messages; the last message alone decides replied or open
+EVENT_POST_DAYS = 30  # event channels are read this far back every run, and a post stays this long after it
+EVENT_POST_READ = "200"  # top-level posts per event channel per run
 MAX_SEARCH_PAGES = 5
 MAX_DEPLOYMENT_PAGES = 5  # of 100 deployments, per repo per run
 FINAL_STATUSES = {"success", "failure", "error", "inactive"}  # a deployment in any other status is read again
@@ -55,6 +57,9 @@ REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 SLACK_ID = re.compile(r"^[A-Z][A-Z0-9]{5,}$")
 SLACK_TS = re.compile(r"^\d{9,10}\.\d{1,6}$")
+SLACK_PROFILE = re.compile(r"^\w[\w.-]*$")  # a slackcli profile name, passed as --workspace
+SLACK_WORKSPACE_URL = re.compile(r"^https://[\w-]+\.slack\.com$")
+SLACK_JOINED = re.compile(r"^<@[A-Z0-9]+> has (joined|left) the channel$")
 WHATSAPP_JID = re.compile(r"^[\w.+-]+@[\w.]+$")
 # slackcli search prints no JSON when nothing matches, only this line among its progress on stderr.
 NO_MESSAGES = re.compile(r"^(?:✔\s*)?No messages found$")
@@ -164,13 +169,15 @@ def snippet(text: str, limit: int = 160) -> str:
 
 
 class Run:
-    def __init__(self, workbench: Path, now: datetime, ledger: dict, left_out: set[str] = frozenset(), whatsapp: bool = False):
+    def __init__(self, workbench: Path, now: datetime, ledger: dict, left_out: set[str] = frozenset(), whatsapp: bool = False,
+                 event_channels: dict | None = None):
         self.workbench = workbench
         self.now = now
         self.ledger = ledger
         self.left_out = left_out  # repo owners whose PRs and deploys are neither read nor recorded
         self.whatsapp = whatsapp  # whether WhatsApp is a source, from the collector's settings
         self.whatsapp_reads: dict[str, str] = {}  # chat key -> the chat's last-message date as this run read it
+        self.event_channels = event_channels or {}  # workspace ID -> its event channels, from the collector's settings
         # After a long pause the run reads at most the daily update's week, and its coverage says so.
         self.since = max(parse(ledger.get("covers_through")) or now - FIRST_WINDOW, now - FIRST_WINDOW)
         self.previous: dict = ledger.get("items", {})
@@ -243,6 +250,22 @@ def whatsapp_on() -> bool:
     merged config): on only when it is true. The personal profile turns it on."""
     settings = json.loads(os.environ.get("WORKBENCH_INTEL_SETTINGS") or "{}")
     return settings.get("whatsapp") is True
+
+
+def slack_event_channels() -> dict:
+    """The collector's `slack_event_channels` setting: per workspace ID, its `url` and the `channels`
+    (ID -> name) where community events are posted. Entries that don't validate are left out."""
+    settings = json.loads(os.environ.get("WORKBENCH_INTEL_SETTINGS") or "{}")
+    found = {}
+    for workspace, entry in (settings.get("slack_event_channels") or {}).items():
+        channels = entry.get("channels") if isinstance(entry, dict) else None
+        if not SLACK_ID.match(str(workspace)) or not isinstance(channels, dict):
+            continue
+        url = entry.get("url") if SLACK_WORKSPACE_URL.match(str(entry.get("url") or "")) else None
+        named = {c: str(n or c) for c, n in channels.items() if SLACK_ID.match(str(c))}
+        if named:
+            found[workspace] = {"url": url, "channels": named}
+    return found
 
 
 def drop_whatsapp(ledger: dict) -> None:
@@ -586,22 +609,58 @@ def collect_github(run: Run) -> None:
 # --- Slack ------------------------------------------------------------------
 
 
-def slack_thread(channel: str, root: str, direct: bool, since_ts: str) -> list[dict]:
+def slack_workspaces() -> list[dict]:
+    """Each workspace slackcli is signed in to, read through one stored profile: the default
+    workspace first, through the default profile when a workspace has several."""
+    listed = command(["slackcli", "auth", "list", "--json"])
+    chosen: dict[str, dict] = {}
+    for profile in sorted(listed.get("workspaces") or [], key=lambda p: not p.get("is_default")):
+        ident, name = str(profile.get("workspace_id") or ""), str(profile.get("profile") or "")
+        if SLACK_ID.match(ident) and SLACK_PROFILE.match(name) and ident not in chosen:
+            chosen[ident] = {"id": ident, "profile": name, "default": not chosen,
+                             "name": " ".join(str(profile.get("workspace_name") or ident).split())}
+    if not chosen:
+        raise SourceError("slackcli auth list: no workspace signed in")
+    return list(chosen.values())
+
+
+def slack_sources(run: Run) -> list:
+    """One source per signed-in workspace, so a workspace whose session lapsed is its own gap. When
+    the workspaces can't be listed, each one the ledger knows (or `slack`, for none) fails alone."""
+    try:
+        try:
+            workspaces = slack_workspaces()
+        except (KeyError, TypeError, ValueError, AttributeError) as err:
+            raise SourceError(f"slackcli auth list: unexpected output ({type(err).__name__}: {err})"[:300])
+    except SourceError as err:
+        def unlisted(run: Run, err: SourceError = err) -> None:
+            raise err
+        known = [name for name in run.ledger.get("sources") or {} if name.startswith("slack (")]
+        return [(name, unlisted) for name in known or ["slack"]]
+    return [(f"slack ({ws['name']})", lambda run, ws=ws: collect_slack(run, ws)) for ws in workspaces]
+
+
+def slack_thread(workspace: dict, channel: str, root: str, direct: bool, since_ts: str) -> list[dict]:
     if not SLACK_ID.match(channel) or not SLACK_TS.match(root):
         raise SourceError(f"bad Slack reference {channel}:{root}")
+    where = f"--workspace={workspace['profile']}"
     if direct:  # a DM is answered in the conversation, not in a thread
-        found = command(["slackcli", "conversations", "read", channel, f"--oldest={since_ts}", "--limit=200", "--json"])
+        found = command(["slackcli", "conversations", "read", channel, where, f"--oldest={since_ts}", "--limit=200", "--json"])
     else:
-        found = command(["slackcli", "conversations", "read", channel, f"--thread-ts={root}", "--limit=200", "--json"])
+        found = command(["slackcli", "conversations", "read", channel, where, f"--thread-ts={root}", "--limit=200", "--json"])
     return found.get("messages") or []
 
 
-def collect_slack(run: Run) -> None:
-    identity = command(["slackcli", "auth", "whoami", "--json"])
+def collect_slack(run: Run, workspace: dict) -> None:
+    """Mentions of Eli in one workspace, and whether he replied. Items keep their workspace, so each
+    is re-read there; one recorded before the collector read more than one is the default's."""
+    source = f"slack ({workspace['name']})"
+    profile = f"--workspace={workspace['profile']}"
+    identity = command(["slackcli", "auth", "whoami", profile, "--json"])
     me = identity.get("user_id") or ""
     if identity.get("status") != "ok" or not SLACK_ID.match(me):
         raise SourceError(f"slackcli auth whoami: {identity.get('status') or 'no identity'}")
-    since = run.window("slack")
+    since = run.window(source)
     after = (since - OVERLAP - timedelta(days=1)).astimezone(EASTERN).date().isoformat()
     floor = (since - OVERLAP).timestamp()
     asks: dict[str, dict] = {}
@@ -610,7 +669,7 @@ def collect_slack(run: Run) -> None:
     last = None
     for page in range(1, MAX_SEARCH_PAGES + 1):
         # Oldest first, so a cut-off search leaves only newer mentions for the next run.
-        found = command(["slackcli", "search", "messages", f"<@{me}> after:{after}", "--limit=100", f"--page={page}",
+        found = command(["slackcli", "search", "messages", f"<@{me}> after:{after}", profile, "--limit=100", f"--page={page}",
                          "--sort=timestamp", "--sort-dir=asc", "--json"], none_found=NO_MESSAGES)
         for match in found.get("matches") or []:
             ts, user = str(match.get("ts") or ""), match.get("user") or ""
@@ -641,6 +700,8 @@ def collect_slack(run: Run) -> None:
     known = {}
     for key, item in run.open_previous("slack").items():
         facts = item.get("facts", {})
+        if (facts.get("workspace") or (workspace["id"] if workspace["default"] else None)) != workspace["id"]:
+            continue
         if key not in asks:
             known[key] = {"ts": facts.get("mention_ts") or "0", "root": facts.get("root"), "channel": facts.get("channel"),
                           "direct": facts.get("direct", False), "where": facts.get("where"), "from": facts.get("from"),
@@ -657,21 +718,22 @@ def collect_slack(run: Run) -> None:
     rechecks = sorted(known.items(), key=lambda kv: kv[1]["checked"])[: MAX_THREADS - len(read)]
     if len(rechecks) < len(known):
         notes.append(f"{len(known) - len(rechecks)} open mentions weren't re-checked this run; they stay as last read")
+    notes += read_event_posts(run, workspace)
     if notes:
-        run.sources["slack"] = {"state": "incomplete", "error": "; ".join(notes)}
+        run.sources[source] = {"state": "incomplete", "error": "; ".join(notes)}
         if cut:
-            run.sources["slack"]["through"] = iso(datetime.fromtimestamp(cut, timezone.utc))
+            run.sources[source]["through"] = iso(datetime.fromtimestamp(cut, timezone.utc))
 
     for key, ask in read + rechecks:
         previous = run.previous.get(key, {}).get("facts", {})
         latest = max(float(ask["ts"]), float(previous.get("mention_ts") or 0))
-        messages = slack_thread(ask["channel"], ask["root"], ask["direct"], ask["ts"])
+        messages = slack_thread(workspace, ask["channel"], ask["root"], ask["direct"], ask["ts"])
         replies = [m for m in messages if m.get("user") == me and SLACK_TS.match(str(m.get("ts"))) and float(m["ts"]) > latest]
         mentioned_at = datetime.fromtimestamp(latest, timezone.utc)
         update = {
-            "key": key, "kind": "slack", "title": f"Slack mention from {ask['from']} in {ask['where']}",
+            "key": key, "kind": "slack", "title": f"Slack mention from {ask['from']} in {ask['where']} ({workspace['name']})",
             "url": ask["permalink"], "state": "open", "activity": iso(mentioned_at),
-            "facts": {"channel": ask["channel"], "root": ask["root"], "mention_ts": f"{latest:.6f}", "mentioned_at": iso(mentioned_at),
+            "facts": {"workspace": workspace["id"], "channel": ask["channel"], "root": ask["root"], "mention_ts": f"{latest:.6f}", "mentioned_at": iso(mentioned_at),
                       "direct": ask["direct"], "where": ask["where"], "from": ask["from"], "text": ask["text"],
                       "checked": iso(run.now)},
         }
@@ -679,6 +741,43 @@ def collect_slack(run: Run) -> None:
             update["state"] = "replied"
             update["resolution"] = f"Eli replied {eastern(parse(replies[0]['ts']))}"
         run.updates.append(update)
+
+
+def read_event_posts(run: Run, workspace: dict) -> list[str]:
+    """Every top-level post of the last EVENT_POST_DAYS in the workspace's event channels (the
+    `slack_event_channels` setting), each an observation until it is that old. Whether its event is
+    still ahead is in its text, for the reader to judge. Returns notes on what wasn't read."""
+    config = run.event_channels.get(workspace["id"])
+    if not config:
+        return []
+    notes = []
+    oldest = str(int((run.now - timedelta(days=EVENT_POST_DAYS)).timestamp()))
+    for channel, name in config["channels"].items():
+        found = command(["slackcli", "conversations", "read", channel, f"--workspace={workspace['profile']}", f"--oldest={oldest}",
+                         "--exclude-replies", f"--limit={EVENT_POST_READ}", "--json"])
+        if found.get("has_more"):
+            notes.append(f"#{name} had more than {EVENT_POST_READ} posts in {EVENT_POST_DAYS} days; only the newest were read")
+        names = {u.get("id"): u.get("real_name") or u.get("name") for u in found.get("users") or [] if isinstance(u, dict)}
+        for message in found.get("messages") or []:
+            ts, body = str(message.get("ts") or ""), (message.get("text") or "").strip()
+            if not SLACK_TS.match(ts) or SLACK_JOINED.match(body):
+                continue
+            # A bare link says what the event is only in its unfurl.
+            unfurls = [f"[{a['title']}" + (f": {a['text']}]" if a.get("text") else "]")
+                       for a in message.get("attachments") or [] if isinstance(a, dict) and a.get("title")]
+            text = snippet(" ".join([body, *unfurls]), 600)
+            if not text:
+                continue
+            posted = parse(ts)
+            author = names.get(message.get("user")) or message.get("username") or message.get("user") or "a bot"
+            run.updates.append({
+                "key": f"slack-post:{channel}:{ts}", "kind": "event-post", "state": "observed",
+                "title": f"Post by {author} in #{name} ({workspace['name']})",
+                "url": f"{config['url']}/archives/{channel}/p{ts.replace('.', '')}" if config["url"] else None,
+                "activity": iso(posted), "expires": iso(posted + timedelta(days=EVENT_POST_DAYS)),
+                "facts": {"workspace": workspace["id"], "channel": channel, "ts": ts, "posted_at": iso(posted), "from": author, "text": text},
+            })
+    return notes
 
 
 # --- mail -------------------------------------------------------------------
@@ -895,7 +994,7 @@ def collect_reminders(run: Run) -> None:
 SOURCES = [
     ("action items", collect_action_items),
     ("github", collect_github),
-    ("slack", collect_slack),
+    ("slack", None),  # one source per signed-in workspace (slack_sources)
     ("mail", collect_mail),
     ("whatsapp", collect_whatsapp),  # only when its setting is on
     ("calendar", collect_calendar),
@@ -904,7 +1003,13 @@ SOURCES = [
 
 
 def sources_for(run: Run) -> list:
-    return [(name, collect) for name, collect in SOURCES if name != "whatsapp" or run.whatsapp]
+    sources = []
+    for name, collect in SOURCES:
+        if name == "slack":
+            sources += slack_sources(run)
+        elif name != "whatsapp" or run.whatsapp:
+            sources.append((name, collect))
+    return sources
 
 
 # --- corrections ------------------------------------------------------------
@@ -1086,6 +1191,11 @@ def render(run: Run, unread: list[str], covers_from: str) -> str:
         + last_read(i, run.now, "replies")
         for i in asks
     ])
+    # Newest first; the reader judges from each post's text which events are still ahead.
+    posts = sorted((i for i in items if i.get("kind") == "event-post"), key=lambda i: i.get("activity") or "", reverse=True)
+    section(f"Slack event channel posts, last {EVENT_POST_DAYS} days", [
+        f"- {line_for(i)}, {eastern(parse(i.get('activity')))}: \"{i['facts']['text']}\"" for i in posts
+    ])
     schedule = sorted(by_kind("event"), key=lambda i: i["facts"].get("start") or "")
     section("Today's calendar", [f"- {i['phase']} **{i['title']}**" + (" (tentative)" if i["facts"].get("status") == "tentative" else "") for i in schedule]
             + [f"- Out: **{i['title']}**, {i['phase']}" for i in sorted(by_kind("ooo"), key=lambda i: i["facts"].get("start") or "")]
@@ -1151,7 +1261,7 @@ def main() -> int:
     whatsapp = whatsapp_on()
     if not whatsapp:
         drop_whatsapp(ledger)
-    run = Run(workbench, now, ledger, owners, whatsapp)
+    run = Run(workbench, now, ledger, owners, whatsapp, slack_event_channels())
     if run.since > now + timedelta(minutes=1):
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3
