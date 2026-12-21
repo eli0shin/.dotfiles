@@ -44,7 +44,7 @@ Check it against the ticket and the planning with Eli: every acceptance criterio
 
 - **It matches:** click Approve. Sparky rewrites the card to "Approved by …" and starts building.
   ```bash
-  ~/.agents/skills/sparky-handoff/scripts/slack-click-button C0B7X5NRH08 <card-ts> work_order_approve --yes
+  ~/.agents/skills-work/sparky-handoff/scripts/slack-click-button C0B7X5NRH08 <card-ts> work_order_approve --yes
   ```
 - **It drifts:** reply in the thread with the correction. Sparky posts a revised spec card; read that one too.
 

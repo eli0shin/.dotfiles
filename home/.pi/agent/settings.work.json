@@ -1,6 +1,7 @@
 {
   "defaultProvider": "claude-bridge",
   "defaultModel": "claude-opus-5-5",
+  "skills": ["~/.agents/skills-work"],
   "enabledModels": [
     "claude-bridge/claude-opus-5-5",
     "claude-bridge/claude-sonnet-5-5",

@@ -1,6 +1,7 @@
 {
   "defaultProvider": "claude-bridge",
   "defaultModel": "claude-opus-5-5",
+  "skills": ["~/.agents/skills-personal"],
   "compaction": {
     "modelOverrides": {
       "opencode-go/deepseek-v4-pro": { "reserveTokens": 500000 },
