@@ -67,8 +67,8 @@ printf 'PASS: packages for other platforms are skipped without a warning\n'
 for cmd in claude opencode; do
     jq -e --arg cmd "$cmd" '.[] | select(.command == $cmd)
         | (.check | length > 0)
-          and (.platforms.linux.install | test("mise unuse --global " + $cmd))
-          and (.platforms.linux.update | test("mise unuse --global " + $cmd))
+          and (.platforms.linux.install | test("mise-unuse-global.sh\" " + $cmd + "$"))
+          and (.platforms.linux.update | test("mise-unuse-global.sh\" " + $cmd + "$"))
           and (.install | test("mise") | not) and (.update | test("mise") | not)' \
         "$REPO_DIR/packages/bash-packages.json" >/dev/null || {
         echo "FAIL: $cmd is not kept out of mise on Linux" >&2
@@ -92,3 +92,30 @@ check claude || { echo 'FAIL: native claude does not count as installed' >&2; ex
 install -m 0755 /dev/null "$home/.opencode/bin/opencode"
 check opencode || { echo 'FAIL: native opencode does not count as installed' >&2; exit 1; }
 printf 'PASS: only native claude and opencode installs count, and Linux drops their mise entries\n'
+
+# The mise entry is removed only when the global config declares the tool:
+# `mise unuse` warns when it removes nothing, and the update runs daily.
+mise_bin="$TEST_ROOT/mise-bin"
+mkdir -p "$mise_bin"
+cat > "$mise_bin/mise" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MISE_LOG"
+if [[ "$*" == "ls --global --json $MISE_DECLARED" ]]; then
+    printf '[{"version": "1.0.0"}]\n'
+elif [[ "$1 $2" == 'ls --global' ]]; then
+    printf '[]\n'
+fi
+STUB
+chmod +x "$mise_bin/mise"
+export MISE_LOG="$TEST_ROOT/mise.log" MISE_DECLARED=claude
+unuse() { PATH="$mise_bin:$PATH" bash "$REPO_DIR/scripts/mise-unuse-global.sh" "$1"; }
+: > "$MISE_LOG"
+unuse claude
+grep -qxF 'unuse --global claude' "$MISE_LOG" || { echo 'FAIL: a declared tool was not removed from mise' >&2; exit 1; }
+: > "$MISE_LOG"
+unuse opencode
+! grep -q '^unuse' "$MISE_LOG" || { echo 'FAIL: mise unuse ran for a tool mise does not declare' >&2; exit 1; }
+mkdir -p "$TEST_ROOT/no-mise"
+PATH="$TEST_ROOT/no-mise" "$BASH" "$REPO_DIR/scripts/mise-unuse-global.sh" claude ||
+    { echo 'FAIL: removing a mise entry failed without mise' >&2; exit 1; }
+printf 'PASS: mise entries are removed only when declared\n'

@@ -16,8 +16,8 @@
     "update": "claude update",
     "platforms": {
       "linux": {
-        "install": "curl -fsSL https://claude.ai/install.sh | bash && { ! command -v mise >/dev/null || mise unuse --global claude; }",
-        "update": "claude update && { ! command -v mise >/dev/null || mise unuse --global claude; }"
+        "install": "curl -fsSL https://claude.ai/install.sh | bash && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" claude",
+        "update": "claude update && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" claude"
       }
     }
   },
@@ -28,8 +28,8 @@
     "update": "opencode upgrade",
     "platforms": {
       "linux": {
-        "install": "curl -fsSL https://opencode.ai/v2/install | bash && { ! command -v mise >/dev/null || mise unuse --global opencode; }",
-        "update": "\"$HOME/.opencode/bin/opencode\" upgrade && { ! command -v mise >/dev/null || mise unuse --global opencode; }"
+        "install": "curl -fsSL https://opencode.ai/v2/install | bash && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" opencode",
+        "update": "\"$HOME/.opencode/bin/opencode\" upgrade && \"$DOTFILES_DIR/scripts/mise-unuse-global.sh\" opencode"
       }
     }
   },
