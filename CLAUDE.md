@@ -71,6 +71,15 @@ Arrays concatenate, objects deep merge. Run `dot merge` or `dot stow` to regener
 
 Markdown layers are appended in the same order, each after a blank line. An empty or whitespace-only layer adds nothing, so empty profile variants leave the output identical to the base. Example: `home/.pi/agent/AGENTS.base.md` + `AGENTS.work.md`/`AGENTS.personal.md` + `AGENTS.local.md` -> `AGENTS.md`. Edit the layers, never the generated `AGENTS.md`. Directories with an allowlist `.gitignore` (such as `home/.pi/agent/`) must allow the base and profile layers, not the generated file.
 
+### Skill Folders
+
+Agent skills live in three folders under `home/.agents/`:
+- `skills/` - global; Pi discovers `~/.agents/skills` on every machine
+- `skills-work/` - work-only; loaded through `skills` in `home/.pi/agent/settings.work.json`
+- `skills-personal/` - personal-only; loaded through `skills` in `home/.pi/agent/settings.personal.json`
+
+The profile folders are siblings of `skills/`, not inside it, because Pi discovers `SKILL.md` recursively under `~/.agents/skills`.
+
 ### Package Management
 
 Two package types with profile variants:
