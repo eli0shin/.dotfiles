@@ -49,13 +49,21 @@ if tool == "gh":
         if out == "FAIL":  # one path the token can't read
             print("gh: HTTP 403: Resource not accessible", file=sys.stderr); sys.exit(1)
 elif tool == "slackcli":
-    if args[:2] == ["auth", "whoami"]:
-        out = {"status": "ok", "user_id": "U0ELI0001"}
+    workspace = opt("--workspace")  # a profile; the default workspace's answers are the top-level fixtures
+    if (workspace or "") in fx.get("workspace_fail", {}):  # "" fails a call that takes no workspace
+        print(fx["workspace_fail"][workspace or ""], file=sys.stderr); sys.exit(1)
+    if args[:2] == ["auth", "list"]:
+        out = {"workspaces": fx["workspaces"]}
+    elif args[:2] == ["auth", "whoami"]:
+        out = {"status": "ok", "user_id": fx.get("workspace_me", {}).get(workspace, "U0ELI0001")}
     elif args[:2] == ["search", "messages"]:
         if "search_raw" in fx:  # exactly what slackcli printed, JSON or not
             raw = fx["search_raw"]
             sys.stdout.write(raw["stdout"]); sys.stderr.write(raw["stderr"]); sys.exit(raw["code"])
-        out = {"matches": fx["mentions"], "page": 1, "pages": 1}
+        out = {"matches": fx.get("workspace_mentions", {}).get(workspace, fx["mentions"]), "page": 1, "pages": 1}
+    elif args[:2] == ["conversations", "read"] and "--exclude-replies" in args:  # a channel's posts since --oldest
+        channel = fx.get("channels", {}).get(args[2], {"messages": []})
+        out = {**channel, "messages": [m for m in channel["messages"] if float(m["ts"]) > float(opt("--oldest"))]}
     elif args[:2] == ["conversations", "read"]:
         out = {"messages": fx["threads"].get(f"{args[2]}:{opt('--thread-ts')}", [])}
 elif tool == "apple":
@@ -76,6 +84,9 @@ BLOCKER_PR = "https://github.com/example-org/gears/pull/7"
 MERGE_SHA = "a" * 40
 THREAD = "C0SYNTH01:1797606000.000100"  # 2026-12-18T15:00:00Z
 TRACKED_THREAD = "C0SYNTH02:1797602400.000200"  # 2026-12-18T14:00:00Z
+SLACK = "slack (Example)"  # the one signed-in workspace's source
+EXAMPLE = {"profile": "T0EXAMPLE", "workspace_id": "T0EXAMPLE", "workspace_name": "Example", "auth_type": "browser", "is_default": True}
+OTHER = {"profile": "T0OTHER01", "workspace_id": "T0OTHER01", "workspace_name": "Other Place", "auth_type": "browser", "is_default": False}
 
 FIXTURES = {
     "open": [
@@ -88,6 +99,7 @@ FIXTURES = {
         BLOCKER_PR: {"state": "OPEN", "title": "Gear config"},
     },
     "api": {},
+    "workspaces": [EXAMPLE],
     "mentions": [
         {"ts": "1797606000.000100", "user": "U0ALEX001", "username": "alex",
          "channel": {"id": "C0SYNTH01", "name": "widgets", "is_im": False},
@@ -121,7 +133,7 @@ TICKETS = {
 
 READS = [
     ("gh", "search", "prs"), ("gh", "pr", "view"), ("gh", "api"),
-    ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
+    ("slackcli", "auth", "list"), ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
     ("apple", "mail", "search"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
 ]
 
@@ -151,6 +163,8 @@ class DailyEvidenceTests(Harness):
             if call[:2] == ["gh", "api"]:
                 self.assertIn(call[3:], ([], ["--jq", "{status: .status}"]), "gh api takes only a GET path")
                 self.assertNotIn("-X", call)
+            if call[0] == "slackcli" and call[1:3] != ["auth", "list"]:
+                self.assertEqual(sum(arg.startswith("--workspace=") for arg in call), 1, f"no one workspace: {shlex.join(call)}")
         return result
 
     def calls(self):
@@ -202,9 +216,9 @@ class DailyEvidenceTests(Harness):
 
         digest = self.digest()
         self.assertIn("Covers-From: 2026-12-11T15:30:00Z\nCovers-Through: 2026-12-18T15:30:00Z\n", digest)
-        self.assertIn("Sources: action items ok, github ok, slack ok, mail ok, calendar ok, reminders ok", digest)
+        self.assertIn("Sources: action items ok, github ok, slack (Example) ok, mail ok, calendar ok, reminders ok", digest)
         self.assertIn("nothing here has been sent anywhere", digest)
-        self.assertIn('**Slack mention from alex in #widgets**', self.section("Mentions and mail with no reply from Eli seen"))
+        self.assertIn('**Slack mention from alex in #widgets (Example)**', self.section("Mentions and mail with no reply from Eli seen"))
         self.assertIn('"<@U0ELI0001> can you review the widget schema?"', self.section("Mentions and mail with no reply from Eli seen"))
         calendar = self.section("Today's calendar")
         self.assertIn("10:00 AM – 10:15 AM **Standup**", calendar)
@@ -276,6 +290,112 @@ class DailyEvidenceTests(Harness):
                       [(e["change"], e["detail"]) for e in self.ledger()["events"] if e["key"] == f"slack:{TRACKED_THREAD}"])
         self.assertEqual(sum(e["key"] == f"slack:{THREAD}" for e in self.ledger()["events"]), 1)
         self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
+
+    # --- more than one workspace ------------------------------------------
+
+    OTHER_THREAD = "C0OTHER01:1797606300.000100"
+
+    def sign_in_other(self):
+        self.fixtures["workspaces"] = [OTHER, EXAMPLE]  # the default is read first wherever it is listed
+        self.fixtures["workspace_me"] = {"T0OTHER01": "U0ELI0002"}
+        self.fixtures["workspace_mentions"] = {"T0OTHER01": [
+            {"ts": "1797606300.000100", "user": "U0JO00001", "username": "jo", "channel": {"id": "C0OTHER01", "name": "meetups"},
+             "text": "<@U0ELI0002> coming on Thursday?", "permalink": "https://other.slack.com/archives/C0OTHER01/p1797606300000100"}]}
+        self.fixtures["threads"][self.OTHER_THREAD] = [{"ts": "1797606300.000100", "user": "U0JO00001", "text": "coming on Thursday?"}]
+
+    def test_each_signed_in_workspace_is_its_own_source_read_as_eli_there(self):
+        self.sign_in_other()
+        self.refresh("2026-12-18T15:30:00Z")
+        other = self.item(f"slack:{self.OTHER_THREAD}")
+        self.assertEqual((other["title"], other["facts"]["workspace"]), ("Slack mention from jo in #meetups (Other Place)", "T0OTHER01"))
+        self.assertEqual(self.item(f"slack:{THREAD}")["facts"]["workspace"], "T0EXAMPLE")
+        self.assertIn("slack (Example) ok, slack (Other Place) ok, mail ok", self.digest())
+        searches = [c for c in self.calls() if c[1:3] == ["search", "messages"]]
+        self.assertEqual([(c[3].split()[0], c[4]) for c in searches],
+                         [("<@U0ELI0001>", "--workspace=T0EXAMPLE"), ("<@U0ELI0002>", "--workspace=T0OTHER01")])
+        self.assertIn(["slackcli", "conversations", "read", "C0OTHER01", "--workspace=T0OTHER01", "--thread-ts=1797606300.000100",
+                       "--limit=200", "--json"], self.calls())
+
+        # One workspace's lapsed session is its own gap; the other still lands.
+        self.fixtures["workspace_fail"] = {"T0OTHER01": "HTTP 403"}
+        self.fixtures["threads"][THREAD].append({"ts": "1797608400.000300", "user": "U0ELI0001", "text": "done"})
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(self.ledger()["sources"]["slack (Other Place)"]["state"], "failed")
+        self.assertEqual(self.ledger()["sources"]["slack (Other Place)"]["through"], "2026-12-18T15:30:00Z")
+        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "ok")
+        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [(f"slack:{THREAD}", "replied")])
+        self.assertEqual(self.item(f"slack:{self.OTHER_THREAD}")["state"], "open")
+
+        # Its open mention is re-read in its own workspace, where Eli is a different user.
+        self.fixtures["workspace_fail"] = {}
+        self.fixtures["workspace_mentions"] = {"T0OTHER01": []}
+        self.fixtures["threads"][self.OTHER_THREAD].append({"ts": "1797609000.000100", "user": "U0ELI0002", "text": "yes!"})
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.events_at("2026-12-18T16:30:00Z"), [(f"slack:{self.OTHER_THREAD}", "replied")])
+        self.assertNotIn("## Gaps", self.digest())
+
+    def test_an_open_mention_recorded_before_workspaces_is_reread_in_the_default(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        ledger = self.ledger()
+        del ledger["items"][f"slack:{THREAD}"]["facts"]["workspace"]
+        write(self.workbench / NAME / "ledger.json", json.dumps(ledger, indent=2))
+        self.git("commit", "-qam", "a ledger from before workspaces")
+        self.sign_in_other()
+        self.fixtures["mentions"] = []
+        calls = len(self.calls())
+        self.refresh("2026-12-18T16:00:00Z")
+        reads = [c for c in self.calls()[calls:] if c[1:4] == ["conversations", "read", "C0SYNTH01"]]
+        self.assertEqual([c[4] for c in reads], ["--workspace=T0EXAMPLE"])
+        self.assertEqual(self.item(f"slack:{THREAD}")["facts"]["workspace"], "T0EXAMPLE")
+
+    def test_workspaces_that_cant_be_listed_are_each_a_gap(self):
+        self.sign_in_other()
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["workspace_fail"] = {"": "keychain locked"}  # `auth list` takes no workspace
+        self.refresh("2026-12-18T16:00:00Z")
+        sources = self.ledger()["sources"]
+        for name in (SLACK, "slack (Other Place)"):
+            self.assertEqual((sources[name]["state"], sources[name]["through"]), ("failed", "2026-12-18T15:30:00Z"))
+            self.assertIn("slackcli auth list: exit 1: keychain locked", sources[name]["error"])
+        self.assertNotIn("slack", sources)
+
+    # --- event channels -------------------------------------------------------
+
+    def test_event_channel_posts_are_observations_kept_for_thirty_days(self):
+        write(Path(self.env["WORKBENCH_INTEL_CONFIG"]), json.dumps({"collectors": {NAME: {"slack_event_channels": {
+            "T0EXAMPLE": {"url": "https://example.slack.com", "channels": {"C0EVENTS1": "meetups"}},
+            "T0NOTHERE": {"url": "https://elsewhere.slack.com", "channels": {"C0EVENTS9": "events"}},  # not signed in
+        }}}}))
+        self.fixtures["channels"] = {"C0EVENTS1": {"has_more": False, "messages": [
+            {"ts": "1797000000.000100", "user": "U0JO00001", "text": "<@U0JO00001> has joined the channel"},
+            {"ts": "1797000100.000200", "user": "U0JO00001", "text": "<https://luma.com/x|luma.com/x>",
+             "attachments": [{"title": "Holiday party · Luma", "text": "Dec 22 at 6pm,\nRemington"}, {"text": "no title"}]},
+            {"ts": "1797600000.000300", "user": "U0SAM0001", "text": "Code and coffee Saturday!"},
+        ], "users": [{"id": "U0JO00001", "name": "jo", "real_name": "Jo Park"}, {"id": "U0SAM0001", "name": "sam"}]}}
+        self.refresh("2026-12-18T15:30:00Z")
+        party = self.item("slack-post:C0EVENTS1:1797000100.000200")
+        self.assertEqual((party["kind"], party["state"], party["title"], party["url"], party["expires"]),
+                         ("event-post", "observed", "Post by Jo Park in #meetups (Example)",
+                          "https://example.slack.com/archives/C0EVENTS1/p1797000100000200", "2027-01-10T14:41:40Z"))
+        self.assertEqual(party["facts"]["text"], "<https://luma.com/x|luma.com/x> [Holiday party · Luma: Dec 22 at 6pm, Remington]")
+        self.assertIsNone(self.item("slack-post:C0EVENTS1:1797000000.000100"))  # a join says nothing
+        posts = self.section("Slack event channel posts, last 30 days")
+        self.assertLess(posts.index("Post by sam"), posts.index("Post by Jo Park"))  # newest first
+        self.assertNotIn("Holiday party", self.section("Mentions and mail with no reply from Eli seen"))
+        reads = [c for c in self.calls() if "--exclude-replies" in c]
+        self.assertEqual(reads, [["slackcli", "conversations", "read", "C0EVENTS1", "--workspace=T0EXAMPLE", "--oldest=1795015800",
+                                  "--exclude-replies", "--limit=200", "--json"]])
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
+
+        # Older than thirty days, a post leaves the evidence.
+        self.refresh("2027-01-11T15:30:00Z")
+        self.assertIsNone(self.item("slack-post:C0EVENTS1:1797000100.000200"))
+        self.assertIsNotNone(self.item("slack-post:C0EVENTS1:1797600000.000300"))
+
+        self.fixtures["channels"]["C0EVENTS1"]["has_more"] = True
+        self.refresh("2027-01-11T16:00:00Z")
+        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "incomplete")
+        self.assertIn("#meetups had more than 200 posts in 30 days; only the newest were read", self.section("Gaps", "2027-01-11"))
 
     # --- a changed fact, recorded once, with no verdict ----------------------
 
@@ -677,7 +797,7 @@ class DailyEvidenceTests(Harness):
         self.fixtures["fail"] = {"slackcli": "slack: invalid_auth"}
         self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
-        self.assertEqual(self.ledger()["sources"]["slack"]["through"], "2026-12-18T15:30:00Z")
+        self.assertEqual(self.ledger()["sources"][SLACK]["through"], "2026-12-18T15:30:00Z")
         # A mention made while Slack was unreadable, before the last run's end.
         late = {**FIXTURES["mentions"][0], "ts": "1797608400.000500", "channel": {"id": "C0SYNTH03", "name": "gears"},
                 "permalink": "https://example.slack.com/archives/C0SYNTH03/p1797608400000500"}
@@ -707,8 +827,8 @@ class DailyEvidenceTests(Harness):
         calls = len(self.calls())
         result = self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.ledger()["sources"]["slack"], {"state": "ok", "through": "2026-12-18T16:00:00Z"})
-        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
+        self.assertEqual(self.ledger()["sources"][SLACK], {"state": "ok", "through": "2026-12-18T16:00:00Z"})
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--workspace=T0EXAMPLE", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
                       self.calls()[calls:])
         self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
         self.assertEqual(self.item(f"slack:{THREAD}")["facts"]["checked"], "2026-12-18T16:00:00Z")
@@ -719,7 +839,7 @@ class DailyEvidenceTests(Harness):
         self.fixtures["search_raw"] = {"stdout": "", "stderr": "✔ No messages found\n", "code": 0}
         result = self.refresh("2026-12-18T15:30:00Z")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "ok")
+        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "ok")
         self.assertFalse(any(k.startswith("slack:") for k in self.ledger()["items"]))
 
     def test_search_output_that_only_looks_empty_is_still_a_slack_gap(self):
@@ -738,7 +858,7 @@ class DailyEvidenceTests(Harness):
                 self.fixtures["search_raw"] = raw
                 result = self.refresh(f"2026-12-18T15:{minute * 2 + 1:02d}:00Z")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                slack = self.ledger()["sources"]["slack"]
+                slack = self.ledger()["sources"][SLACK]
                 self.assertEqual(slack["state"], "failed")
                 self.assertEqual(slack["through"], f"2026-12-18T15:{minute * 2:02d}:00Z")  # the window is read again
                 self.assertIn("exit 1" if raw["code"] else "output isn't JSON", slack["error"])
@@ -760,7 +880,7 @@ class DailyEvidenceTests(Harness):
         slack = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack"]
         self.assertEqual(len(slack), 40)
         self.assertIn("slack:C0MANY0000:1797600000.000100", slack)  # the oldest are read first
-        source = self.ledger()["sources"]["slack"]
+        source = self.ledger()["sources"][SLACK]
         self.assertEqual(source["state"], "incomplete")
         self.assertEqual(source["through"], "2026-12-18T14:00:00Z")  # the first unread mention
         self.assertIn("read 40 of 45 new mention threads", self.section("Gaps"))
@@ -770,14 +890,14 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:00:00Z")
         slack = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack"]
         self.assertEqual(len(slack), 45)  # none lost
-        source = self.ledger()["sources"]["slack"]
+        source = self.ledger()["sources"][SLACK]
         self.assertEqual(source["through"], "2026-12-18T16:00:00Z")  # every mention read; only re-checks were short
         self.assertNotIn("new mention threads", source["error"])
         self.assertIn("5 open mentions weren't re-checked", source["error"])
         self.assertEqual(source["since"], "2026-12-18T15:30:00Z")  # short since the first short run
         self.refresh("2026-12-18T16:30:00Z")
-        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "incomplete")  # 45 open asks, 40 a run
-        self.assertEqual(self.ledger()["sources"]["slack"]["since"], "2026-12-18T15:30:00Z")
+        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "incomplete")  # 45 open asks, 40 a run
+        self.assertEqual(self.ledger()["sources"][SLACK]["since"], "2026-12-18T15:30:00Z")
         self.fixtures["mentions"] = []
         for n in range(5):  # Eli answers five; once 40 are open, every one is re-checked each run
             channel, ts = f"C0MANY{n:04d}", f"{1797600000 + 60 * n}.000100"
@@ -787,7 +907,7 @@ class DailyEvidenceTests(Harness):
         replied = [k for k, v in self.ledger()["items"].items() if v["kind"] == "slack" and v["state"] == "replied"]
         self.assertEqual(len(replied), 5)
         self.refresh("2026-12-18T18:00:00Z")
-        self.assertEqual(self.ledger()["sources"]["slack"]["state"], "ok")
+        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "ok")
 
     def test_open_asks_beyond_the_cap_are_rechecked_in_turn(self):
         self.fixtures["mentions"] = self.mentions(40)
@@ -797,7 +917,7 @@ class DailyEvidenceTests(Harness):
                                       "permalink": m["permalink"].replace("C0MANY", "C0NEW")}
                                      for m in self.mentions(35, start=1797607800)]
         self.refresh("2026-12-18T16:30:00Z")
-        error = self.ledger()["sources"]["slack"]["error"]
+        error = self.ledger()["sources"][SLACK]["error"]
         self.assertIn("read 30 of 35 new mention threads", error)  # 10 of 40 kept for re-checks
         self.assertIn("30 open mentions weren't re-checked this run; they stay as last read", error)
         checked = [v["facts"]["checked"] for k, v in self.ledger()["items"].items() if k.startswith("slack:")]
@@ -808,7 +928,7 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(len(items), 75)  # the 5 cut off by the cap were found from the cut
         # Least recently checked first: no open ask goes more than two runs unchecked.
         self.assertEqual([k for k, v in items.items() if v["facts"]["checked"] < "2026-12-18T17:00:00Z"], [])
-        self.assertIn("weren't re-checked", self.ledger()["sources"]["slack"]["error"])  # 75 open asks stay incomplete
+        self.assertIn("weren't re-checked", self.ledger()["sources"][SLACK]["error"])  # 75 open asks stay incomplete
 
     def test_an_old_open_mention_is_still_read_and_records_a_later_reply(self):
         self.refresh("2026-12-18T15:30:00Z")
@@ -816,7 +936,7 @@ class DailyEvidenceTests(Harness):
         self.fixtures["mentions"] = []
         calls = len(self.calls())
         self.refresh("2026-12-28T16:00:00Z")
-        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--workspace=T0EXAMPLE", "--thread-ts=1797606000.000100", "--limit=200", "--json"],
                       self.calls()[calls:])
         self.assertEqual(self.item(f"slack:{THREAD}")["state"], "open")
         self.assertEqual([e for e in self.events_at("2026-12-28T16:00:00Z") if e[0].startswith("slack:")], [])

@@ -48,6 +48,11 @@ if test -r "$HOME/.config/certs/homelab-local-ca.crt"
     set -gx NODE_EXTRA_CA_CERTS "$HOME/.config/certs/homelab-local-ca.crt"
 end
 
+# slackcli's login-auto signs in through a Chrome with device-bound sessions off (see the wrapper)
+if test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    set -gx SLACKCLI_BROWSER "$HOME/.local/bin/slackcli-browser"
+end
+
 # Set turborepo remote cache token
 set -gx TURBO_TOKEN c2F2ZS11cy10dXJibw==
 
