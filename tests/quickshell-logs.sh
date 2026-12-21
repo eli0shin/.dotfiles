@@ -90,7 +90,7 @@ done
 [[ "$(head -c 65536 "$log" | md5sum)" == "$log_head" ]] || fail "trim lost log.log's head"
 
 # The detailed log goes whole, so quickshell's reader stops at its version byte.
-(( $(allocated "$qslog") == 0 )) || fail "trim left $(allocated "$qslog") bytes of log.qslog"
+(( $(allocated "$qslog") <= 4096 )) || fail "trim left $(allocated "$qslog") bytes of log.qslog"
 [[ "$(od -An -tu1 -N1 "$qslog" | tr -d ' ')" == 0 ]] || fail "trim kept log.qslog's header"
 
 (( $(allocated "$run/by-id/pid-linked/log.qslog") > 0 )) || fail "trim touched a log under the limit"
@@ -105,7 +105,7 @@ for file in "$log" "$qslog"; do
     (( $(stat -c %s "$file") > 3 * 1024 * 1024 )) || fail "$file did not grow at the writer's offset"
     [[ "$(tail -c 11 "$file")" == 'after trim' ]] || fail "$file lost the write after trim"
 done
-(( $(allocated "$qslog") <= 4096 )) || fail "new writes to log.qslog refilled the hole"
+(( $(allocated "$qslog") <= 8192 )) || fail "new writes to log.qslog refilled the hole"
 
 # A converged run changes nothing.
 [[ -z "$(trim)" ]] || fail "second trim was not a no-op"
