@@ -29,7 +29,7 @@ import {
   type Question,
 } from "./questions/store.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
-import { chiefRole, onRoleChange, refreshChiefRole, setCoordinationRole, setPrWatchHolds } from "./chief-of-staff/registry.ts";
+import { chiefRole, errandOwner, onRoleChange, refreshChiefRole, setCoordinationRole, setPrWatchHolds } from "./chief-of-staff/registry.ts";
 import { handsOnLabelPublisher } from "./hands-on/label.ts";
 import {
   readWorkerDirection,
@@ -1386,6 +1386,14 @@ export default function prWatch(pi: ExtensionAPI): void {
       !state.orchestrationSessionId && !state.workerOrchestrationSessionId;
   }
 
+  // Who ends a routine turn with yield_turn: an orchestrator, the Chief's
+  // holder, and an errand's session that is neither a worker nor the Chief.
+  function yieldsTurns(): boolean {
+    if (state.orchestrationSessionId) return true;
+    if (isChief()) return chiefRole(currentSessionId) === "held";
+    return !state.workerOrchestrationSessionId && errandOwner(currentSessionId);
+  }
+
   // Exported for spawn-worker, message-worker and orchestrator.ts, only while
   // this session holds its orchestrator role.
   function exportOrchestrationSessionId(): void {
@@ -1413,7 +1421,7 @@ export default function prWatch(pi: ExtensionAPI): void {
           ? ["ask_orchestrator", WORKER_DIRECTION_TOOL]
           : isChief()
             ? [...questionTools, ...(chiefRole(currentSessionId) === "held" ? ["yield_turn"] : [])]
-            : ["orchestrate", ...questionTools];
+            : ["orchestrate", ...questionTools, ...(errandOwner(currentSessionId) ? ["yield_turn"] : [])];
     // The Chief has no watch tools; other sessions get them back in place.
     const chief = isChief();
     const active = pi.getActiveTools();
@@ -4888,7 +4896,8 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   // Asked to write nothing, models still close a routine turn with a status
   // line. A terminating tool gives them a way to end it: Pi skips the model
-  // call that would follow. Orchestrators and the Chief of Staff have it.
+  // call that would follow. Orchestrators, the Chief of Staff and errands
+  // (sessions the Chief started with start_errand) have it.
   pi.registerTool({
     name: "yield_turn",
     label: "Yield",
@@ -4896,7 +4905,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     parameters: Type.Object({}),
     executionMode: "sequential",
     async execute() {
-      if (!state.orchestrationSessionId && !(isChief() && chiefRole(currentSessionId) === "held")) throw new Error("This session is not an orchestrator or the Chief of Staff");
+      if (!yieldsTurns()) throw new Error("This session is not an orchestrator, an errand or the Chief of Staff");
       return { content: [{ type: "text", text: "Yielded." }], details: undefined, terminate: true };
     },
   });

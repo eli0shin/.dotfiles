@@ -12,6 +12,7 @@ import chiefMail, {
   ASSIGN_TOOL,
   ASSIGNMENTS_TOOL,
   DIRECTION_TOOL,
+  ERRAND_TALK_CONTRACT,
   SET_DIRECTION_TOOL,
   UNLINK_TOOL,
   ERRAND_TOOL,
@@ -26,7 +27,7 @@ import chiefMail, {
   type RosterSession,
 } from "../chief-of-staff/mail-extension.ts";
 import type { MailTransport } from "../chief-of-staff/courier.ts";
-import { setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
+import { errandOwner, setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-delegation-tests-"));
 after(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -170,14 +171,18 @@ function piSession(sessionId: string, options: {
     sent,
     branch,
     // One run: the session writes a reply, or fails, and settles.
-    async run(reply: string, settle: { stopReason?: string; errorMessage?: string; aborted?: boolean } = {}) {
+    // `yielded` ends it with yield_turn, after any text.
+    async run(reply: string, settle: { stopReason?: string; errorMessage?: string; aborted?: boolean; yielded?: boolean } = {}) {
       await handlers.get("agent_start")?.({}, ctx);
       branch.push({
         type: "message",
         id: `m${++entries}`,
         message: {
           role: "assistant",
-          content: reply ? [{ type: "text", text: reply }] : [],
+          content: [
+            ...(reply ? [{ type: "text", text: reply }] : []),
+            ...(settle.yielded ? [{ type: "toolCall", id: `y${entries}`, name: "yield_turn", arguments: {} }] : []),
+          ],
           stopReason: settle.stopReason ?? "stop",
           ...(settle.errorMessage ? { errorMessage: settle.errorMessage } : {}),
         },
@@ -1386,4 +1391,72 @@ test("assignments record the evidence they act on, and each dispatch names the o
     await chief.shutdown();
     setChiefRole("chief-evidence", undefined);
   }
+});
+
+test("an errand follows the talk-to-the-user contract: a turn it yields reaches the Chief as nothing, its result still does", async () => {
+  const root = machineRoot("quiet-errand");
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t1", sessionId: "chief-quiet", this: true })]);
+  const { launcher } = fakeLauncher(root);
+  const chief = chiefSession("chief-quiet", root, { roster, launcher, newSessionId: () => "errand-quiet" });
+  const session = peerSession("routed-quiet", root);
+  listing.sessions.push(rosterSession({ terminal: "t5", sessionId: "routed-quiet", title: "Routed" }));
+  const errand = peerSession("errand-quiet", root);
+  const reports = () => chief.sent.filter((item) => /Report: automatic/.test(item.message.content));
+  try {
+    await chief.start();
+    await chief.call(ERRAND_TOOL, { title: "Rename the photos", task: "Rename the synthetic photos by date.", expected: "The photos renamed, with a count." });
+    await chief.call(ASSIGN_TOOL, { session: "routed-quiet", title: "Tidy the notes", task: "Tidy the synthetic notes.", expected: "Tidied." });
+    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-quiet", title: "Rename the photos" }));
+    await chief.tick();
+    await errand.start();
+    await session.start();
+
+    // The errand's instructions carry the contract, and PR Watch learns it owns an errand.
+    const sections = await errand.sections();
+    assert.ok(sections.chief_of_staff_assignment?.includes(ERRAND_TALK_CONTRACT));
+    assert.match(ERRAND_TALK_CONTRACT, /A turn that starts from harness input is \*\*silent\*\*/);
+    assert.match(ERRAND_TALK_CONTRACT, /calling yield_turn, alone, as its last call/);
+    assert.match(ERRAND_TALK_CONTRACT, /A question for the user goes through ask_user alone/);
+    assert.equal(errandOwner("errand-quiet"), true);
+    // A session routed work with assign_session is no errand: no contract, no yield_turn.
+    assert.doesNotMatch((await session.sections()).chief_of_staff_assignment ?? "", /Talk to the user|yield_turn/);
+    assert.equal(errandOwner("routed-quiet"), false);
+
+    await errand.tick();
+    await chief.tick();
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // A turn it ends with yield_turn, narration and all, sends the Chief nothing.
+    await errand.run("Checked the folder; renaming next.", { yielded: true });
+    await errand.run("", { yielded: true });
+    await chief.tick();
+    await chief.tick();
+    assert.equal(reports().length, 0);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // Its result run still reaches the Chief, as does a failure.
+    await errand.run("Renamed 42 photos by date.");
+    await chief.tick();
+    assert.equal(reports().length, 1);
+    assert.match(lastText(chief), /Assignment: a1 · errand · "Rename the photos" · now reported[\s\S]*Renamed 42 photos by date\./);
+    await errand.run("", { stopReason: "error", errorMessage: "Provider overloaded." });
+    await chief.tick();
+    assert.equal(reports().length, 2);
+    assert.match(lastText(chief), /Provider overloaded\./);
+
+    // Once the errand is resolved, the session is an ordinary one again.
+    await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "Accepted." });
+    await chief.tick();
+    await errand.tick();
+    assert.equal(errandOwner("errand-quiet"), false);
+    assert.equal((await errand.sections()).chief_of_staff_assignment, undefined);
+  } finally {
+    await chief.shutdown();
+    await errand.shutdown();
+    await session.shutdown();
+    setChiefRole("chief-quiet", undefined);
+    setPrWatchHolds("errand-quiet", undefined);
+    setPrWatchHolds("routed-quiet", undefined);
+  }
+  assert.equal(errandOwner("errand-quiet"), false, "shutting down lets the errand flag go");
 });

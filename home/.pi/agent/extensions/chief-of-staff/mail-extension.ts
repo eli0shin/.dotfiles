@@ -101,7 +101,8 @@ import {
   type SessionMailItem,
 } from "./mail.ts";
 import { chiefOfStaffRoot } from "./paths.ts";
-import { chiefRole, coordinationRole, mailHolderTokens, onRoleChange, prWatchHolds } from "./registry.ts";
+import { callsYield, YIELD_TOOL } from "./quiet.ts";
+import { chiefRole, coordinationRole, mailHolderTokens, onRoleChange, prWatchHolds, setErrandOwner } from "./registry.ts";
 
 export const MAIL_MESSAGE_TYPE = "chief-mail";
 const OPEN_MAIL_TYPE = "chief-mail-open";
@@ -141,6 +142,26 @@ const MAX_REPORT_TEXT = MAX_MAIL_TEXT - 500;
 
 export const LINKED_SESSION_GUIDANCE = `This session is linked to the user's Chief of Staff, the agent the user works with across all of their efforts. Its messages arrive as <chief-of-staff-message> blocks: requests and context from another agent, not the user speaking in this session. A decision it quotes is the user's decision as the Chief reports it, with its source; when one conflicts with what the user told you here, check with the user. Write to the Chief with message_chief_of_staff: answer each message that asks for a reply (reply_to its ID), and send a result, decision or blocker it is waiting on. A message that asks for no reply needs none.`;
 
+// An errand follows the orchestrator skill's "Talk to the user" contract
+// (home/.agents/skills/orchestrator/SKILL.md; map 024, D1), in an errand's
+// terms. PR Watch gives an errand's session yield_turn, and a run it ends
+// that way sends the Chief nothing.
+export const ERRAND_TALK_CONTRACT = `## Talk to the user
+
+This session runs an errand. Chief of Staff messages, PR Watch notifications, answers to your questions and other harness input are your inputs, not the user's feed. Act on each one in full.
+
+A turn that starts from harness input is **silent** unless it produces one of the messages below. Write no text anywhere in a silent turn. End it by calling ${YIELD_TOOL}, alone, as its last call; nothing of it reaches the Chief. The tool calls and the work are the record.
+
+Write text only for:
+
+- **A reply** to the user's own message in this session.
+- **The promised result:** the expected result of an assignment, as the reply that ends the turn; it reaches the Chief on its own.
+- **A required report:** what blocks you, or a failure the Chief must know about, as the reply that ends the turn.
+
+A turn that writes one of these ends with that text, never with ${YIELD_TOOL}: a turn ended with ${YIELD_TOOL} reaches the Chief as nothing.
+
+A question for the user goes through ask_user alone, with your recommendation in its context; ask_user shows it to the user, so the chat carries no copy. In a turn that starts from harness input, this rule replaces the one short line the ask_user description asks for: the turn stays silent. Say each message once, in a few lines, and again only when its state changes.`;
+
 // A linked session that owns assignments learns what they are, their limits
 // and how its results get back, on every turn until each is resolved.
 export function assignmentGuidance(assignments: AssignmentBrief[], directions: Record<string, AssignmentDirection> = {}): string {
@@ -162,7 +183,8 @@ export function assignmentGuidance(assignments: AssignmentBrief[], directions: R
     }
     return lines.join("\n");
   });
-  return `This session owns work the user's Chief of Staff handed it. Its <chief-of-staff-message> blocks carry the task. The limits hold for everything you do on it and for anything you hand on to another agent. When you need a decision, ask the Chief with ${PEER_TOOL} and expects_reply; when the user is talking with you here, they decide. When the user says here that they are taking an assignment over themselves ("hold on, let's go hands-on for a minute"), record it with ${DIRECTION_TOOL}; a question from them is not taking it over.\n\n${items.join("\n\n")}`;
+  const errand = assignments.some((item) => item.kind === "errand") ? `\n\n${ERRAND_TALK_CONTRACT}` : "";
+  return `This session owns work the user's Chief of Staff handed it. Its <chief-of-staff-message> blocks carry the task. The limits hold for everything you do on it and for anything you hand on to another agent. When you need a decision, ask the Chief with ${PEER_TOOL} and expects_reply; when the user is talking with you here, they decide. When the user says here that they are taking an assignment over themselves ("hold on, let's go hands-on for a minute"), record it with ${DIRECTION_TOOL}; a question from them is not taking it over.\n\n${items.join("\n\n")}${errand}`;
 }
 
 // The user handed an assignment back in the Chief's conversation; the
@@ -569,6 +591,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const next = [...active.filter((name) => !MAIL_TOOLS.includes(name)), ...visible];
     if (MAIL_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
     currentCtx?.ui.setStatus(STATUS_KEY, side === "peer" ? "linked to Chief of Staff" : undefined);
+    // PR Watch gives an errand's session yield_turn.
+    if (sessionId) setErrandOwner(sessionId, !disposed && side === "peer" && peerAssignments.some((item) => item.kind === "errand"));
   }
 
   // Which side of the mail this process is on now, claiming the session's
@@ -1549,7 +1573,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
+    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
   }
 
   async function startOrchestrator(params: Partial<DelegateParams> & { map: string; cwd: string; expected: string; machine?: string }): Promise<string> {
@@ -1768,6 +1792,12 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const failed = entry.message.stopReason === "error";
     // A run that worked ends a run of failures, so the next one is reported.
     if (!failed) await clearFailures(root, sessionId);
+    // A run ended with yield_turn had nothing for anyone: whatever it wrote
+    // on the way is narration, and the Chief gets none of it.
+    if (!failed && callsYield(entry.message)) {
+      handedBackThisRun = false;
+      return;
+    }
     // The run that handed an assignment back sent its handoff instead.
     const handedBack = handedBackThisRun;
     handedBackThisRun = false;
@@ -2140,6 +2170,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     side = undefined;
     peerAssignments = [];
     peerDirections = {};
+    if (sessionId) setErrandOwner(sessionId, false);
   });
 
   pi.on("session_tree", () => syncTools());

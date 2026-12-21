@@ -22,6 +22,8 @@ type Registry = {
   prWatchHolds: Map<string, boolean>;
   // Tokens of the mail holders in this process, live until they release.
   mailHolderTokens: Set<string>;
+  // Sessions whose Chief mail holder here owns an open errand.
+  errandOwners: Set<string>;
 };
 
 const REGISTRY = Symbol.for("dotfiles.chief-of-staff.registry");
@@ -38,6 +40,7 @@ function registry(): Registry {
   record.refreshers ??= new Map();
   record.prWatchHolds ??= new Map();
   record.mailHolderTokens ??= new Set();
+  record.errandOwners ??= new Set();
   return record as Registry;
 }
 
@@ -116,4 +119,19 @@ export function setPrWatchHolds(sessionId: string, holds: boolean | undefined): 
 
 export function mailHolderTokens(): Set<string> {
   return registry().mailHolderTokens;
+}
+
+// Set by the Chief's mail while this process holds a session's mail and the
+// session owns an open errand (start_errand). PR Watch gives such a session
+// yield_turn, for the errand's talk-to-the-user contract (map 024, D1).
+export function errandOwner(sessionId: string | undefined): boolean {
+  return sessionId ? registry().errandOwners.has(sessionId) : false;
+}
+
+export function setErrandOwner(sessionId: string, owns: boolean): void {
+  const owners = registry().errandOwners;
+  if (owners.has(sessionId) === owns) return;
+  if (owns) owners.add(sessionId);
+  else owners.delete(sessionId);
+  notify(sessionId);
 }
