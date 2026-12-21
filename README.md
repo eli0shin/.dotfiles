@@ -183,16 +183,30 @@ journalctl --user -u dotfiles-quickshell-logs.service
 
 On Linux machines with systemd, `dot service start` installs the
 `dotfiles-update.timer` systemd user timer. It runs `dot update` around 04:00
-every day, or at the next boot after a missed run, and logs to the journal. The
-service runs `dot` through the login shell so it finds tools on the same PATH an
-interactive session does. Setup also enables lingering, so the timer runs while
-you are logged out. Unattended runs need passwordless sudo for the steps that
-use it.
+every day, or at the next boot after a missed run, and logs to the journal.
+Setup also enables lingering, so the timer runs while you are logged out.
 
 ```bash
-bash tests/dot-update.sh   # Linux with systemd only
 systemctl --user start dotfiles-update.service   # run one update now
 journalctl --user -u dotfiles-update.service
+```
+
+Linux machines without systemd, such as the devbox container, get a user
+crontab entry instead, and need a running cron daemon. It runs at 04:17 and
+appends to `~/.local/state/dotfiles/update.log`, which rotates to
+`update.log.1` past 1 MiB.
+
+```bash
+bash ~/.dotfiles/scripts/services/dot-update.sh run   # run one update now
+tail -f ~/.local/state/dotfiles/update.log
+```
+
+Either way `dot` runs through the login shell, so it finds tools on the same
+PATH an interactive session does. Unattended runs need passwordless sudo for
+the steps that use it.
+
+```bash
+bash tests/dot-update.sh   # Linux only
 ```
 
 After the Brewfiles, `dot package install` upgrades every outdated formula

@@ -62,7 +62,7 @@ systemd_dir="$root/run-systemd"
 mkdir -p "$systemd_dir"
 with_systemd() {
     DOT_UPDATE_UNIT_DIR="$units" DOT_UPDATE_SYSTEMD_RUN_DIR="$systemd_dir" PATH="$stub:$PATH" \
-        bash "$script" "$@"
+        bash "$script" install
 }
 
 with_systemd >/dev/null
@@ -114,8 +114,9 @@ without_systemd >/dev/null
 # A changed entry replaces the old one.
 sed -i 's/^17 4/0 3/' "$root/crontab"
 without_systemd >/dev/null
-[[ "$(grep -c 'dotfiles-update' "$root/crontab")" -eq 1 ]] && grep -qxF "$entry" "$root/crontab" \
-    || fail "install did not replace the stale entry: $(cat "$root/crontab")"
+if [[ "$(grep -c 'dotfiles-update' "$root/crontab")" -ne 1 ]] || ! grep -qxF "$entry" "$root/crontab"; then
+    fail "install did not replace the stale entry: $(cat "$root/crontab")"
+fi
 
 # With no cron daemon running, install fails so setup warns.
 rm "$root/cron-running"
@@ -146,7 +147,9 @@ rm "$root/dot-status"
 head -c 300 /dev/zero > "$log"
 without_systemd run
 [[ "$(stat -c %s "$log.1")" -eq 300 ]] || fail "run did not rotate the full log"
-grep -q 'exited 0' "$log" && (( $(stat -c %s "$log") < 300 )) || fail "run did not start a new log"
+if ! grep -q 'exited 0' "$log" || (( $(stat -c %s "$log") >= 300 )); then
+    fail "run did not start a new log"
+fi
 
 # --- Neither: install reports the skip and fails, so setup warns ---
 bare="$root/bare"
