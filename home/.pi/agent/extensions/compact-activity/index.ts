@@ -87,14 +87,24 @@ function collapsibleState(component: Component): CollapsibleState | undefined {
 }
 
 // herdr-core delivers its notices (a terminal exited, a message from another
-// terminal, ...) as plain user messages wrapped in <hc>…</hc>. Only messages made
+// terminal, ...) as plain user messages wrapped in <hc>…</hc>; a message from
+// another terminal names its sender, <hc from="t2y5">…</hc>. Only messages made
 // wholly of such notices count; anything else the user typed stays as it is.
-const HC_NOTICE = /^\s*(?:<hc>(?:(?!<\/?hc>)[\s\S])*<\/hc>\s*)+$/;
+const HC_OPEN = String.raw`<hc((?:\s+[\w-]+="[^"]*")*)\s*>`;
+const HC_TAG = String.raw`(?:<hc(?:\s[^>]*)?>|<\/hc>)`;
+const HC_NOTICE = new RegExp(String.raw`^\s*(?:${HC_OPEN}(?:(?!${HC_TAG})[\s\S])*<\/hc>\s*)+$`);
+const HC_PARTS = new RegExp(String.raw`${HC_OPEN}([\s\S]*?)<\/hc>`, "g");
 
 function hcNoticeText(component: Component | undefined): string | undefined {
   if (!(component instanceof UserMessageComponent)) return undefined;
   const text = (component as unknown as { text?: unknown }).text;
-  return typeof text === "string" && HC_NOTICE.test(text) ? text.replace(/<\/?hc>/g, "").trim() : undefined;
+  if (typeof text !== "string" || !HC_NOTICE.test(text)) return undefined;
+  // Keep who sent it: the tag's attributes lead the notice as "from t2y5".
+  return [...text.matchAll(HC_PARTS)].map(([, attributes, body]) => {
+    const header = [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => `${name} ${value}`)
+      .join(" · ");
+    return header ? `${header}\n${body.trim()}` : body.trim();
+  }).join("\n\n");
 }
 
 // A stand-in that draws an hc notice as a collapsible "▸ hc" message, so it joins

@@ -512,12 +512,13 @@ test("hc notices fold into the activity group around them as one collapsed line"
   const pi = "<hc>work-mac/t2n4 workmac-pi exited (exit 0). Last lines:\n   32979 /tmp/pi-cmds.json\nRead: hc read work-mac/t2n4</hc>";
   const children = [assistant([{ type: "text", text: "Merged and verified. Resolving ticket 015." }]),
     ...run(20), tool("read"), ...Array.from({ length: 8 }, (_, i) => message(`message-${i}`)), ...run(6),
-    ...user(stow), ...run(3), ...user(pi), ...run(4), message("worker-message"), ...run(5), message("worker-message")];
+    ...user(stow), ...run(3), ...user(pi), ...run(4), message("worker-message"), ...run(5), message("worker-message"),
+    ...user('<hc from="t2y5">Check-in from the chief of staff: how is ticket 015 going?</hc>')];
   const { chat } = setup(children);
   const output = lines(chat);
-  assert.deepEqual(output.filter((line) => line.includes("+")), [" + 38 commands, 1 read, 12 messages"]);
-  assert.match(output.join("\n"), /Resolving ticket 015\.\n\n \+ 38 commands, 1 read, 12 messages$/);
-  assert.doesNotMatch(output.join("\n"), /hc|exited|Last lines/);
+  assert.deepEqual(output.filter((line) => line.includes("+")), [" + 38 commands, 1 read, 13 messages"]);
+  assert.match(output.join("\n"), /Resolving ticket 015\.\n\n \+ 38 commands, 1 read, 13 messages$/);
+  assert.doesNotMatch(output.join("\n"), /hc|exited|Last lines|Check-in/);
   assert.deepEqual(chat.children, children, "the transcript tree is not rewritten");
   assert.equal((children.find((child) => child instanceof UserMessageComponent) as unknown as { text: string }).text, stow,
     "the message the model receives is unchanged");
@@ -554,7 +555,9 @@ test("expanded groups show an hc notice in place as ▸ hc, toggled on its own",
 
 test("user messages that are not wholly hc notices stay as they are", () => {
   for (const text of ["USER MESSAGE", "USER MESSAGE <hc>a exited</hc>", "<hc>a exited</hc> USER MESSAGE",
-    "<hc>a exited</hc> USER MESSAGE <hc>b exited</hc>", "<hc>a <hc>nested</hc> exited</hc>"]) {
+    "<hc>a exited</hc> USER MESSAGE <hc>b exited</hc>", "<hc>a <hc>nested</hc> exited</hc>",
+    '<hc from="t2y5">a <hc from="t3">nested</hc> exited</hc>', 'USER MESSAGE <hc from="t2y5">review x.rs</hc>',
+    'Quoting <hc from="t3 lead">USER MESSAGE</hc> back']) {
     const { chat } = setup([tool(), ...user(text), tool("read")]);
     const output = lines(chat).join("\n");
     assert.match(output, /\+ 1 command\n[\s\S]*USER MESSAGE|\+ 1 command\n[\s\S]*nested/, text);
@@ -566,6 +569,16 @@ test("user messages that are not wholly hc notices stay as they are", () => {
   assert.deepEqual(lines(chat), ["", " + 1 command, 1 read, 1 message"]);
   view.resetExpansion(true);
   assert.match(lines(chat).join("\n"), /▾ hc\n.*a exited\n\n.*b exited/);
+
+  // Messages between terminals name their sender, which the opened notice keeps.
+  const from = setup([tool(), ...user('<hc from="t2y5">Check-in: how is it going?</hc>'),
+    ...user('<hc from="t3 lead" reach="hc send t3 when done or stuck">Review x.rs</hc>\n<hc>t2n4 exited</hc>'), tool("read")]);
+  assert.deepEqual(lines(from.chat), ["", " + 1 command, 1 read, 2 messages"]);
+  from.view.resetExpansion(true);
+  const output = lines(from.chat).join("\n");
+  assert.match(output, /▾ hc\n.*from t2y5\n.*Check-in: how is it going\?/);
+  assert.match(output, /▾ hc\n.*from t3 lead · reach hc send t3 when done or stuck\n.*Review x\.rs\n\n.*t2n4 exited/);
+  assert.doesNotMatch(output, /<\/?hc|from="/);
 });
 
 test("Pi's native expansion opens hc notices inside groups without opening the groups", () => {
