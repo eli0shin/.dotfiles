@@ -548,6 +548,15 @@ class FfsChangesTests(Harness):
         self.assertEqual(env["WORKBENCH_INTEL_SLACK_READER"], str(self.skills / "slack/scripts/read-conversation"))
         self.assertEqual(env["WORKBENCH_INTEL_GITHUB_REPO"], "")  # no clone, so github_pr needs an explicit repo
 
+    def test_hex_meetings_are_read_beside_macparakeets_when_present(self):
+        hex_dir = self.tmp / "Hex Meetings"
+        hex_dir.mkdir()
+        self.cli("refresh", "ffs-changes", WORKBENCH_INTEL_HEX_MEETINGS_DIR=str(hex_dir))
+        call = self.pi_call()
+        roots = [str(Path(p).resolve()) for p in call["env"]["WORKBENCH_INTEL_READ_ROOTS"].split(":")]
+        self.assertEqual(roots[2:], [str((self.tmp / "meetings").resolve()), str(hex_dir.resolve())])
+        self.assertIn(f"Hex meetings are under {hex_dir}, one Markdown file per meeting", call["argv"][-1])
+
     def test_github_pr_defaults_to_the_clones_origin(self):
         clone = self.tmp / "ffs-mono-repo"
         subprocess.run(["git", "init", "-q", str(clone)], check=True)
@@ -707,7 +716,7 @@ UNSUPPORTED = {"claim": "Eli: update the alerting dashboard.", "source": "Action
 EARLY = "2026-12-18T15:00:00Z"  # 10:00 AM Eastern
 
 
-class MeetingsTests(Harness):
+class MeetingsHarness(Harness):
     def setUp(self):
         super().setUp()
         self.env["WORKBENCH_INTEL_COLLECTORS_DIR"] = str(REAL_COLLECTORS)
@@ -732,9 +741,11 @@ class MeetingsTests(Harness):
 
     def recording(self, mid, created=EARLY, title="Widget report sync", status="completed", turns=TURNS,
                   results=(("01-Action Items & Decisions.md", ACTION_ITEMS), ("02-Summary.md", SUMMARY)), updated=None,
-                  calendar=True):
+                  calendar=True, duration_ms=None):
         folder = self.recordings / mid
         meeting = {"id": f"session-{mid.lower()}", "createdAt": created, "updatedAt": updated or created, "status": status, "title": title}
+        if duration_ms:
+            meeting["durationMs"] = duration_ms  # MacParakeet's createdAt is the recording's end
         write(folder / "manifest.json", json.dumps({"schema": "com.macparakeet.meeting-session", "meeting": meeting}))
         snapshot = {"title": title, "organizer": {"name": "Pat Example", "email": "pat@example.com"},
                     "attendees": [{"name": "Pat Example", "email": "pat@example.com"}, {"name": "Robin Sample", "email": "robin@example.com"}]}
@@ -783,6 +794,9 @@ class MeetingsTests(Harness):
         name = self.ledger()[mid]["artifact"]
         return self.git("show", f"HEAD:{name[:-3]}{suffix}")
 
+
+
+class MeetingsTests(MeetingsHarness):
     def test_pi_reads_one_meetings_copies_with_file_tools_only(self):
         self.recording("AAAA1111-0000")
         self.evidence_for("AAAA1111-0000", [DECISION])
@@ -1265,6 +1279,256 @@ class MeetingsTests(Harness):
 
     def test_collectors_lists_meetings(self):
         self.assertIn("meetings: Meeting evidence", self.cli("collectors").stdout)
+
+
+# A fictional Hex call: Hex labels Eli's microphone You and everyone else Them.
+HEX_TURNS = [
+    ("Them", "00:05", "Morning. Should the widget report export CSV?"),
+    ("You", "00:40", "Yes, CSV it is. I'll write the migration note by Friday."),
+    ("Them", "01:10", "Great, and we'll handle the alerting change."),
+    ("You", "01:30", "Thanks, talk soon."),
+]
+HEX_NOTES = "## Summary\n\nThe team chose CSV.\n\n_Written by a model; the transcript below has the details._"
+HEX_ID = "hex-2026-12-18T1500Z"  # its start minute in UTC: 10:00 AM Eastern
+HEX_COMMITMENT = {"kind": "commitment", "statement": "Eli writes the migration note by Friday.", "owner": "Eli", "owner_speaker": "You",
+                  "owner_status": "verified",
+                  "passages": [{"speaker": "You", "at": "00:40", "quote": "I'll write the migration note by Friday."}]}
+HEX_THEIRS = {"kind": "commitment", "statement": "Eli handles the alerting change.", "owner": "Eli", "owner_speaker": "Them",
+              "owner_status": "verified",
+              "passages": [{"speaker": "Them", "at": "01:10", "quote": "we'll handle the alerting change."}]}
+
+
+def stamp(moment):
+    return datetime.fromisoformat(moment.replace("Z", "+00:00")).timestamp()
+
+
+class HexMeetingsTests(MeetingsHarness):
+    def setUp(self):
+        super().setUp()
+        self.hex = self.tmp / "Hex Meetings"
+        self.hex.mkdir()
+        self.store = self.tmp / "hex-store"
+        # Hex writes the Mac's local time with no zone; the collector reads it as local time.
+        self.env.update({"WORKBENCH_INTEL_HEX_MEETINGS_DIR": str(self.hex), "WORKBENCH_INTEL_HEX_STORE": str(self.store),
+                         "TZ": "America/New_York"})
+
+    def export(self, title="Widget report sync", local="Friday, December 18, 2026, 10:00 AM", name="2026-12-18 1000",
+               duration="30:00", turns=HEX_TURNS, notes=None, attendees=("pat@example.com", "robin@example.com", "pat@example.com"),
+               modified="2026-12-18T15:31:00Z"):
+        lines = [f"# {title}", "", f"- **Date:** {local}", f"- **Duration:** {duration}", "- **App:** Zoom"]
+        if attendees:
+            lines.append("- **Attendees:** " + ", ".join(attendees))
+        lines.append("")
+        if notes:
+            lines += ["<!-- hex:notes -->", notes, "<!-- /hex:notes -->", ""]
+        lines += ["## Transcript", ""]
+        for speaker, at, words in turns:
+            lines += [f"**{speaker}** · {at}", words, ""]
+        path = write(self.hex / f"{name} {title}.md", "\n".join(lines))
+        os.utime(path, (stamp(modified), stamp(modified)))
+        return path
+
+    def held(self, created_ms, status="complete", **fields):
+        manifest = {"schema_version": 1, "id": f"{created_ms}-1", "title": "Zoom call", "status": status, "created_at_ms": created_ms, **fields}
+        write(self.store / manifest["id"] / "manifest.json", json.dumps(manifest))
+
+    def test_a_hex_export_is_evidence_with_you_as_eli(self):
+        path = self.export()
+        self.evidence_for(HEX_ID, [HEX_COMMITMENT, HEX_THEIRS])
+        result = self.refresh("2026-12-18T16:30:00Z")
+        self.assertIn("meetings: changed", result.stdout)
+        entry = self.ledger()[HEX_ID]
+        self.assertEqual((entry["state"], entry["artifact"], entry["recorded"]),
+                         ("processed", "meetings/2026-12-18-1000-hex.md", "2026-12-18T15:00:00Z"))
+        [call] = self.calls()
+        prompt = call["argv"][-1]
+        self.assertIn('"Widget report sync", recorded Dec 18 10:00 AM Eastern (2026-12-18T15:00:00Z) by Hex.', prompt)
+        self.assertIn("`You` is Eli's microphone, so it is Eli", prompt)
+        self.assertIn("`Them` is everyone else", prompt)
+        self.assertIn("(`Eli` for `You`, otherwise", prompt)
+        self.assertIn("empty: Hex produced no summary or action items", prompt)
+        material = next((self.state / "collectors/meetings/runs").iterdir()) / "material" / HEX_ID
+        transcript = (material / "transcript.md").read_text()
+        self.assertIn("**You · [00:40]**\n\nYes, CSV it is. I'll write the migration note by Friday.", transcript)
+        self.assertNotIn(str(self.hex), transcript)
+        self.assertEqual(json.loads((material / "calendar.json").read_text()),
+                         {"title": "Widget report sync", "organizer": None, "invitees": ["pat", "robin"]})
+        evidence = json.loads(self.artifact(HEX_ID, ".json"))
+        self.assertEqual((evidence["recorder"], evidence["source"], evidence["speakers"]), ("hex", str(path), ["You", "Them"]))
+        mine, theirs = evidence["items"]
+        self.assertEqual((mine["owner"], mine["owner_speaker"], mine["owner_status"]), ("Eli", "You", "verified"))
+        # Them is everyone but Eli, so an Eli owner on a Them turn is ambiguous.
+        self.assertEqual(theirs["owner_status"], "ambiguous")
+        self.assertIn("C2: owner downgraded from verified to ambiguous, owner Eli but speaker Them", evidence["checks"])
+        report = self.artifact(HEX_ID)
+        self.assertTrue(report.startswith("---\nRecorder: Hex\nRecording: hex-2026-12-18T1500Z\nRecorded: 2026-12-18T15:00:00Z\n"))
+        self.assertIn("# Widget report sync, Dec 18 10:00 AM", report)
+        self.assertIn("Speakers: You (Eli), Them.\nHex labels Eli's microphone You and all other audio Them", report)
+        self.assertIn("Invited (calendar, not identified speakers): pat, robin.", report)
+        self.assertNotIn("@example.com", report + json.dumps(evidence))
+        self.assertEqual(self.status("meetings")["latest_change"]["summary"],
+                         "Widget report sync, Dec 18 10:00 AM: 2 commitments, 1 ambiguous owner")
+
+        # A repeat run reads it again and changes nothing.
+        commits = self.subjects()
+        self.assertIn("meetings: unchanged", self.refresh("2026-12-18T17:00:00Z").stdout)
+        self.assertEqual((len(self.calls()), self.subjects()), (1, commits))
+
+    def test_hex_notes_are_awaited_then_a_late_note_or_new_title_revises_the_same_meeting(self):
+        self.export()
+        self.evidence_for(HEX_ID, [HEX_COMMITMENT])
+        self.refresh("2026-12-18T15:45:00Z")
+        self.assertEqual((self.ledger()[HEX_ID]["waiting_for"], self.calls()), ("results", []))
+        self.assertIn("1 awaiting results", self.status("meetings")["last_success"]["summary"])
+        self.refresh("2026-12-18T16:05:00Z")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("Results: none, transcript only", self.artifact(HEX_ID))
+
+        # Hex writes its notes into the export later: a revision of the same artifact.
+        self.export(notes=HEX_NOTES, modified="2026-12-18T16:20:00Z")
+        self.refresh("2026-12-18T16:30:00Z")
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Hex's generated Notes.", calls[1]["argv"][-1])
+        self.assertIn("what an earlier run saved for this meeting", calls[1]["argv"][-1])
+        report = self.artifact(HEX_ID)
+        self.assertIn("Results: Notes", report)
+        self.assertIn("Revision: 2", report)
+        files = sorted(self.git("ls-files", "meetings").split())
+        self.assertEqual(files, ["meetings/2026-12-18-1000-hex.json", "meetings/2026-12-18-1000-hex.md", "meetings/ledger.json"])
+
+        # Re-exported under its calendar title: the same start minute, so the same meeting, and nothing to redo.
+        for old in self.hex.iterdir():
+            old.unlink()
+        self.export(title="Widget report planning", notes=HEX_NOTES, modified="2026-12-18T16:40:00Z")
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(sorted(self.git("ls-files", "meetings").split()), files)
+
+    def test_a_meeting_both_apps_recorded_is_processed_once(self):
+        mid = "CAFE0000-0000"
+        # MacParakeet's createdAt is the end, 10:30 AM; Hex's Date line is the start, 10:00 AM.
+        self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T15:31:00Z", duration_ms=1_830_000)
+        path = self.export()
+        self.evidence_for(mid, [DECISION, COMMITMENT])
+        result = self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()], [mid])
+        ledger = self.ledger()
+        self.assertEqual(ledger[HEX_ID], {"title": "Widget report sync", "recorded": "2026-12-18T15:00:00Z", "state": "duplicate",
+                                          "same_as": mid, "transcript": str(path)})
+        self.assertEqual(sorted(self.git("ls-files", "meetings").split()),
+                         ["meetings/2026-12-18-1030-cafe0000.json", "meetings/2026-12-18-1030-cafe0000.md", "meetings/ledger.json"])
+        report = self.artifact(mid)
+        self.assertIn(f"Also recorded by Hex ({HEX_ID}): {path}. The same meeting, so its transcript isn't processed separately", report)
+        self.assertEqual(report.count("## Commitments"), 1)
+        self.assertEqual(json.loads(self.artifact(mid, ".json"))["also_recorded"],
+                         [{"recorder": "hex", "recording": HEX_ID, "transcript": str(path)}])
+        summary = self.status("meetings")["latest_change"]["summary"]
+        self.assertIn("Widget report sync, Dec 18 10:30 AM: 1 decision, 1 commitment", summary)
+        self.assertIn(f"Widget report sync, Dec 18 10:00 AM: the Hex recording of the same meeting as MacParakeet's {mid}, "
+                      "joined to its evidence", summary)
+        self.assert_no_gaps(result.stdout)
+        commits = self.subjects()
+        self.assertIn("meetings: unchanged", self.refresh("2026-12-18T17:00:00Z").stdout)
+        self.assertEqual((len(self.calls()), self.subjects()), (1, commits))
+
+    def test_a_hex_export_waits_for_macparakeet_and_joins_it(self):
+        mid = "CAFE1111-0000"
+        self.recording(mid, created="2026-12-18T15:00:00Z", status="recording", turns=None, results=None)
+        self.export(notes=HEX_NOTES)
+        self.refresh("2026-12-18T15:40:00Z")
+        self.assertEqual(self.ledger()[HEX_ID]["waiting_for"], "macparakeet")
+        self.assertIn("1 awaiting MacParakeet's recording of the same meeting", self.status("meetings")["last_success"]["summary"])
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T15:00:00Z")
+        self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T15:45:00Z", duration_ms=1_830_000)
+        self.evidence_for(mid, [DECISION])
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()], [mid])
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "duplicate")
+        self.assertIn("Also recorded by Hex", self.artifact(mid))
+
+    def test_a_late_macparakeet_recording_joins_the_hex_evidence(self):
+        mid = "CAFE2222-0000"
+        self.recording(mid, created="2026-12-18T15:00:00Z", status="recording", turns=None, results=None)
+        self.export(notes=HEX_NOTES)
+        self.evidence_for(HEX_ID, [HEX_COMMITMENT])
+        self.refresh("2026-12-18T16:40:00Z")  # past the hour a Hex export waits
+        self.assertEqual([c["meeting"] for c in self.calls()], [HEX_ID])
+        folder = self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T16:45:00Z", duration_ms=1_830_000)
+        self.refresh("2026-12-18T17:30:00Z")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual((self.ledger()[mid]["state"], self.ledger()[mid]["same_as"]), ("duplicate", HEX_ID))
+        self.assertNotIn("artifact", self.ledger()[mid])
+        self.assertIn(f"Also recorded by MacParakeet ({mid}): {folder}.", self.artifact(HEX_ID))
+        # Deleting the joined recording takes it off the evidence.
+        shutil.rmtree(folder)
+        self.refresh("2026-12-18T18:00:00Z")
+        self.assertEqual(self.ledger()[mid]["state"], "gone")
+        self.assertNotIn("Also recorded", self.artifact(HEX_ID))
+
+    def test_unrelated_meetings_from_both_apps_are_both_processed(self):
+        self.recording("CAFE3333-0000", created="2026-12-18T14:30:00Z", duration_ms=1_800_000)  # 9:00 – 9:30 AM
+        self.export()  # 10:00 – 10:30 AM
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(sorted(c["meeting"] for c in self.calls()), ["CAFE3333-0000", HEX_ID])
+
+    def test_an_unreadable_hex_folder_is_a_gap_and_keeps_what_it_had(self):
+        self.export()
+        self.refresh("2026-12-18T16:30:00Z")
+        self.recording("CAFE4444-0000", created="2026-12-18T16:40:00Z", duration_ms=600_000)
+        self.hex.chmod(0)  # as macOS does to a scheduled run without access to Documents
+        try:
+            result = self.refresh("2026-12-18T17:00:00Z")
+            gap = {"source": "Hex recordings", "state": "failed", "since": "2026-12-18T17:00:00Z", "through": "2026-12-18T16:30:00Z",
+                   "error": f"can't read Hex meetings at {self.hex}: Permission denied"}
+            self.assertEqual(self.last_result()["gaps"], [gap])
+            self.assert_reported_once(gap, result.stdout)
+            self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")  # not gone: its folder just couldn't be read
+            self.assertEqual(self.ledger()["CAFE4444-0000"]["state"], "processed")
+            self.assertIn("meetings: unchanged", self.refresh("2026-12-18T17:30:00Z").stdout)
+            self.assertEqual(self.last_result()["gaps"], [gap])  # still failing since 17:00
+        finally:
+            self.hex.chmod(0o755)
+        result = self.refresh("2026-12-18T18:00:00Z")
+        self.assert_no_gaps(result.stdout)
+        self.assertNotIn("unread", json.loads(self.git("show", "HEAD:meetings/ledger.json")))
+
+    def test_a_hex_recording_without_an_export_holds_coverage_then_stalls(self):
+        start_ms = int(stamp("2026-12-18T15:00:20Z") * 1000)
+        self.held(start_ms, status="recording")
+        self.refresh("2026-12-18T15:20:00Z")
+        self.assertEqual(self.ledger()[HEX_ID]["waiting_for"], "recording")
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T15:00:00Z")
+        self.held(start_ms, ended_at_ms=start_ms + 1_800_000, export_error="disk full")
+        result = self.refresh("2026-12-19T15:10:00Z")
+        self.assertIn("meetings: changed", result.stdout)
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "stalled")
+        self.assertIn("No transcript: Hex still had no transcript 24 hours after it began.", self.artifact(HEX_ID))
+        # The export lands after all: the same meeting, processed.
+        self.export(notes=HEX_NOTES, modified="2026-12-19T16:00:00Z")
+        self.refresh("2026-12-19T16:30:00Z")
+        self.assertEqual((self.ledger()[HEX_ID]["state"], self.ledger()[HEX_ID]["artifact"]),
+                         ("processed", "meetings/2026-12-18-1000-hex.md"))
+
+    def test_a_hex_meeting_before_the_last_coverage_is_still_collected(self):
+        self.refresh("2026-12-18T18:00:00Z")
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T18:00:00Z")
+        # Exports that predate this collector reading Hex: within the ledger's window, so collected.
+        self.export()
+        self.export(title="Last week", local="Friday, December 11, 2026, 10:00 AM", name="2026-12-11 1000",
+                    modified="2026-12-11T15:31:00Z")
+        self.refresh("2026-12-18T18:30:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()], [HEX_ID])  # Dec 11 predates the ledger's window
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")
+
+    def test_hex_alone_is_enough_when_macparakeet_is_missing(self):
+        shutil.rmtree(self.recordings)
+        self.export()
+        result = self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")
+        gap = self.last_result()["gaps"][0]
+        self.assertEqual((gap["source"], gap["state"]), ("MacParakeet recordings", "failed"))
+        self.assertIn("MacParakeet recordings missing at", result.stdout)
 
 
 # Stands in for pi-roster: prints $ROSTER_FIXTURE, or fails per $ROSTER_FAIL.

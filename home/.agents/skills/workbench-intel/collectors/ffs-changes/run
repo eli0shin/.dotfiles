@@ -40,7 +40,7 @@ Your tools are the only way to act. They read files in the Workbench, this run's
 Follow the skill with these changes for this run:
 - Window: exactly {since} – {until}. Use these as its bounds.
 - Gather is done. The dossier for the window is {dossier}; read all of it with read_file, paging with offset.
-- Where the skill reads a whole PR (`gh pr view`, `git show`), use github_pr, git_show, git_log or git_file. For a flag (`ldcli flags get`), use launchdarkly_flag. For meetings (`search-meetings`), use search_files and read_file under {meetings}; each meeting's `meeting.md` has a `createdAt`. For Slack (`slack`), use slack_search and slack_conversation. For Jira, use jira_issue.
+- Where the skill reads a whole PR (`gh pr view`, `git show`), use github_pr, git_show, git_log or git_file. For a flag (`ldcli flags get`), use launchdarkly_flag. For meetings (`search-meetings`), use search_files and read_file under {meetings}; each MacParakeet meeting's `meeting.md` has a `createdAt`, when it ended.{hex} For Slack (`slack`), use slack_search and slack_conversation. For Jira, use jira_issue.
 - Paths in the skill are relative to the Workbench, such as {workbench}/people.md and {workbench}/.agents/skills/ffs-changes/EXAMPLE.md.
 - Save with write_file and edit_file. Set `Covers-Through` in changes/efforts.md to exactly {until}. The runner commits `changes/` after you finish, so your work ends once efforts.md and any report are saved.
 - In place of sending Eli the report, make it your final reply: the saved report verbatim, or the one-line `Nothing material` report.
@@ -98,14 +98,31 @@ def github_repo(clone: Path) -> str | None:
     return match.group(1) if match else None
 
 
+def hex_dir() -> Path | None:
+    """Hex's meeting exports (its own setting, else ~/Documents/Hex Meetings), when there are any."""
+    folder = os.environ.get("WORKBENCH_INTEL_HEX_MEETINGS_DIR")
+    if not folder:
+        try:
+            settings = json.loads((Path.home() / "Library/Application Support/hex/settings.json").read_text())
+            folder = (settings.get("meetings") or {}).get("output_folder")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            folder = None
+    path = Path(folder if isinstance(folder, str) and folder.strip() else Path.home() / "Documents/Hex Meetings").expanduser()
+    try:
+        return path if path.is_dir() else None
+    except OSError:
+        return None
+
+
 def tool_env(workbench: Path, run_dir: Path) -> dict:
     """What the collector tools may reach; the model can't change any of it."""
     home = Path.home()
     meetings = Path(os.environ.get("WORKBENCH_INTEL_MEETINGS_DIR") or home / "Library/Application Support/MacParakeet/meeting-recordings")
+    hex_meetings = hex_dir()
     skills = Path(os.environ.get("WORKBENCH_INTEL_AGENTS_SKILLS") or home / ".agents/skills")
     clone = Path(os.environ.get("WORKBENCH_INTEL_FFS_REPO") or home / "code/ffs-mono-repo")
     return {
-        "WORKBENCH_INTEL_READ_ROOTS": ":".join(str(p) for p in (workbench, run_dir, meetings)),
+        "WORKBENCH_INTEL_READ_ROOTS": ":".join(str(p) for p in (workbench, run_dir, meetings, *([hex_meetings] if hex_meetings else []))),
         "WORKBENCH_INTEL_WRITE_ROOTS": str(workbench / "changes"),
         "WORKBENCH_INTEL_GIT_REPOS": f"ffs-mono-repo={clone}",
         "WORKBENCH_INTEL_SLACK_READER": str(skills / "slack/scripts/read-conversation"),
@@ -196,6 +213,8 @@ def main() -> int:
     prompt = PROMPT.format(
         since=utc(since), until=utc(until), workbench=workbench, dossier=dossier,
         meetings=tool_env(workbench, run_dir)["WORKBENCH_INTEL_READ_ROOTS"].split(":")[2],
+        hex=(f" Hex meetings are under {hex_dir()}, one Markdown file per meeting named for its local start time, with `You` for Eli."
+             if hex_dir() else ""),
         skill=(skill_dir / "SKILL.md").read_text().strip(),
     )
     before_reports = reports(changes)
