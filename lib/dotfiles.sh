@@ -92,12 +92,15 @@ cmd_merge() {
         info "Profile: $(cat "$profile_file")"
     fi
 
-    # Find all *.base.json files in home/ and settings/
+    # Find all *.base.json files in home/ and settings/, and *.base.md in home/
     local base_files
-    base_files=$(find "$DOTFILES_DIR/home" "$SETTINGS_DIR" -name "*.base.json" -type f 2>/dev/null || true)
+    base_files=$( {
+        find "$DOTFILES_DIR/home" "$SETTINGS_DIR" -name "*.base.json" -type f
+        find "$DOTFILES_DIR/home" -name "*.base.md" -type f
+    } 2>/dev/null || true)
 
     if [[ -z "$base_files" ]]; then
-        info "No config files to merge (no *.base.json files found)"
+        info "No config files to merge (no *.base.json or *.base.md files found)"
         return 0
     fi
 

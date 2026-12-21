@@ -10,7 +10,7 @@ complete -c dot -n "__fish_use_subcommand" -a "update" -d "Pull repo and run set
 complete -c dot -n "__fish_use_subcommand" -a "doctor" -d "Check installation health"
 complete -c dot -n "__fish_use_subcommand" -a "edit" -d "Open dotfiles in editor"
 complete -c dot -n "__fish_use_subcommand" -a "package" -d "Manage packages"
-complete -c dot -n "__fish_use_subcommand" -a "merge" -d "Merge config files (*.base.json)"
+complete -c dot -n "__fish_use_subcommand" -a "merge" -d "Merge config files (*.base.json, *.base.md)"
 complete -c dot -n "__fish_use_subcommand" -a "service" -d "Manage brew services"
 complete -c dot -n "__fish_use_subcommand" -a "pmset" -d "Manage power settings"
 complete -c dot -n "__fish_use_subcommand" -a "automount" -d "Manage macOS network automounts"
