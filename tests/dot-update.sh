@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Needs Linux: the installer does nothing elsewhere, and the cron run uses GNU stat.
-[[ "$(uname -s)" == Linux ]] || { echo 'SKIP: dot update schedule test needs Linux'; exit 0; }
-
 repo=$(cd "$(dirname "$0")/.." && pwd)
 script="$repo/scripts/services/dot-update.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# On macOS, install and run do nothing and succeed, before any Linux-only
+# lookup: the PATH holds only uname, so any other command fails.
+darwin="$root/darwin"
+mkdir -p "$darwin"
+printf '#!%s\necho Darwin\n' "$BASH" > "$darwin/uname"
+chmod +x "$darwin/uname"
+for mode in install run; do
+    output=$(PATH="$darwin" "$BASH" "$script" "$mode" 2>&1) \
+        || fail "$mode on macOS exited $?: $output"
+    [[ -z "$output" ]] || fail "$mode on macOS printed: $output"
+done
+rm -rf "$darwin"
+
+# The rest needs Linux: the cron run uses GNU stat.
+[[ "$(uname -s)" == Linux ]] || { echo 'PASS: dot update does nothing on macOS (SKIP: Linux schedule checks)'; exit 0; }
 
 # Stubs record their calls. The timer counts as enabled once `enable --now`
 # ran; lingering is on once `enable-linger` ran. The login shell is a stub too.

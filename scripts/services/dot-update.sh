@@ -14,6 +14,11 @@
 # by finding it on PATH. Does nothing on macOS.
 set -euo pipefail
 
+# Before any Linux-only lookup: macOS has no getent.
+if [[ "$(uname -s)" != Linux ]]; then
+    exit 0
+fi
+
 readonly unit=dotfiles-update
 readonly unit_dir="${DOT_UPDATE_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
 readonly systemd_run_dir="${DOT_UPDATE_SYSTEMD_RUN_DIR:-/run/systemd/system}"
@@ -118,9 +123,6 @@ install_cron() {
 }
 
 install() {
-    if [[ "$(uname -s)" != Linux ]]; then
-        return 0
-    fi
     if [[ -d "$systemd_run_dir" ]] && command -v systemctl >/dev/null 2>&1; then
         install_timer
     elif command -v crontab >/dev/null 2>&1; then
