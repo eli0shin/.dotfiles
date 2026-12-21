@@ -2,12 +2,14 @@ import {
   AssistantMessageComponent,
   CustomMessageComponent,
   ToolExecutionComponent,
+  UserMessageComponent,
   VERSION,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  Box,
   Container,
   MouseRegion,
   Spacer,
@@ -82,6 +84,41 @@ function collapsibleState(component: Component): CollapsibleState | undefined {
     collapsibleLabels.set(component, label);
   }
   return label === null ? undefined : { message: state.message, _expanded: state._expanded, label };
+}
+
+// herdr-core delivers its notices (a terminal exited, a message from another
+// terminal, ...) as plain user messages wrapped in <hc>…</hc>; a message from
+// another terminal names its sender, <hc from="t2y5">…</hc>. Only messages made
+// wholly of such notices count; anything else the user typed stays as it is.
+const HC_OPEN = String.raw`<hc((?:\s+[\w-]+="[^"]*")*)\s*>`;
+const HC_TAG = String.raw`(?:<hc(?:\s[^>]*)?>|<\/hc>)`;
+const HC_NOTICE = new RegExp(String.raw`^\s*(?:${HC_OPEN}(?:(?!${HC_TAG})[\s\S])*<\/hc>\s*)+$`);
+const HC_PARTS = new RegExp(String.raw`${HC_OPEN}([\s\S]*?)<\/hc>`, "g");
+
+function hcNoticeText(component: Component | undefined): string | undefined {
+  if (!(component instanceof UserMessageComponent)) return undefined;
+  const text = (component as unknown as { text?: unknown }).text;
+  if (typeof text !== "string" || !HC_NOTICE.test(text)) return undefined;
+  // Keep who sent it: the tag's attributes lead the notice as "from t2y5".
+  return [...text.matchAll(HC_PARTS)].map(([, attributes, body]) => {
+    const header = [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => `${name} ${value}`)
+      .join(" · ");
+    return header ? `${header}\n${body.trim()}` : body.trim();
+  }).join("\n\n");
+}
+
+// A stand-in that draws an hc notice as a collapsible "▸ hc" message, so it joins
+// groups like the custom ones. Rendering only: it is never added to the transcript,
+// and the session's user message, and what the model receives, stay unchanged.
+function hcNoticeMessage(text: string, outputPad: number): CustomMessageComponent {
+  return new CustomMessageComponent({ role: "custom", customType: "hc", content: text, display: true, timestamp: 0 },
+    (_message, { expanded, outputPad }, theme) => {
+      const box = new Box(outputPad, 0);
+      box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} hc`), 0, 0));
+      // Plain text, not Markdown: notices carry terminal output such as "+ path" lines.
+      if (expanded) box.addChild(new Text(text.split("\n").map((line) => theme.fg("customMessageText", line)).join("\n"), 0, 0));
+      return box;
+    }, undefined, outputPad);
 }
 
 // CustomMessageComponent supports setExpanded(), but Pi 1.4 does not give it
@@ -313,6 +350,8 @@ export class ActivityView extends Container {
   private trace?: ActivityTrace;
   private notificationStates = new WeakMap<Component, boolean>();
   private notificationViews = new WeakMap<CustomMessageComponent, CollapsibleMessageView>();
+  private hcNotices = new WeakMap<UserMessageComponent, CustomMessageComponent>();
+  private nativeExpanded?: boolean;
 
   private source: Container;
   private redraw: () => void;
@@ -334,11 +373,34 @@ export class ActivityView extends Container {
   invalidate(): void {
     this.splits = new WeakMap();
     super.invalidate();
+    // hc stand-ins are not in the transcript, and collapsed groups do not render
+    // them, so a theme change would otherwise leave them in the old colors.
+    for (const child of this.source.children) {
+      if (child instanceof UserMessageComponent) this.hcNotices.get(child)?.invalidate();
+    }
   }
 
   refresh(): void {
     this.invalidate();
     this.redraw();
+  }
+
+  // The collapsible message a transcript entry shows as: a collapsible custom
+  // message itself, or the stand-in for an hc notice.
+  private collapsibleMessage(child: Component): CustomMessageComponent | undefined {
+    if (collapsibleState(child)) return child as CustomMessageComponent;
+    const text = hcNoticeText(child);
+    if (text === undefined) return undefined;
+    const user = child as UserMessageComponent;
+    const outputPad = (user as unknown as { outputPad?: unknown }).outputPad;
+    let message = this.hcNotices.get(user);
+    if (!message) {
+      message = hcNoticeMessage(text, typeof outputPad === "number" ? outputPad : 1);
+      // Pi opens new custom messages when its tool output is expanded.
+      message.setExpanded(this.getExpanded());
+      this.hcNotices.set(user, message);
+    } else if (typeof outputPad === "number") message.setOutputPad(outputPad);
+    return message;
   }
 
   resetExpansion(expanded: boolean): void {
@@ -350,8 +412,8 @@ export class ActivityView extends Container {
     }
     // Only touch rendered transcript entries, not Pi's global tool preference.
     for (const child of this.source.children) {
-      if (child instanceof ToolExecutionComponent ||
-          collapsibleState(child)) (child as CustomMessageComponent).setExpanded(expanded);
+      if (child instanceof ToolExecutionComponent) child.setExpanded(expanded);
+      else this.collapsibleMessage(child)?.setExpanded(expanded);
     }
   }
 
@@ -449,16 +511,24 @@ export class ActivityView extends Container {
       if (current) this.hiddenNotices.delete(child);
       return false;
     };
+    // Pi's Ctrl+O expands the native messages itself, but it cannot reach the hc
+    // stand-ins: they follow its flag when it changes, like the native messages.
+    const nativeExpanded = this.getExpanded();
+    const followNative = this.nativeExpanded !== undefined && nativeExpanded !== this.nativeExpanded;
+    this.nativeExpanded = nativeExpanded;
     for (const [index, child] of this.source.children.entries()) {
-      const notification = collapsibleState(child);
+      const message = this.collapsibleMessage(child);
+      if (followNative && child instanceof UserMessageComponent) message?.setExpanded(nativeExpanded);
+      const notification = message && collapsibleState(message);
       if (this.trace?.enabled && notification && this.notificationStates.get(child) !== notification._expanded) {
         this.trace.record("notification-state", { notification: this.trace.id(child), expanded: notification._expanded,
           before: this.notificationStates.get(child) ?? null, globalExpanded: this.getExpanded() });
         this.notificationStates.set(child, notification._expanded);
       }
       const next = this.source.children[index + 1];
-      if (isHiddenNotice(child) ||
-          (child instanceof Spacer && (isHiddenNotice(next) || isErrorNotice(next)))) continue;
+      // Pi puts a spacer before each user message; an hc notice's stand-in brings its own.
+      if (isHiddenNotice(child) || (child instanceof Spacer &&
+          (isHiddenNotice(next) || isErrorNotice(next) || hcNoticeText(next) !== undefined))) continue;
       let parts: Part[];
       if (isErrorNotice(child)) parts = [{ activity: { key: child, component: child, kind: "notice" } }];
       else if (child instanceof AssistantMessageComponent) parts = this.splitAssistant(child);
@@ -477,17 +547,17 @@ export class ActivityView extends Container {
             kind: state.toolName === "read" ? "read" : state.toolName === "edit" || state.toolName === "write" ? "edit" : "command",
             images: state.imageComponents,
           } }];
-      } else if (child instanceof CustomMessageComponent && notification) {
-        let detail = this.notificationViews.get(child);
+      } else if (message) {
+        let detail = this.notificationViews.get(message);
         if (!detail) {
-          detail = new CollapsibleMessageView(child, (control) => {
-            const expanded = control === "collapse" ? false : !collapsibleState(child)!._expanded;
-            child.setExpanded(expanded);
+          detail = new CollapsibleMessageView(message, (control) => {
+            const expanded = control === "collapse" ? false : !collapsibleState(message)!._expanded;
+            message.setExpanded(expanded);
             this.trace?.record("notification-expansion", { notification: this.trace.id(child),
               reason: control === "collapse" ? "mouse-collapse" : "mouse-title", expanded });
             this.redraw();
           }, this.style);
-          this.notificationViews.set(child, detail);
+          this.notificationViews.set(message, detail);
         }
         // Expanded groups show it in place, collapsed to its title and toggled on its own.
         parts = [{ activity: { key: child, component: detail, kind: "message" } }];
@@ -523,7 +593,8 @@ export class ActivityView extends Container {
       }
     }
     for (const child of this.source.children) {
-      const notification = collapsibleState(child);
+      const message = this.collapsibleMessage(child);
+      const notification = message && collapsibleState(message);
       if (notification) this.trace?.record("notification-state", { notification: this.trace.id(child),
         reason: "snapshot", expanded: notification._expanded, globalExpanded: this.getExpanded() });
       else if (!this.enabled && child instanceof ToolExecutionComponent) {

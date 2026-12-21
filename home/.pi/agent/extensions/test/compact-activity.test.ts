@@ -7,6 +7,7 @@ import {
   AssistantMessageComponent,
   CustomMessageComponent,
   ToolExecutionComponent,
+  UserMessageComponent,
   createReadToolDefinition,
   initTheme,
 } from "@earendil-works/pi-coding-agent";
@@ -42,6 +43,8 @@ function message(label: string, content = "DETAILS") {
   return new CustomMessageComponent({ role: "custom", customType: label, content, display: true, timestamp: 0 },
     (_message, { expanded }) => new Text(`${expanded ? "▾" : "▸"} ${label}${expanded ? `\n${content}` : ""}`, 0, 0));
 }
+// Pi adds a spacer before every user message, hc notices included.
+function user(text: string) { return [new Spacer(1), new UserMessageComponent(text)]; }
 function collapsed(component: CustomMessageComponent) { return !(component as unknown as { _expanded: boolean })._expanded; }
 let id = 0;
 function tool(name = "bash", error = false, running = false) {
@@ -500,6 +503,126 @@ test("expanded groups show each message in place, collapsed and toggled on its o
   assert.deepEqual(lines(chat), ["", " + 2 commands, 2 messages"], "closing the group hides open messages too");
   view.toggleLatestGroup();
   assert.match(lines(chat).join("\n"), /FIRST DETAILS/, "reopening keeps each message's own state");
+});
+
+test("hc notices fold into the activity group around them as one collapsed line", () => {
+  // Shaped like ~/Pictures/pi-compact-activity-messages-2026-12-20.png.
+  const run = (count: number) => Array.from({ length: count }, () => tool());
+  const stow = "<hc>work-mac/t2n3 workmac-stow exited (exit 0). Last lines:\n+ /settings/pmset.json\n  [OK] Merged 18 config file(s)\nRead: hc read work-mac/t2n3</hc>";
+  const pi = "<hc>work-mac/t2n4 workmac-pi exited (exit 0). Last lines:\n   32979 /tmp/pi-cmds.json\nRead: hc read work-mac/t2n4</hc>";
+  const children = [assistant([{ type: "text", text: "Merged and verified. Resolving ticket 015." }]),
+    ...run(20), tool("read"), ...Array.from({ length: 8 }, (_, i) => message(`message-${i}`)), ...run(6),
+    ...user(stow), ...run(3), ...user(pi), ...run(4), message("worker-message"), ...run(5), message("worker-message"),
+    ...user('<hc from="t2y5">Check-in from the chief of staff: how is ticket 015 going?</hc>')];
+  const { chat } = setup(children);
+  const output = lines(chat);
+  assert.deepEqual(output.filter((line) => line.includes("+")), [" + 38 commands, 1 read, 13 messages"]);
+  assert.match(output.join("\n"), /Resolving ticket 015\.\n\n \+ 38 commands, 1 read, 13 messages$/);
+  assert.doesNotMatch(output.join("\n"), /hc|exited|Last lines|Check-in/);
+  assert.deepEqual(chat.children, children, "the transcript tree is not rewritten");
+  assert.equal((children.find((child) => child instanceof UserMessageComponent) as unknown as { text: string }).text, stow,
+    "the message the model receives is unchanged");
+});
+
+test("expanded groups show an hc notice in place as ▸ hc, toggled on its own", () => {
+  const notice = "<hc>work-mac/t2n4 workmac-pi exited (exit 0). Last lines:\n+ /tmp/pi-cmds.json\nRead: hc read work-mac/t2n4</hc>";
+  const { chat, view } = setup([tool("grep"), ...user(notice), tool("find")]);
+  view.toggleLatestGroup();
+  let output = lines(chat);
+  const order = ["− 2 commands, 1 message", "grep file.ts", "▸ hc", "find file.ts", "− collapse"]
+    .map((text) => output.findIndex((line) => line.includes(text)));
+  assert.ok(order.every((index, i) => index >= 0 && (i === 0 || index > order[i - 1])), output.join("\n"));
+  assert.doesNotMatch(output.join("\n"), /exited/);
+
+  const title = output.findIndex((line) => line.includes("▸ hc"));
+  assert.equal(output[title - 1], "", "one blank line before the title, as for other messages");
+  assert.equal(chat.handleMouse({ ...click(title, output.length), x: output[title].indexOf("▸") })?.handled, true);
+  output = lines(chat);
+  // Opened, it shows the notice's text as written, without the <hc> wrapper.
+  assert.match(output.join("\n"), /− 2 commands, 1 message[\s\S]*▾ hc\n.*work-mac\/t2n4 workmac-pi exited \(exit 0\)\. Last lines:\n.*\+ \/tmp\/pi-cmds\.json\n.*Read: hc read work-mac\/t2n4\n.*− collapse[\s\S]*find file\.ts[\s\S]*− collapse/);
+  assert.doesNotMatch(output.join("\n"), /<\/?hc>/);
+  chat.handleMouse(click(output.findIndex((line) => line.includes("− collapse")), output.length));
+  output = lines(chat);
+  assert.match(output.join("\n"), /− 2 commands, 1 message[\s\S]*▸ hc[\s\S]*find file\.ts/, "the group stays open");
+  assert.doesNotMatch(output.join("\n"), /exited/);
+
+  chat.handleMouse({ ...click(title, output.length), x: output[title].indexOf("▸") });
+  view.toggleLatestGroup();
+  assert.deepEqual(lines(chat), ["", " + 2 commands, 1 message"], "closing the group hides the open notice too");
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /▾ hc[\s\S]*exited/, "reopening keeps the notice's own state");
+});
+
+test("user messages that are not wholly hc notices stay as they are", () => {
+  for (const text of ["USER MESSAGE", "USER MESSAGE <hc>a exited</hc>", "<hc>a exited</hc> USER MESSAGE",
+    "<hc>a exited</hc> USER MESSAGE <hc>b exited</hc>", "<hc>a <hc>nested</hc> exited</hc>",
+    '<hc from="t2y5">a <hc from="t3">nested</hc> exited</hc>', 'USER MESSAGE <hc from="t2y5">review x.rs</hc>',
+    'Quoting <hc from="t3 lead">USER MESSAGE</hc> back']) {
+    const { chat } = setup([tool(), ...user(text), tool("read")]);
+    const output = lines(chat).join("\n");
+    assert.match(output, /\+ 1 command\n[\s\S]*USER MESSAGE|\+ 1 command\n[\s\S]*nested/, text);
+    assert.match(output, /\n \+ 1 read$/, text);
+    assert.doesNotMatch(output, /message|▸/, text);
+  }
+  // Several notices delivered together, with only whitespace between them, are still one notice.
+  const { chat, view } = setup([tool(), ...user("\n<hc>a exited</hc>\n\n<hc>b exited</hc>\n"), tool("read")]);
+  assert.deepEqual(lines(chat), ["", " + 1 command, 1 read, 1 message"]);
+  view.resetExpansion(true);
+  assert.match(lines(chat).join("\n"), /▾ hc\n.*a exited\n\n.*b exited/);
+
+  // Messages between terminals name their sender, which the opened notice keeps.
+  const from = setup([tool(), ...user('<hc from="t2y5">Check-in: how is it going?</hc>'),
+    ...user('<hc from="t3 lead" reach="hc send t3 when done or stuck">Review x.rs</hc>\n<hc>t2n4 exited</hc>'), tool("read")]);
+  assert.deepEqual(lines(from.chat), ["", " + 1 command, 1 read, 2 messages"]);
+  from.view.resetExpansion(true);
+  const output = lines(from.chat).join("\n");
+  assert.match(output, /▾ hc\n.*from t2y5\n.*Check-in: how is it going\?/);
+  assert.match(output, /▾ hc\n.*from t3 lead · reach hc send t3 when done or stuck\n.*Review x\.rs\n\n.*t2n4 exited/);
+  assert.doesNotMatch(output, /<\/?hc|from="/);
+});
+
+test("Pi's native expansion opens hc notices inside groups without opening the groups", () => {
+  const { chat, view, setNativeExpanded } = setup([tool(), ...user("<hc>t2n3 exited</hc>")]);
+  assert.deepEqual(lines(chat), ["", " + 1 command, 1 message"]);
+  setNativeExpanded(true); // native Ctrl+O cannot reach the stand-in itself
+  assert.deepEqual(lines(chat), ["", " + 1 command, 1 message"]);
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /▾ hc\n.*t2n3 exited/);
+  view.resetExpansion(false); // /activity collapse closes the notice even while native output stays expanded
+  view.toggleLatestGroup();
+  assert.match(lines(chat).join("\n"), /▸ hc/);
+  assert.doesNotMatch(lines(chat).join("\n"), /t2n3 exited/);
+  setNativeExpanded(false);
+  lines(chat);
+  setNativeExpanded(true);
+  assert.match(lines(chat).join("\n"), /▾ hc\n.*t2n3 exited/);
+  chat.addChild(user("<hc>t2n4 exited</hc>")[1]);
+  assert.match(lines(chat).join("\n"), /▾ hc\n.*t2n4 exited/, "new notices open while native output is expanded");
+
+  view.enabled = false; // /activity full shows Pi's original user message
+  assert.match(lines(chat).join("\n"), /<hc>t2n3 exited<\/hc>/);
+});
+
+test("hc notices take the new theme's colors when the theme changes while their group is collapsed", () => {
+  try {
+    initTheme("dark");
+    const { chat, view } = setup([tool(), ...user("<hc>t2n3 exited</hc>")]);
+    lines(chat);
+    view.toggleLatestGroup();
+    const dark = chat.render(80).find((line) => line.includes("▸ hc"))!;
+    view.toggleLatestGroup();
+    lines(chat);
+    initTheme("light");
+    chat.invalidate(); // Pi invalidates the whole UI on a theme change
+    view.toggleLatestGroup();
+    const light = chat.render(80).find((line) => line.includes("▸ hc"))!;
+    const fresh = setup([tool(), ...user("<hc>t2n3 exited</hc>")]);
+    fresh.view.toggleLatestGroup();
+    assert.notEqual(light, dark);
+    assert.equal(light, fresh.chat.render(80).find((line) => line.includes("▸ hc")));
+  } finally {
+    initTheme();
+  }
 });
 
 test("Ctrl+Shift+O opens the latest group without expanding the messages or tools inside it", () => {
