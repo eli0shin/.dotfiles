@@ -2,5 +2,10 @@
   "leave_out": {
     "machines": {},
     "repo_owners": []
+  },
+  "collectors": {
+    "daily-evidence": {
+      "whatsapp": false
+    }
   }
 }

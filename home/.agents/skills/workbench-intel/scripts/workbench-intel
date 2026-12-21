@@ -83,23 +83,39 @@ def config_path() -> Path:
 OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 
 
-def leave_out() -> dict:
-    """The `leave_out` setting of the merged config: machines, by herdr-core id, and repo owners
-    whose sessions, PRs, runs and deploys no collector reads or records. No config leaves nothing out."""
+def read_config() -> dict:
+    """The merged config, or nothing when there is none."""
     path = config_path()
     if not path.exists():
-        return {"machines": [], "repo_owners": []}
+        return {}
     try:
         config = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as err:
         raise Fail(f"{path} can't be read: {err}")
-    setting = (config.get("leave_out") if isinstance(config, dict) else None) or {}
+    if not isinstance(config, dict):
+        raise Fail(f"{path} must be a JSON object")
+    return config
+
+
+def leave_out(config: dict) -> dict:
+    """The `leave_out` setting of the merged config: machines, by herdr-core id, and repo owners
+    whose sessions, PRs, runs and deploys no collector reads or records. No config leaves nothing out."""
+    setting = config.get("leave_out") or {}
     machines = (setting.get("machines") or {}) if isinstance(setting, dict) else None
     owners = (setting.get("repo_owners") or []) if isinstance(setting, dict) else None
     if not isinstance(machines, dict) or not isinstance(owners, list) \
             or not all(isinstance(o, str) and OWNER.match(o) for o in owners):
-        raise Fail(f"{path}: leave_out must be {{\"machines\": {{<herdr-core id>: <label>}}, \"repo_owners\": [<owner>]}}")
+        raise Fail(f"{config_path()}: leave_out must be {{\"machines\": {{<herdr-core id>: <label>}}, \"repo_owners\": [<owner>]}}")
     return {"machines": sorted(machines), "repo_owners": sorted({o.lower() for o in owners})}
+
+
+def collector_settings(config: dict, name: str) -> dict:
+    """One collector's own settings, `collectors.<name>` in the merged config; none when absent."""
+    collectors = config.get("collectors") or {}
+    settings = (collectors.get(name) or {}) if isinstance(collectors, dict) else None
+    if not isinstance(settings, dict):
+        raise Fail(f"{config_path()}: collectors.{name} must be a JSON object")
+    return settings
 
 
 def now() -> datetime:
@@ -538,7 +554,9 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     result_path = run_dir / "result.json"
     previous = status.get("last_success") or {}
     try:
-        left_out = leave_out()
+        config = read_config()
+        left_out = leave_out(config)
+        settings = collector_settings(config, name)
     except Fail as err:
         return record_attempt(name, status, running, "unavailable", error=str(err))
     base = head()
@@ -556,6 +574,7 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
         "WORKBENCH_INTEL_WRITE_ROOTS": os.pathsep.join([str(tree / p) for p in owned] + [str(run_dir)]),
         "WORKBENCH_INTEL_PREVIOUS_THROUGH": (previous.get("coverage") or {}).get("through") or "",
         "WORKBENCH_INTEL_LEAVE_OUT": json.dumps(left_out),
+        "WORKBENCH_INTEL_SETTINGS": json.dumps(settings),
     }
     env.pop("WORKBENCH_INTEL_MODEL", None)
     model = pi_model(name)
