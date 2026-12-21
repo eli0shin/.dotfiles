@@ -34,12 +34,17 @@ STUB
 chmod +x "$TEST_ROOT/stub/"* "$TEST_ROOT/tailscale-lan"
 
 # An unsafe root-executed helper is drift, even when its contents match.
-cp "$(dirname "$0")/../scripts/services/tailscale-lan.sh" "$TEST_ROOT/unsafe-tailscale-lan"
-chmod 0777 "$TEST_ROOT/unsafe-tailscale-lan"
-if TAILSCALE_LAN_INSTALLED_SCRIPT="$TEST_ROOT/unsafe-tailscale-lan" \
-    /bin/bash "$(dirname "$0")/../scripts/services/tailscale-lan.sh" check-install; then
-    echo "FAIL: unsafe Tailscale helper mode was accepted" >&2
-    exit 1
+# The helper is Linux-only: elsewhere it exits 0 before checking anything.
+if [[ "$(uname -s)" == Linux ]]; then
+    cp "$(dirname "$0")/../scripts/services/tailscale-lan.sh" "$TEST_ROOT/unsafe-tailscale-lan"
+    chmod 0777 "$TEST_ROOT/unsafe-tailscale-lan"
+    if TAILSCALE_LAN_INSTALLED_SCRIPT="$TEST_ROOT/unsafe-tailscale-lan" \
+        /bin/bash "$(dirname "$0")/../scripts/services/tailscale-lan.sh" check-install; then
+        echo "FAIL: unsafe Tailscale helper mode was accepted" >&2
+        exit 1
+    fi
+else
+    echo 'SKIP: Linux Tailscale helper install check'
 fi
 
 TAILSCALE_LAN_SCRIPT="$TEST_ROOT/tailscale-lan" \
