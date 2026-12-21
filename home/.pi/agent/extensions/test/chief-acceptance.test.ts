@@ -65,7 +65,7 @@ process.env.HOME = home;
 const hcState = join(tempRoot, "hc-state.json");
 const bin = mkdtempSync(join(tempRoot, "bin-"));
 writeFileSync(join(bin, "hc"), `#!/usr/bin/env python3
-import json, os, sys, tempfile
+import fcntl, json, os, sys, tempfile
 path = ${JSON.stringify(hcState)}
 def save(state):
     # Complete JSON only: a reader never sees a truncated or partial file.
@@ -73,8 +73,13 @@ def save(state):
     with os.fdopen(fd, "w") as handle:
         json.dump(state, handle)
     os.replace(temporary, path)
-state = json.load(open(path)) if os.path.exists(path) else {"terminals": {}, "layouts": {}}
 args = sys.argv[1:]
+if args[:1] == ["label"]:
+    # Labels from several Pi extensions land at once; herdr-core applies each
+    # one, so each read-modify-write here holds the lock.
+    lock = open(path + ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.load(open(path)) if os.path.exists(path) else {"terminals": {}, "layouts": {}}
 if args[:1] == ["label"] and len(args) == 3:
     key, _, value = args[2].partition("=")
     labels = state["terminals"].setdefault(args[1], {"labels": {}})["labels"]

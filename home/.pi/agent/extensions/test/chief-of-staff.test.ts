@@ -7,6 +7,7 @@ import test, { after, beforeEach } from "node:test";
 
 import { BECOME_TOOL, chiefOfStaffRole as chiefOfStaff, STOP_TOOL } from "../chief-of-staff/index.ts";
 import { chiefRole, coordinationRole, refreshChiefRole, setCoordinationRole } from "../chief-of-staff/registry.ts";
+import { CHIEF_LABEL } from "../chief-of-staff/label.ts";
 import { CHIEF_OF_STAFF_ADDRESS, readChiefRecord } from "../chief-of-staff/role.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-of-staff-tests-"));
@@ -66,7 +67,7 @@ async function eventually(condition: () => boolean): Promise<void> {
 }
 
 // One Pi extension instance for one session, as a process loads it.
-function harness(sessionId: string, options: { cwd?: string; sessionFile?: string | null } = {}) {
+function harness(sessionId: string, options: { cwd?: string; sessionFile?: string | null; mode?: string } = {}) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>();
   const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
   let activeTools = ["bash", "read"];
@@ -88,6 +89,7 @@ function harness(sessionId: string, options: { cwd?: string; sessionFile?: strin
   } as any);
   const ctx = {
     cwd: options.cwd ?? workbench,
+    mode: options.mode,
     ui: {
       notify: (text: string) => notifications.push(text),
       setStatus: (_key: string, text: string | undefined) => {
@@ -488,4 +490,134 @@ test("sessions outside the Workbench and unsaved sessions never read the role, e
     }
     rmSync(join(stateRoot, "holder.json"), { force: true });
   }
+});
+
+// Puts a fake hc first on PATH in herdr-core terminal t7 and returns the
+// calls it has received so far, one line each.
+async function withFakeHc(action: (calls: () => string[]) => Promise<void>): Promise<void> {
+  const root = mkdtempSync(join(tempRoot, "hc-"));
+  const log = join(root, "calls.log");
+  writeFileSync(join(root, "hc"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+  const saved = { PATH: process.env.PATH, HC_TERMINAL_ID: process.env.HC_TERMINAL_ID };
+  process.env.PATH = `${root}:${process.env.PATH}`;
+  process.env.HC_TERMINAL_ID = "t7";
+  try {
+    await action(() => existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const SET = `label t7 ${CHIEF_LABEL}=1`;
+const CLEAR = `label t7 ${CHIEF_LABEL}=`;
+
+test("the Chief's Pi labels its terminal while it holds the role and removes the label when it stops", async () => {
+  await withFakeHc(async (calls) => {
+    // Headless modes share the terminal of the Pi that started them.
+    const headless = harness("chief-label-headless");
+    await headless.start();
+    await headless.call(BECOME_TOOL);
+    await headless.call(STOP_TOOL);
+    await headless.shutdown();
+    assert.deepEqual(calls(), []);
+
+    const chief = harness("chief-label", { mode: "tui" });
+    await chief.start();
+    try {
+      // Whatever a Chief's Pi that was killed left on this terminal goes.
+      await eventually(() => calls().length === 1);
+      assert.deepEqual(calls(), [CLEAR]);
+      await chief.call(BECOME_TOOL);
+      await eventually(() => calls().length === 2);
+      assert.equal(calls()[1], SET);
+      await chief.call(STOP_TOOL);
+      await eventually(() => calls().length === 3);
+      assert.equal(calls()[2], CLEAR);
+    } finally {
+      await chief.shutdown();
+    }
+    assert.deepEqual(calls(), [CLEAR, SET, CLEAR]);
+  });
+});
+
+test("the Chief's label stays across reload and goes when Pi exits or the role passes to another process", async () => {
+  await withFakeHc(async (calls) => {
+    const first = harness("chief-label-exit", { mode: "tui" });
+    await first.start();
+    await first.call(BECOME_TOOL);
+    await eventually(() => calls().length === 2);
+    await first.shutdown("reload");
+    const reloaded = harness("chief-label-exit", { mode: "tui" });
+    await reloaded.start("reload");
+    await eventually(() => calls().length === 3);
+    // Pi waits for the shutdown handler, so the label is gone once it returns.
+    await reloaded.shutdown();
+    assert.deepEqual(calls(), [CLEAR, SET, SET, CLEAR]);
+
+    const displaced = harness("chief-label-standby", { mode: "tui" });
+    await displaced.start();
+    try {
+      await displaced.call(BECOME_TOOL);
+      await eventually(() => calls().length === 6);
+      // Another Pi process running a copy of the session took the role up.
+      anotherProcessTookTheRole("chief-label-standby");
+      await displaced.tick();
+      assert.equal(chiefRole("chief-label-standby"), "standby");
+      await eventually(() => calls().length === 7);
+    } finally {
+      await displaced.shutdown();
+    }
+    assert.deepEqual(calls().slice(4), [CLEAR, SET, CLEAR]);
+  });
+});
+
+test("a standby copy of the Chief's session never labels its terminal", async () => {
+  await withFakeHc(async (calls) => {
+    anotherProcessTookTheRole("chief-label-copy");
+    const copy = harness("chief-label-copy", { mode: "tui" });
+    await copy.start("resume");
+    try {
+      assert.equal(chiefRole("chief-label-copy"), "standby");
+      await copy.tick();
+      await eventually(() => calls().length === 1);
+    } finally {
+      await copy.shutdown();
+    }
+    assert.deepEqual(calls(), [CLEAR]);
+  });
+});
+
+// Pi exits on an uncaught exception with process.exit and no session_shutdown.
+test("a Chief's Pi that crashes removes its label as the process exits", async () => {
+  await withFakeHc(async (calls) => {
+    const exitListeners = () => process.listeners("exit");
+    const before = exitListeners();
+    const chief = harness("chief-label-crash", { mode: "tui" });
+    await chief.start();
+    try {
+      await chief.call(BECOME_TOOL);
+      await eventually(() => calls().length === 2);
+      const added = exitListeners().filter((listener) => !before.includes(listener));
+      assert.equal(added.length, 1);
+      (added[0] as () => void)();
+      assert.deepEqual(calls(), [CLEAR, SET, CLEAR]);
+
+      // Once the role is gone, nothing is left to clear on exit.
+      await chief.call(STOP_TOOL);
+      assert.deepEqual(exitListeners(), before);
+      await chief.call(BECOME_TOOL);
+      await chief.shutdown("reload");
+      assert.deepEqual(exitListeners(), before);
+      const reloaded = harness("chief-label-crash", { mode: "tui" });
+      await reloaded.start("reload");
+      assert.equal(exitListeners().filter((listener) => !before.includes(listener)).length, 1);
+      await reloaded.shutdown();
+    } finally {
+      await chief.shutdown();
+    }
+    assert.deepEqual(exitListeners(), before);
+  });
 });
