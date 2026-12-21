@@ -254,11 +254,16 @@ cmd_launch_agent() {
     shift || true
 
     case "$subcmd" in
-        install)
-            _install_launch_agents
-            ;;
-        unload)
-            _unload_launch_agents
+        install|unload)
+            if ! _is_macos; then
+                info "Skipping LaunchAgents on $(uname -s)"
+                return 0
+            fi
+            if [[ "$subcmd" == install ]]; then
+                _install_launch_agents
+            else
+                _unload_launch_agents
+            fi
             ;;
         list)
             if [[ -f "$LAUNCH_AGENTS_FILE" ]]; then
