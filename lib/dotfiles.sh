@@ -78,9 +78,11 @@ _normalize_path() {
     printf '%s\n' "${out:-/}"
 }
 
-# Stow never removes a link whose source was deleted from the repo. Remove
-# each link in $HOME that points at a path deleted from home/ (or at one of
-# its parent directories, for links stow folded) and whose target is gone.
+# Plain stow never removes a link whose source was deleted from the repo.
+# `stow --restow` would, except in a $HOME directory whose whole home/
+# counterpart was deleted (such as the old home/.pi/agent/skills). Remove each
+# link in $HOME that points at a path deleted from home/ (or at one of its
+# parent directories, for links stow folded) and whose target is gone.
 _prune_stale_links() {
     git -C "$DOTFILES_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
