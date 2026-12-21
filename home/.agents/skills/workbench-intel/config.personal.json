@@ -4,5 +4,10 @@
       "e56589bcb3e2278719f4371509f08b15": "work-mac"
     },
     "repo_owners": ["fanatics-gaming"]
+  },
+  "collectors": {
+    "daily-evidence": {
+      "whatsapp": true
+    }
   }
 }

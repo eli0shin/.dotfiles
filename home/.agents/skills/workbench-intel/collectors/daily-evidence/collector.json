@@ -1,5 +1,5 @@
 {
-  "description": "Daily-update evidence all day: action items, Slack mentions and Eli's replies, PRs and deploys, calendar, mail and reminders, reconciled in daily-evidence/ without a model",
+  "description": "Daily-update evidence all day: action items, Slack mentions and Eli's replies, PRs and deploys, calendar, mail, WhatsApp when its setting is on, and reminders, reconciled in daily-evidence/ without a model",
   "every_minutes": 30,
   "stale_after_minutes": 90,
   "timeout_minutes": 20,
