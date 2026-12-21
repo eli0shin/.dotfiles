@@ -11,7 +11,7 @@ import { CustomMessageComponent, initTheme, SessionManager, type MessageRenderer
 import { Container, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { installActivityView } from "../compact-activity/index.ts";
 import { CONTINUATION_TYPE, STATE_TYPE, planQuotaWait } from "../usage-limit-resume/state.ts";
-import { chiefRole, coordinationRole, onRoleChange, prWatchHolds, setChiefRole } from "../chief-of-staff/registry.ts";
+import { chiefRole, coordinationRole, onRoleChange, prWatchHolds, setChiefRole, setErrandOwner } from "../chief-of-staff/registry.ts";
 import { chiefOfStaffRole as chiefOfStaff } from "../chief-of-staff/index.ts";
 import { CHIEF_OF_STAFF_ADDRESS } from "../chief-of-staff/role.ts";
 
@@ -2883,10 +2883,35 @@ test("the Chief of Staff's holder has yield_turn, and its standby copy does not"
     assert.equal((await harness.callTool("yield_turn")).terminate, true);
     setChiefRole("chief-yield", "standby");
     assert.equal(harness.activeTools().includes("yield_turn"), false);
-    await assert.rejects(harness.callTool("yield_turn"), /not an orchestrator or the Chief of Staff/);
+    await assert.rejects(harness.callTool("yield_turn"), /not an orchestrator, an errand or the Chief of Staff/);
   } finally {
     setChiefRole("chief-yield", undefined);
     await harness.shutdown();
+  }
+});
+
+test("an errand's session has yield_turn while it owns the errand; an ordinary session does not", async () => {
+  const errand = createHarness({ sessionId: "errand-yield" });
+  const ordinary = createHarness({ sessionId: "ordinary-yield" });
+  try {
+    await errand.startSession();
+    await ordinary.startSession();
+    assert.equal(errand.activeTools().includes("yield_turn"), false);
+    // The Chief's mail sets this while it holds the session's mail and the session owns an open errand.
+    setErrandOwner("errand-yield", true);
+    assert.equal(errand.activeTools().includes("yield_turn"), true);
+    assert.equal(errand.activeTools().includes("orchestrate"), true, "otherwise an ordinary session's tools");
+    assert.equal((await errand.callTool("yield_turn")).terminate, true);
+    assert.equal(ordinary.activeTools().includes("yield_turn"), false);
+    await assert.rejects(ordinary.callTool("yield_turn"), /not an orchestrator, an errand or the Chief of Staff/);
+    // Resolved, the errand is gone and so is the tool.
+    setErrandOwner("errand-yield", false);
+    assert.equal(errand.activeTools().includes("yield_turn"), false);
+    await assert.rejects(errand.callTool("yield_turn"), /not an orchestrator, an errand or the Chief of Staff/);
+  } finally {
+    setErrandOwner("errand-yield", false);
+    await errand.shutdown();
+    await ordinary.shutdown();
   }
 });
 
