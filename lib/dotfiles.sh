@@ -58,7 +58,49 @@ cmd_stow() {
     # Create directory symlinks from $HOME to dotfiles
     stow -v --ignore='(^|/)\.DS_Store$' --target="$HOME" --dir="$DOTFILES_DIR" home
 
+    _prune_stale_links
+
     success "Dotfiles stowed successfully"
+}
+
+# Resolve . and .. in an absolute path without touching the filesystem.
+_normalize_path() {
+    local part out=""
+    local -a parts
+    IFS=/ read -r -a parts <<< "$1"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|.) ;;
+            ..) out="${out%/*}" ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s\n' "${out:-/}"
+}
+
+# Stow never removes a link whose source was deleted from the repo. Remove
+# each link in $HOME that points at a path deleted from home/ (or at one of
+# its parent directories, for links stow folded) and whose target is gone.
+_prune_stale_links() {
+    git -C "$DOTFILES_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 0
+
+    local deleted rel link target
+    while IFS= read -r -d '' deleted; do
+        rel="${deleted#home/}"
+        while [[ -n "$rel" && "$rel" != "." ]]; do
+            link="$HOME/$rel"
+            if [[ -L "$link" && ! -e "$link" ]]; then
+                target=$(readlink "$link")
+                [[ "$target" == /* ]] || target="$(dirname "$link")/$target"
+                if [[ "$(_normalize_path "$target")" == "$(_normalize_path "$DOTFILES_DIR/home/$rel")" ]]; then
+                    rm "$link"
+                    info "Removed stale link: $link"
+                fi
+            fi
+            [[ "$rel" == */* ]] || break
+            rel="${rel%/*}"
+        done
+    done < <(git -C "$DOTFILES_DIR" log --no-renames --diff-filter=D --name-only --format= -z -- home/)
 }
 
 _clean_nested_git() {

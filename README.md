@@ -16,7 +16,7 @@ git clone git@github.com:eli0shin/.dotfiles.git ~/.dotfiles
 
 ```bash
 dot                   # Full setup: brew, packages, stow
-dot stow              # Create symlinks
+dot stow              # Create symlinks, remove links to files deleted from home/
 dot unstow            # Remove symlinks
 dot update            # Pull repo and run setup
 dot doctor            # Check installation health
