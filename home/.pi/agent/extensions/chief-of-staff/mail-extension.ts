@@ -158,7 +158,7 @@ Write text only for:
 - **The promised result:** the expected result of an assignment, as the reply that ends the turn; it reaches the Chief on its own.
 - **A required report:** what blocks you, or a failure the Chief must know about, as the reply that ends the turn.
 
-A turn that writes one of these ends with that text, never with ${YIELD_TOOL}: a turn ended with ${YIELD_TOOL} reaches the Chief as nothing.
+A turn that writes one of these ends with that text, never with ${YIELD_TOOL}: a turn ended with ${YIELD_TOOL} reaches the Chief as nothing but the questions it asked with ask_user.
 
 A question for the user goes through ask_user alone, with your recommendation in its context; ask_user shows it to the user, so the chat carries no copy. In a turn that starts from harness input, this rule replaces the one short line the ask_user description asks for: the turn stays silent. Say each message once, in a few lines, and again only when its state changes.`;
 
@@ -1573,7 +1573,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do its questions, failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
+    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do the questions it asks the user, its failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
   }
 
   async function startOrchestrator(params: Partial<DelegateParams> & { map: string; cwd: string; expected: string; machine?: string }): Promise<string> {
@@ -1768,6 +1768,27 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return !HARNESS_WRAPPER.test(text);
   }
 
+  // The questions a run put to the user with ask_user and got an id for, as
+  // "- q3: the question", in the order asked.
+  function askedInRun(runEntries: any[]): string[] {
+    const questions = new Map<string, string>();
+    for (const entry of runEntries) {
+      const content = entry?.type === "message" && entry.message?.role === "assistant" ? entry.message.content : undefined;
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block?.type === "toolCall" && block.name === "ask_user" && typeof block.arguments?.question === "string") questions.set(block.id, block.arguments.question.trim());
+      }
+    }
+    const asked: string[] = [];
+    for (const entry of runEntries) {
+      const result = entry?.type === "message" ? entry.message : undefined;
+      if (result?.role !== "toolResult" || result.toolName !== "ask_user" || result.isError) continue;
+      const id = typeof result.details?.id === "string" ? result.details.id : undefined;
+      if (id) asked.push(`- ${id}: ${questions.get(result.toolCallId) ?? "(question not in the transcript)"}`);
+    }
+    return asked;
+  }
+
   // A linked session reports, without its model: the reply a run the
   // Chief's mail or the harness started ended with (for an assignment that
   // asks for that), and a run that ended in an error, once per run and once
@@ -1793,8 +1814,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     // A run that worked ends a run of failures, so the next one is reported.
     if (!failed) await clearFailures(root, sessionId);
     // A run ended with yield_turn had nothing for anyone: whatever it wrote
-    // on the way is narration, and the Chief gets none of it.
-    if (!failed && callsYield(entry.message)) {
+    // on the way is narration, and the Chief gets none of it. A question it
+    // put to the user still reaches the Chief, which hears of questions asked
+    // on other machines only this way.
+    const asked = !failed && callsYield(entry.message) ? askedInRun(runEntries) : undefined;
+    if (asked?.length === 0) {
       handedBackThisRun = false;
       return;
     }
@@ -1805,14 +1829,18 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const visible = Array.isArray(entry.message.content)
       ? entry.message.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n").trim()
       : "";
-    const text = failed ? (entry.message.errorMessage?.trim() || "Its run ended in an error.") : visible;
+    const text = failed
+      ? (entry.message.errorMessage?.trim() || "Its run ended in an error.")
+      : asked
+        ? `It asked the user with ask_user and ended its run silently; the answer comes back to it:\n${asked.join("\n")}`
+        : visible;
     if (!text) return;
     const current = currentAssignment(ctx);
     // Handed back in the Chief's conversation, a run about that assignment
     // that ends without sending the handoff sends its reply as the handoff.
     // A run about another assignment reports as usual.
     const owing = current && peerDirections[current.id]?.handoffOwed ? current : undefined;
-    if (owing && !failed && visible) {
+    if (owing && !failed && !asked && visible) {
       if (await claimReport(root, sessionId, entry.id)) await handBack(owing, visible);
       return;
     }

@@ -102,6 +102,7 @@ function piSession(sessionId: string, options: {
   focus?: (terminal: string) => Promise<void>;
   newSessionId?: () => string;
   home?: string;
+  transport?: MailTransport;
 }) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>();
   const tools = new Map<string, any>();
@@ -131,7 +132,7 @@ function piSession(sessionId: string, options: {
   } as any, {
     root: () => options.root,
     roster: options.roster ?? (async () => liveRoster().listing),
-    transport: () => transportFor(options.root),
+    transport: () => options.transport ?? transportFor(options.root),
     remoteIntervalMs: 0,
     livenessIntervalMs: 0,
     launchGraceMs: 0,
@@ -1459,4 +1460,70 @@ test("an errand follows the talk-to-the-user contract: a turn it yields reaches 
     setPrWatchHolds("routed-quiet", undefined);
   }
   assert.equal(errandOwner("errand-quiet"), false, "shutting down lets the errand flag go");
+});
+
+test("a question an errand on another machine asks the user in a run it yields still reaches the Chief, once", async () => {
+  const AWAY = "machine-away";
+  const here = machineRoot("ask-here");
+  const away = machineRoot("ask-away");
+  const roots: Record<string, string> = { [HERE]: here, [AWAY]: away };
+  const transport: MailTransport = {
+    async exchange(machine, request) {
+      return JSON.parse(JSON.stringify(await exchange(roots[machine.id]!, JSON.parse(JSON.stringify(request)) as ExchangeRequest)));
+    },
+  };
+  const { listing, roster } = liveRoster([rosterSession({ terminal: "t1", sessionId: "chief-ask", this: true })]);
+  listing.machines.push({ name: "devbox", id: AWAY, local: false, state: "connected", sessions_known: true });
+  const { launches, launcher } = fakeLauncher(here);
+  const chief = chiefSession("chief-ask", here, { roster, launcher, transport, newSessionId: () => "errand-ask" });
+  setPrWatchHolds("errand-ask", true);
+  const errand = piSession("errand-ask", { root: away });
+  const reports = () => chief.sent.filter((item) => /Report: automatic/.test(item.message.content));
+  // One run that asks the user, then ends with yield_turn after a line of narration.
+  async function askAndYield(question: string, id: string) {
+    await errand.emit("agent_start");
+    const call = `call-${id}`;
+    errand.branch.push(
+      { type: "message", id: `ask-${id}`, message: { role: "assistant", content: [{ type: "toolCall", id: call, name: "ask_user", arguments: { context: "Synthetic context.", question } }], stopReason: "toolUse" } },
+      { type: "message", id: `result-${id}`, message: { role: "toolResult", toolCallId: call, toolName: "ask_user", content: [{ type: "text", text: `Asked ${id}.` }], details: { id }, isError: false } },
+      { type: "message", id: `yield-${id}`, message: { role: "assistant", content: [{ type: "text", text: "Asked; waiting." }, { type: "toolCall", id: `y-${id}`, name: "yield_turn", arguments: {} }], stopReason: "toolUse" } },
+    );
+    await errand.emit("agent_settled", { aborted: false });
+  }
+  try {
+    await chief.start();
+    await chief.call(ERRAND_TOOL, { title: "Book the venue", task: "Book a synthetic venue.", expected: "The booking, or what blocks it.", machine: "devbox" });
+    assert.equal(launches[0]!.machine.id, AWAY);
+    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-ask", machine: { name: "devbox", id: AWAY, local: false } }));
+    await chief.tick();
+    await errand.start();
+    assert.match(lastText(errand), /Assignment: a1/);
+    assert.equal(errandOwner("errand-ask"), true);
+    await errand.tick();
+    await chief.tick();
+
+    await askAndYield("Which of the two synthetic venues should I book?", "q1");
+    await chief.tick();
+    assert.equal(reports().length, 1);
+    const report = lastText(chief);
+    assert.match(report, /Assignment: a1 · errand · "Book the venue"/);
+    assert.match(report, /machine devbox/);
+    assert.match(report, /It asked the user with ask_user and ended its run silently[\s\S]*- q1: Which of the two synthetic venues should I book\?/);
+    assert.doesNotMatch(report, /Asked; waiting\./, "its narration stays out");
+
+    // The same run settling again reports nothing more.
+    await errand.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(reports().length, 1);
+
+    // A yielded run that asked nothing still sends nothing.
+    await errand.run("Still waiting on the answer.", { yielded: true });
+    await chief.tick();
+    assert.equal(reports().length, 1);
+  } finally {
+    await chief.shutdown();
+    await errand.shutdown();
+    setChiefRole("chief-ask", undefined);
+    setPrWatchHolds("errand-ask", undefined);
+  }
 });
