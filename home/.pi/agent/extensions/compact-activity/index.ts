@@ -39,7 +39,8 @@ type Activity = {
   key: Component;
   component: Component;
   // Notices are errors and warnings: kept in details, never counted.
-  kind: "command" | "read" | "edit" | "thought" | "notice";
+  // Messages are collapsible custom messages, counted after tools.
+  kind: "command" | "read" | "edit" | "thought" | "notice" | "message";
   images?: readonly Component[];
 };
 type Part = { activity: Activity } | { component: Component };
@@ -51,8 +52,9 @@ type Split = {
 
 // Pi 1.4 keeps custom-message identity/expansion on the native component.
 // A custom message is collapsible when its renderer draws a "▸ label" title
-// collapsed and "▾ label" expanded (PR watch, code review, ...). Messages that
-// render the same either way, or use Pi's default box, are not toggle targets.
+// collapsed and "▾ label" expanded (PR watch, code review, ...). They join the
+// surrounding activity group. Messages that render the same either way, or use
+// Pi's default box, stay visible on their own.
 type CollapsibleState = { message: { customType?: string }; _expanded: boolean; label: string };
 
 const WIDE = 10_000;
@@ -223,10 +225,12 @@ export class ActivityGroup extends Container {
     const commands = this.members.filter((member) => member.kind === "command").length;
     const reads = this.members.filter((member) => member.kind === "read").length;
     const edits = this.members.filter((member) => member.kind === "edit").length;
+    const messages = this.members.filter((member) => member.kind === "message").length;
     const counts = [
       commands ? `${commands} command${commands === 1 ? "" : "s"}` : "",
       reads ? `${reads} read${reads === 1 ? "" : "s"}` : "",
       edits ? `${edits} edit${edits === 1 ? "" : "s"}` : "",
+      messages ? `${messages} message${messages === 1 ? "" : "s"}` : "",
     ].filter(Boolean).join(", ");
     // Thought-only runs stay silent while collapsed, rather than replacing
     // removed counters with another source of transcript noise.
@@ -305,8 +309,7 @@ export class ActivityView extends Container {
   private errorKeys = new WeakMap<AssistantMessageComponent, Component>();
   private toolViews = new WeakMap<ToolExecutionComponent, CompactToolView>();
   private hiddenNotices = new WeakSet<Component>();
-  private shortcutBlock?: ActivityGroup | CustomMessageComponent;
-  private notificationPeekNativeExpanded = false;
+  private shortcutBlock?: ActivityGroup;
   private trace?: ActivityTrace;
   private notificationStates = new WeakMap<Component, boolean>();
   private notificationViews = new WeakMap<CustomMessageComponent, CollapsibleMessageView>();
@@ -480,14 +483,14 @@ export class ActivityView extends Container {
           detail = new CollapsibleMessageView(child, (control) => {
             const expanded = control === "collapse" ? false : !collapsibleState(child)!._expanded;
             child.setExpanded(expanded);
-            if (this.shortcutBlock === child) this.shortcutBlock = undefined;
             this.trace?.record("notification-expansion", { notification: this.trace.id(child),
               reason: control === "collapse" ? "mouse-collapse" : "mouse-title", expanded });
             this.redraw();
           }, this.style);
           this.notificationViews.set(child, detail);
         }
-        parts = [{ component: detail }];
+        // Expanded groups show it in place, collapsed to its title and toggled on its own.
+        parts = [{ activity: { key: child, component: detail, kind: "message" } }];
       } else parts = [{ component: child }];
       for (const part of parts) {
         if ("activity" in part) members.push(part.activity);
@@ -495,17 +498,8 @@ export class ActivityView extends Container {
       }
     }
     flush();
-    // Native Ctrl+O still owns collapsible messages. It never affects activity groups.
-    if (this.shortcutBlock instanceof CustomMessageComponent && this.notificationPeekNativeExpanded !== this.getExpanded()) {
-      this.shortcutBlock = undefined;
-    }
-    if (this.shortcutBlock && this.shortcutBlock !== this.latestBlock()) {
-      if (this.shortcutBlock instanceof ActivityGroup) this.shortcutBlock.collapseShortcutPeek();
-      else {
-        this.trace?.record("notification-expansion", { notification: this.trace.id(this.shortcutBlock),
-          reason: "newer-block", expanded: false });
-        this.shortcutBlock.setExpanded(false);
-      }
+    if (this.shortcutBlock && this.shortcutBlock !== this.latestGroup()) {
+      this.shortcutBlock.collapseShortcutPeek();
       this.shortcutBlock = undefined;
     }
   }
@@ -515,10 +509,8 @@ export class ActivityView extends Container {
     return super.render(width);
   }
 
-  private latestBlock(): ActivityGroup | CustomMessageComponent | undefined {
-    return this.children.map((child) => child instanceof CollapsibleMessageView ? child.notification : child)
-      .filter((child): child is ActivityGroup | CustomMessageComponent =>
-      child instanceof ActivityGroup || collapsibleState(child) !== undefined).at(-1);
+  private latestGroup(): ActivityGroup | undefined {
+    return this.children.filter((child) => child instanceof ActivityGroup).at(-1);
   }
 
   traceSnapshot(): void {
@@ -546,22 +538,12 @@ export class ActivityView extends Container {
     if (!this.enabled) return;
     // Refresh membership without rendering tool bodies or expanding nested output.
     this.updateGroups();
-    const latest = this.latestBlock();
+    const latest = this.latestGroup();
     this.trace?.record("shortcut-target", { target: latest ? this.trace.id(latest) : null,
-      kind: latest instanceof ActivityGroup ? "activity" : latest ? "notification" : "none" });
+      kind: latest ? "activity" : "none" });
     if (!latest) return;
-    let expanded: boolean;
-    if (latest instanceof ActivityGroup) {
-      latest.toggle(true);
-      expanded = latest.expanded;
-    } else {
-      expanded = !collapsibleState(latest)!._expanded;
-      this.notificationPeekNativeExpanded = this.getExpanded();
-      latest.setExpanded(expanded);
-      this.trace?.record("notification-expansion", { notification: this.trace.id(latest), reason: "shortcut", expanded });
-      this.redraw();
-    }
-    this.shortcutBlock = expanded ? latest : undefined;
+    latest.toggle(true);
+    this.shortcutBlock = latest.expanded ? latest : undefined;
   }
 }
 
@@ -691,7 +673,7 @@ export default function compactActivity(pi: ExtensionAPI): void {
   pi.on("session_shutdown", cleanup);
 
   pi.registerShortcut("ctrl+shift+o", {
-    description: "Toggle the latest activity or collapsible message block without expanding individual tool output",
+    description: "Toggle the latest activity group without expanding individual tool output or messages",
     handler: () => { installed?.view.toggleLatestGroup(); },
   });
 

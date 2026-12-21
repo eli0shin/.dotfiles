@@ -90,8 +90,12 @@ test("nested tool and PR notification expansion is observed separately from oute
     content: "PRIVATE NOTIFICATION", display: true, timestamp: 0 },
     (_message, { expanded }) => new Text(expanded ? "▾ notification\nPRIVATE NOTIFICATION" : "▸ notification", 0, 0));
   h.chat.addChild(notice); h.render();
-  h.view.toggleLatestGroup(); h.render();
-  assert.ok(h.events.some((event) => event.event === "notification-expansion" && event.reason === "shortcut" && event.expanded));
+  h.view.toggleLatestGroup();
+  const output = h.render();
+  assert.ok(h.events.some((event) => event.event === "group-state" && event.reason === "shortcut" && event.members === 2));
+  const title = output.findIndex((line) => line.includes("▸ notification"));
+  h.chat.handleMouse({ ...click(title, output.length), x: output[title].indexOf("▸") }); h.render();
+  assert.ok(h.events.some((event) => event.event === "notification-expansion" && event.reason === "mouse-title" && event.expanded));
   notice.setExpanded(false); h.render();
   assert.ok(h.events.some((event) => event.event === "notification-state" && event.before === true && !event.expanded));
   assert.doesNotMatch(JSON.stringify(h.events), /PRIVATE/);
@@ -103,16 +107,20 @@ test("checkpoints observe the displayed state without reconciling or collapsing 
     const notice = new CustomMessageComponent({ role: "custom", customType: "pr-watch-harness",
       content: "PRIVATE NOTIFICATION", display: true, timestamp: 0 },
       (_message, { expanded }) => new Text(expanded ? "▾ notification\nPRIVATE NOTIFICATION" : "▸ notification", 0, 0));
-    h.chat.addChild(notice); h.view.toggleLatestGroup(); h.render();
-    assert.match(notice.render(80).join("\n"), /PRIVATE NOTIFICATION/);
+    h.chat.addChild(notice); h.view.toggleLatestGroup(); notice.setExpanded(true);
+    assert.match(h.render().join("\n"), /PRIVATE NOTIFICATION/);
     h.view.enabled = compact;
-    h.chat.addChild(tool("newer"));
+    h.chat.addChild(new Text("PRIVATE PROSE", 0, 0)); h.chat.addChild(tool("newer"));
     if (!compact) h.render();
     const count = h.events.length;
     h.view.traceSnapshot();
     assert.match(notice.render(80).join("\n"), /PRIVATE NOTIFICATION/, "a diagnostic checkpoint must not collapse the visible notification");
     assert.ok(h.events.slice(count).some((event) => event.event === "notification-state" && event.reason === "snapshot" && event.expanded));
     assert.ok(!h.events.slice(count).some((event) => event.reason === "newer-block"));
+    if (compact) {
+      assert.ok(h.events.slice(count).some((event) => event.reason === "snapshot" && event.members === 2 && event.expanded),
+        "a diagnostic checkpoint must not collapse the shortcut peek");
+    }
   }
 });
 

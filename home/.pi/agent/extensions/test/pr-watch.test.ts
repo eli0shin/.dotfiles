@@ -848,7 +848,10 @@ test("Compact Tools toggles labeled coordination messages by clicking their titl
     renderer);
   const chat = new Container();
   chat.children = [new Text("Earlier transcript", 0, 0), notice];
-  installActivityView(chat, () => {}, (text) => text, () => false);
+  const { view } = installActivityView(chat, () => {}, (text) => text, () => false);
+  assert.match(chat.render(80).map(stripTerminalSequences).join("\n"), /\+ 1 message/);
+  assert.doesNotMatch(chat.render(80).map(stripTerminalSequences).join("\n"), /orchestrator-message/);
+  view.toggleLatestGroup(); // the message sits in an activity group
   const output = chat.render(80).map(stripTerminalSequences);
   const y = output.findIndex((line) => line.includes("orchestrator-message"));
   const event = { type: "click", button: "left", x: 5, y, screenX: 5, screenY: y,
@@ -867,7 +870,9 @@ test("Compact Tools toggles PR Watch notifications by clicking their title in ei
     const chat = new Container();
     chat.children = [new Text("Earlier transcript", 0, 0), notice];
     let redraws = 0;
-    installActivityView(chat, () => { redraws++; }, (text) => text, () => false);
+    const { view } = installActivityView(chat, () => { redraws++; }, (text) => text, () => false);
+    view.toggleLatestGroup(); // open the activity group the notification sits in
+    redraws = 0;
     const render = () => chat.render(80).map(stripTerminalSequences);
     const clickTitle = () => {
       const output = render();
@@ -901,9 +906,14 @@ test("expanded PR notifications have a text-only bottom collapse control", () =>
   const click = (x: number, y: number, width = 80, button = "left", clickCount = 1) => chat.handleMouse({
     type: "click", button, x, y, screenX: x, screenY: y, width, height: render(width).length, clickCount,
   } as TuiMouseEvent);
-  assert.equal(click(2, 1)?.handled, true);
+  // Both notifications share one activity group: its summary, then each notification in place.
+  const groupHeader = 2;
+  assert.equal(click(2, 1)?.handled, true, "the group summary opens the group");
+  redraws = 0;
+  assert.equal(click(2, groupHeader + 1)?.handled, true, "the first notification's title");
   let output = render();
-  assert.equal(output.filter((line) => line === " − collapse").length, 2);
+  // Each open notification has its own footer, followed by the group's.
+  assert.equal(output.filter((line) => line === " − collapse").length, 3);
   const footer = output.indexOf(" − collapse");
   for (const x of [0, " − collapse".length, 79]) {
     assert.notEqual(click(x, footer)?.handled, true);
@@ -912,7 +922,7 @@ test("expanded PR notifications have a text-only bottom collapse control", () =>
   assert.notEqual(click(2, footer, 80, "right")?.handled, true);
   assert.equal(click(2, footer, 80, "left", 2)?.handled, true, "the second click of a double-click can collapse");
   output = render();
-  assert.equal(output.filter((line) => line === " − collapse").length, 1);
+  assert.equal(output.filter((line) => line === " − collapse").length, 2);
   assert.match(first.render(80).map(stripTerminalSequences).join("\n"), /▸ pr-watch-notification/);
   assert.match(second.render(80).map(stripTerminalSequences).join("\n"), /Checks failed/);
   assert.equal(redraws, 2);
@@ -920,7 +930,7 @@ test("expanded PR notifications have a text-only bottom collapse control", () =>
   first.setExpanded(true);
   for (const width of [6, 12, 80]) {
     output = render(width);
-    const y = first.render(width).length;
+    const y = groupHeader + first.render(width).length;
     const label = output[y];
     assert.match(label, /^ − /);
     assert.ok(visibleWidth(label) <= width);
@@ -951,7 +961,8 @@ test("fullscreen PR notifications open and close with consecutive clicks at the 
   const tui = new TuiAltScreen(terminal);
   const chat = new Container();
   chat.children = [new Text(Array.from({ length: 20 }, () => "Earlier transcript").join("\n"), 0, 0), notice];
-  installActivityView(chat, () => tui.requestRender(), (text) => text, () => false);
+  const { view } = installActivityView(chat, () => tui.requestRender(), (text) => text, () => false);
+  view.toggleLatestGroup(); // open the activity group the notification sits in
   tui.addChild(chat);
   tui.start();
   try {
@@ -968,7 +979,8 @@ test("fullscreen PR notifications open and close with consecutive clicks at the 
     assert.match(screen()[y - 1], /− collapse/, "the collapse control replaces the title beneath the stationary pointer");
     click();
     assert.match(screen()[y - 1], /▸ pr-watch-notification/);
-    assert.doesNotMatch(screen().join("\n"), /PR detail|− collapse/);
+    assert.doesNotMatch(screen().join("\n"), /PR detail/);
+    assert.equal(screen().filter((line) => line.includes("− collapse")).length, 1, "only the group's footer remains");
   } finally {
     tui.stop();
   }
@@ -981,17 +993,22 @@ test("PR notification title hit areas follow wrapping and padding, excluding whi
     content: "Checks failed for PR #104.", display: true, timestamp: 0 }, renderer);
   const chat = new Container();
   chat.addChild(notice);
-  installActivityView(chat, () => {}, (text) => text, () => false);
+  const { view } = installActivityView(chat, () => {}, (text) => text, () => false);
+  view.toggleLatestGroup(); // open the activity group the notification sits in
   for (const pad of [1, 3]) {
     notice.setOutputPad(pad);
     for (const width of [1, 2, 3, 12, 80]) {
+      // The activity group truncates its rows to the terminal; at width <= pad no title is visible.
+      if (width <= pad) continue;
       const render = () => chat.render(width).map(stripTerminalSequences);
       const click = (x: number, y: number, button = "left") => chat.handleMouse({
         type: "click", button, x, y, screenX: x, screenY: y, width, height: render().length,
       } as TuiMouseEvent);
       const collapsed = render();
+      // Group spacer and summary, then the notification's spacer and title; the group footer is last.
+      const payload = collapsed.length - 1;
       for (const [y, line] of collapsed.entries()) {
-        if (!line.trim()) continue;
+        if (y < 3 || y >= payload || !line.trim()) continue;
         const start = line.length - line.trimStart().length;
         const end = line.trimEnd().length;
         assert.notEqual(click(start, y, "right")?.handled, true);
@@ -1002,7 +1019,8 @@ test("PR notification title hit areas follow wrapping and padding, excluding whi
         const expanded = render();
         assert.ok(expanded.length > collapsed.length);
         assert.notEqual(click(0, 0)?.handled, true, "the spacer is not a toggle");
-        assert.notEqual(click(start, collapsed.length)?.handled, true, "the payload is not a toggle");
+        assert.notEqual(click(0, 2)?.handled, true, "the notification's spacer is not a toggle");
+        assert.notEqual(click(start, payload)?.handled, true, "the payload is not a toggle");
         assert.deepEqual(render(), expanded);
         assert.equal(click(start, y)?.handled, true);
         assert.deepEqual(render(), collapsed);
@@ -1011,33 +1029,35 @@ test("PR notification title hit areas follow wrapping and padding, excluding whi
   }
 });
 
-test("mouse-opened PR notifications keep their state across newer blocks and keyboard resets", () => {
+test("mouse-opened PR notifications keep their state across newer groups and keyboard resets", () => {
   initTheme("dark");
   const renderer = createHarness().messageRenderers.get("pr-watch-harness")!;
   const makeNotice = () => new CustomMessageComponent({ role: "custom", customType: "pr-watch-harness",
     content: "Checks failed for PR #104.", display: true, timestamp: 0 }, renderer);
-  const notice = makeNotice();
   const chat = new Container();
-  chat.addChild(notice);
+  chat.addChild(makeNotice());
   const { view } = installActivityView(chat, () => {}, (text) => text, () => false);
   const render = () => chat.render(80).map(stripTerminalSequences).join("\n");
-  const clickTitle = () => {
+  const click = (y: number) => {
     const height = chat.render(80).length;
-    assert.equal(chat.handleMouse({ type: "click", button: "left", x: 5, y: 1,
-      screenX: 5, screenY: 1, width: 80, height } as TuiMouseEvent)?.handled, true);
+    assert.equal(chat.handleMouse({ type: "click", button: "left", x: 5, y,
+      screenX: 5, screenY: y, width: 80, height } as TuiMouseEvent)?.handled, true);
   };
+  const title = 3; // group spacer and summary, then the notification's spacer
   view.toggleLatestGroup();
+  assert.doesNotMatch(render(), /Checks failed/, "the shortcut opens the group, not the notification");
+  click(title);
   assert.match(render(), /Checks failed/);
-  clickTitle(); // Close the keyboard peek, then explicitly mouse-open it.
-  clickTitle();
+  chat.addChild(new Text("Later prose", 0, 0));
   chat.addChild(makeNotice());
-  assert.match(render(), /Checks failed/);
-  view.toggleLatestGroup();
-  assert.equal(render().match(/Checks failed/g)?.length, 2);
+  assert.doesNotMatch(render(), /Checks failed/, "a newer group closes the shortcut-opened group");
+  click(1);
+  assert.equal(render().match(/Checks failed/g)?.length, 1, "reopening the group keeps the notification open");
   view.resetExpansion(false);
   assert.doesNotMatch(render(), /Checks failed/);
   view.resetExpansion(true);
-  clickTitle(); // A locally collapsed notification stays collapsed during redraws.
+  assert.equal(render().match(/Checks failed/g)?.length, 2);
+  click(title); // A locally collapsed notification stays collapsed during redraws.
   assert.equal(render().match(/Checks failed/g)?.length, 1);
 });
 
