@@ -33,6 +33,44 @@ _ensure_package_managers() {
     brew trust hashicorp/tap >/dev/null 2>&1 || true
 }
 
+# Lists outdated, unpinned formulae installed before one of their runtime
+# dependencies, from `brew info --json=v2 --installed` on stdin.
+# shellcheck disable=SC2016 # jq variables, not shell ones.
+STALE_DEPENDENTS_JQ='
+    (.formulae | map({key: .full_name, value: ([.installed[].time // 0] | max)}) | from_entries) as $installed_at
+    | .formulae[]
+    | select(.outdated and (.pinned | not))
+    | (.installed | max_by(.time // 0)) as $keg
+    | select($keg.time != null)
+    | select(any($keg.runtime_dependencies[]?; ($installed_at[.full_name] // 0) > $keg.time))
+    | .full_name
+'
+
+# brew bundle upgrades the formulae a Brewfile names and any dependency they
+# need newer, but Homebrew brings along only the named formulae's dependents.
+# Another formula linked against that dependency keeps the old version's path
+# and can break: a bundle that upgraded llhttp for libgit2 left node unable to
+# start. Homebrew gives such dependents a new revision along with the
+# dependency, so upgrade every outdated formula installed before one of its
+# dependencies.
+_upgrade_stale_dependents() {
+    local stale formula
+    local -a formulae=()
+    if ! stale=$(brew info --json=v2 --installed | jq -r "$STALE_DEPENDENTS_JQ"); then
+        warn "Could not check Homebrew formulae for upgraded dependencies"
+        return 0
+    fi
+    while IFS= read -r formula; do
+        [[ -n "$formula" ]] && formulae+=("$formula")
+    done <<< "$stale"
+    if [[ ${#formulae[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    info "Upgrading formulae whose dependencies were upgraded: ${formulae[*]}"
+    brew upgrade --formula "${formulae[@]}" || warn "Some formulae with upgraded dependencies failed to upgrade"
+}
+
 _remove_conflicting_macos_window_managers() {
     if [[ "$(uname -s)" != "Darwin" ]] || ! brew list --cask amethyst >/dev/null 2>&1; then
         return 0
@@ -543,6 +581,8 @@ cmd_package() {
                 info "Installing from Brewfile.work..."
                 brew bundle --file="$PACKAGES_DIR/Brewfile.work" || warn "Some work Brewfile packages failed to install"
             fi
+
+            _upgrade_stale_dependents
 
             echo ""
             _install_bash_packages

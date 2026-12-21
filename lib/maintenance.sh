@@ -12,7 +12,9 @@ cmd_update() {
     cd "$DOTFILES_DIR"
 
     git pull
-    cmd_setup
+    # This process already sourced the libraries as they were before the pull;
+    # run setup from the pulled dot so new and changed steps take effect now.
+    "$DOTFILES_DIR/dot"
 
     success "Update complete"
 }

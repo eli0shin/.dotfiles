@@ -6,5 +6,9 @@
   {
     "name": "quickshell-logs",
     "script": "scripts/services/quickshell-logs.sh"
+  },
+  {
+    "name": "dot-update",
+    "script": "scripts/services/dot-update.sh"
   }
 ]
