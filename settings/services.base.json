@@ -2,5 +2,9 @@
   {
     "name": "sketchybar",
     "post_start": "sketchybar --reload"
+  },
+  {
+    "name": "quickshell-logs",
+    "script": "scripts/services/quickshell-logs.sh"
   }
 ]
