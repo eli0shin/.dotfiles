@@ -168,9 +168,11 @@ the journal (`journalctl --user -t omarchy-shell`).
 
 On Linux machines with quickshell, `dot service start` installs the
 `dotfiles-quickshell-logs.timer` systemd user timer. Every 10 minutes it removes
-the runtime dirs of dead instances. It also punches out all but the first MiB of
-any live log with more than 32 MiB in use. A trimmed `log.qslog` reads only up
-to the hole with `quickshell log`.
+the runtime dirs of dead instances. When a live instance's log has more than
+32 MiB in use, the timer frees it: `log.log` keeps its first MiB, and `log.qslog`
+is freed whole. The emptied `log.qslog` has no header, so `quickshell log` and
+quickshell's crash reporter stop reading it at once. Read the shell's log with
+`journalctl --user -t omarchy-shell` instead.
 
 ```bash
 bash tests/quickshell-logs.sh   # Linux only

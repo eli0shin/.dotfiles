@@ -8,8 +8,13 @@
 #
 # `install` (the default, run by `dot service start`) installs a systemd user
 # timer that runs `trim` every few minutes. `trim` removes the runtime dirs of
-# dead instances and punches out the middle of any live log grown past the
-# limit, keeping its head (header and startup) and whatever is written next.
+# dead instances and punches a hole in any live log grown past the limit; the
+# writer keeps its own offset, so only what it writes next takes memory.
+#
+# log.log is text and keeps its head. log.qslog is punched whole, header
+# included: quickshell's reader (`quickshell log`, and the crash reporter)
+# parses zero bytes as category registrations and would allocate about 18 MB
+# per MiB of hole, but stops at once on a zeroed header.
 set -euo pipefail
 
 readonly unit=dotfiles-quickshell-logs
@@ -17,6 +22,7 @@ readonly unit_dir="${QUICKSHELL_LOGS_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}
 readonly run_dir="${QUICKSHELL_RUN_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/quickshell}"
 # Per log file, counted in allocated bytes: a punched hole uses no memory.
 readonly limit_bytes="${QUICKSHELL_LOG_LIMIT_BYTES:-$((32 * 1024 * 1024))}"
+# Head of log.log kept by a trim.
 readonly keep_bytes="${QUICKSHELL_LOG_KEEP_BYTES:-$((1024 * 1024))}"
 # A starting instance creates its dir a moment before it locks instance.lock.
 readonly grace_seconds="${QUICKSHELL_DEAD_GRACE_SECONDS:-300}"
@@ -105,19 +111,18 @@ instance_is_live() {
 }
 
 trim_log() {
-    local file=$1 allocated size
+    local file=$1 keep=$2 allocated size
     read -r allocated size < <(stat -c '%b %B %s' "$file" | awk '{ print $1 * $2, $3 }')
-    (( allocated > limit_bytes && size > keep_bytes )) || return 0
+    (( allocated > limit_bytes && size > keep )) || return 0
 
-    # Quickshell keeps writing at its own offset, past the hole.
-    fallocate --punch-hole --offset "$keep_bytes" --length "$((size - keep_bytes))" "$file"
+    fallocate --punch-hole --offset "$keep" --length "$((size - keep))" "$file"
     echo "Trimmed $file ($allocated bytes allocated)"
 }
 
 trim() {
     [[ -d "$run_dir/by-id" ]] || exit 0
 
-    local now dir log link
+    local now dir link
     now=$(date +%s)
 
     for dir in "$run_dir"/by-id/*/; do
@@ -125,11 +130,12 @@ trim() {
         [[ -d "$dir" && ! -L "$dir" ]] || continue
 
         if instance_is_live "$dir"; then
-            for log in "$dir"/log.log "$dir"/log.qslog; do
-                if [[ -f "$log" ]]; then
-                    trim_log "$log"
-                fi
-            done
+            if [[ -f "$dir/log.log" ]]; then
+                trim_log "$dir/log.log" "$keep_bytes"
+            fi
+            if [[ -f "$dir/log.qslog" ]]; then
+                trim_log "$dir/log.qslog" 0
+            fi
         elif (( now - $(stat -c %Y "$dir") > grace_seconds )); then
             rm -rf -- "$dir"
             echo "Removed dead instance $dir"
