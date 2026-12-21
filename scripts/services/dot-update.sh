@@ -1,27 +1,30 @@
 #!/usr/bin/env bash
 # Keep a Linux box's dotfiles current with no one at the keyboard.
 #
-# Installs the dotfiles-update systemd user timer, which runs `dot update` once
-# a day and logs to the journal (`journalctl --user -u dotfiles-update`). The
-# service runs `dot` through the user's login shell so it sees the same PATH an
-# interactive session does; `dot` decides whether to install or update a tool
-# by finding it on PATH. Lingering keeps the user's systemd running, and the
-# timer with it, while the user is logged out.
+# `install` (the default, run by `dot service start`) schedules `dot update`
+# once a day:
+# - With systemd, as the dotfiles-update user timer, logging to the journal
+#   (`journalctl --user -u dotfiles-update`). Lingering keeps the user's
+#   systemd running, and the timer with it, while the user is logged out.
+# - Without systemd (a container such as devbox), as a user crontab entry that
+#   runs `run`, logging to ~/.local/state/dotfiles/update.log.
 #
-# Run by `dot service start`; does nothing on macOS.
+# `dot` runs through the user's login shell so it sees the same PATH an
+# interactive session does; `dot` decides whether to install or update a tool
+# by finding it on PATH. Does nothing on macOS.
 set -euo pipefail
-
-if [[ "$(uname -s)" != Linux ]]; then
-    exit 0
-fi
-if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
-    echo "Skipping the daily dot update: requires systemd." >&2
-    exit 1
-fi
 
 readonly unit=dotfiles-update
 readonly unit_dir="${DOT_UPDATE_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
-dotfiles_dir=$(cd "$(dirname "$(realpath "$0")")/../.." && pwd)
+readonly systemd_run_dir="${DOT_UPDATE_SYSTEMD_RUN_DIR:-/run/systemd/system}"
+readonly log_dir="${DOT_UPDATE_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles}"
+readonly log_file="$log_dir/update.log"
+# The cron log keeps this much before it rotates to update.log.1.
+readonly log_limit_bytes="${DOT_UPDATE_LOG_LIMIT_BYTES:-$((1024 * 1024))}"
+readonly cron_marker="# $unit"
+source_script=$(realpath "$0")
+readonly source_script
+dotfiles_dir=$(cd "$(dirname "$source_script")/../.." && pwd)
 readonly dotfiles_dir
 user=$(id -un)
 readonly user
@@ -77,17 +80,83 @@ ensure_linger() {
     fi
 }
 
-mkdir -p "$unit_dir"
-changed=0
-update_file "$unit_dir/$unit.service" "$(write_service)" && changed=1
-update_file "$unit_dir/$unit.timer" "$(write_timer)" && changed=1
+install_timer() {
+    mkdir -p "$unit_dir"
+    local changed=0
+    update_file "$unit_dir/$unit.service" "$(write_service)" && changed=1
+    update_file "$unit_dir/$unit.timer" "$(write_timer)" && changed=1
 
-if (( changed )); then
-    systemctl --user daemon-reload
-fi
-if ! systemctl --user is-enabled --quiet "$unit.timer" \
-    || ! systemctl --user is-active --quiet "$unit.timer"; then
-    systemctl --user enable --now "$unit.timer"
-fi
+    if (( changed )); then
+        systemctl --user daemon-reload
+    fi
+    if ! systemctl --user is-enabled --quiet "$unit.timer" \
+        || ! systemctl --user is-active --quiet "$unit.timer"; then
+        systemctl --user enable --now "$unit.timer"
+    fi
 
-ensure_linger
+    ensure_linger
+}
+
+install_cron() {
+    local entry current wanted
+    entry="17 4 * * * /bin/bash '$source_script' run $cron_marker"
+    # `crontab -l` fails when the user has no crontab yet.
+    current=$(crontab -l 2>/dev/null || true)
+    wanted=$(
+        printf '%s\n' "$current" | grep -vF -- "$cron_marker" | sed '/^$/d' || true
+        printf '%s\n' "$entry"
+    )
+    if [[ "$current" != "$wanted" ]]; then
+        printf '%s\n' "$wanted" | crontab -
+        echo "Scheduled the daily dot update in $user's crontab."
+    fi
+
+    if ! pgrep -x cron >/dev/null 2>&1 && ! pgrep -x crond >/dev/null 2>&1; then
+        echo "No cron daemon is running: the daily dot update will not run until one starts." >&2
+        return 1
+    fi
+}
+
+install() {
+    if [[ "$(uname -s)" != Linux ]]; then
+        return 0
+    fi
+    if [[ -d "$systemd_run_dir" ]] && command -v systemctl >/dev/null 2>&1; then
+        install_timer
+    elif command -v crontab >/dev/null 2>&1; then
+        install_cron
+    else
+        echo "Skipping the daily dot update: requires systemd or cron." >&2
+        return 1
+    fi
+}
+
+# Cron's run: one dated, appended section of update.log per run.
+run() {
+    mkdir -p "$log_dir"
+    if [[ -f "$log_file" ]] && (( $(stat -c %s "$log_file") > log_limit_bytes )); then
+        mv -f "$log_file" "$log_file.1"
+    fi
+
+    local status=0
+    {
+        echo "=== $(date -Is) dot update"
+        DOTFILES_DIR="$dotfiles_dir" "$login_shell" -l -c "exec '$dotfiles_dir/dot' update" </dev/null \
+            || status=$?
+        echo "=== $(date -Is) dot update exited $status"
+    } >> "$log_file" 2>&1
+    return "$status"
+}
+
+case "${1:-install}" in
+    install)
+        install
+        ;;
+    run)
+        run
+        ;;
+    *)
+        echo "Usage: $0 [install|run]" >&2
+        exit 2
+        ;;
+esac
