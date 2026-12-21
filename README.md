@@ -157,6 +157,28 @@ Test without changing your desktop:
 bash tests/keyboard.sh
 ```
 
+## Quickshell logs on Omarchy
+
+Quickshell, which runs Omarchy's shell, writes `log.log` and `log.qslog` into
+`$XDG_RUNTIME_DIR/quickshell/by-id/<instance>/`, a small tmpfs, and never trims
+them. Its detailed log records every DEBUG message, mostly NetworkManager Wi-Fi
+scan updates, so a long-running shell can fill the tmpfs. Runtime dirs of
+instances that have exited are never removed. The shell's text log also goes to
+the journal (`journalctl --user -t omarchy-shell`).
+
+On Linux machines with quickshell, `dot service start` installs the
+`dotfiles-quickshell-logs.timer` systemd user timer. Every 10 minutes it removes
+the runtime dirs of dead instances. When a live instance's log has more than
+32 MiB in use, the timer frees it: `log.log` keeps its first MiB, and `log.qslog`
+is freed whole. The emptied `log.qslog` has no header, so `quickshell log` and
+quickshell's crash reporter stop reading it at once. Read the shell's log with
+`journalctl --user -t omarchy-shell` instead.
+
+```bash
+bash tests/quickshell-logs.sh   # Linux only
+journalctl --user -u dotfiles-quickshell-logs.service
+```
+
 ## Share work-Mac herdr-core through devbox
 
 On the Mac, keep this script running in a dedicated terminal/pane:
