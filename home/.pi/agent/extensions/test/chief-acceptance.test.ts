@@ -39,7 +39,6 @@ import type { MailTransport } from "../chief-of-staff/courier.ts";
 import { IDLE_STATUS } from "../chief-of-staff/quiet.ts";
 import { chiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
 import { handsOnLabelValue, HANDS_ON_LABEL } from "../hands-on/label.ts";
-import { askQuestion, orchestrationDirectory, readQuestionHistory, sessionStore, writeAnswer, writeQuestion } from "../questions/store.ts";
 
 const REPO = resolve(import.meta.dirname, "../../../../..");
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-acceptance-"));
@@ -161,7 +160,6 @@ function synthWorkbench() {
     sources: async (): Promise<IntelSources> => ({
       status: { collectors: structuredClone(collectors) },
       readJson: async (path) => structuredClone(files.get(path)),
-      questions: [],
     }),
     collector(name: string, change: Partial<CollectorEntry>) {
       collectors = collectors.map((entry) => (entry.collector === name ? { ...entry, ...change } : entry));
@@ -1075,65 +1073,3 @@ JSON
   }
 });
 
-// --- D6: question history through the Chief, from the real question store -----------
-
-test("questions asked across sessions reach the Chief from the real store as asked, answered and withdrawn, and stay readable", async () => {
-  const at = machine();
-  const wb = synthWorkbench();
-  const clock = { now: Date.parse("2026-12-18T15:00:00Z") };
-  const root = mkdtempSync(join(tempRoot, "d6-"));
-  // Collectors are not what this checks: a status that never changes.
-  writeFileSync(join(root, "status-program"), `#!/bin/sh\necho '${JSON.stringify({ collectors: [{ collector: "meetings", state: "fresh", covers_through: "2026-12-18T15:00:00Z" }] })}'\n`);
-  chmodSync(join(root, "status-program"), 0o755);
-  const savedProgram = process.env.PI_CHIEF_INTEL_PROGRAM;
-  process.env.PI_CHIEF_INTEL_PROGRAM = join(root, "status-program");
-  const questions = process.env.PI_PR_WATCH_STATE_DIR!;
-  const orch = orchestrationDirectory(questions, "orch-synthetic");
-  const solo = orchestrationDirectory(questions, sessionStore("solo-synthetic"));
-  const session = newSession(workbench);
-  const chief = pi({ session, cwd: workbench, at, wb, clock, realSources: true });
-  at.roster.sessions.push(rosterRow(chief.id, "t-chief", { this: true, cwd: workbench }));
-  const notices = () => chief.texts(INTEL_MESSAGE_TYPE).join("\n");
-  try {
-    const older = await askQuestion(orch, { context: "Synthetic context.", question: "Ship the synthetic flag on?" }, clock.now - 60_000);
-    await chief.start();
-    say(session, "user", "Be my chief of staff.");
-    await chief.call(BECOME_TOOL);
-    await chief.tick();
-    assert.equal(chief.received.length, 0, "a question already open is the baseline");
-    assert.match(await chief.call(BRIEFING_TOOL), /Open questions across sessions:\n- .*Ship the synthetic flag on\?/);
-
-    // Asked in an ordinary session's store, then answered through the one answer path.
-    const asked = await askQuestion(solo, { context: "Synthetic context.", question: "Which synthetic cache size?" }, clock.now);
-    clock.now += 60_000;
-    await chief.tick();
-    assert.match(notices(), new RegExp(`${sessionStore("solo-synthetic")} asks the user \\(${asked.id}\\): Which synthetic cache size\\?`));
-    await writeAnswer(solo, { id: asked.id, answer: "The small one.", answered_ms: clock.now });
-    clock.now += 60_000;
-    await chief.tick();
-    assert.match(notices(), new RegExp(`${asked.id} answered: Which synthetic cache size\\? → The small one\\.`));
-
-    // Withdrawn by the agent that asked, with its reason.
-    await writeQuestion(orch, { ...older, state: "withdrawn", reason: "Settled in the synthetic sync.", withdrawn_ms: clock.now });
-    clock.now += 60_000;
-    await chief.tick();
-    assert.match(notices(), new RegExp(`orch-synthetic ${older.id} withdrawn: Ship the synthetic flag on\\? \\(Settled in the synthetic sync\\.\\)`));
-
-    // Each change was announced once; closed questions stay in the history
-    // with their answer and reason, and none is open any more.
-    assert.equal(chief.texts(INTEL_MESSAGE_TYPE).length, 3);
-    clock.now += 60_000;
-    await chief.tick();
-    assert.equal(chief.texts(INTEL_MESSAGE_TYPE).length, 3, "no repeat");
-    const history = await readQuestionHistory(questions);
-    assert.deepEqual(history.map((record) => [record.store, record.id, record.state]).sort(), [
-      ["orch-synthetic", older.id, "withdrawn"],
-      [sessionStore("solo-synthetic"), asked.id, "answered"],
-    ].sort());
-    assert.doesNotMatch(await chief.call(BRIEFING_TOOL), /Open questions across sessions/);
-  } finally {
-    await chief.shutdown();
-    if (savedProgram === undefined) delete process.env.PI_CHIEF_INTEL_PROGRAM;
-    else process.env.PI_CHIEF_INTEL_PROGRAM = savedProgram;
-  }
-});

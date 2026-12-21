@@ -18,7 +18,6 @@ import {
   renderNotice,
   type CollectorEntry,
   type IntelSources,
-  type QuestionEntry,
 } from "../chief-of-staff/intel.ts";
 import chiefIntel, { BRIEFING_TOOL, INTEL_MESSAGE_TYPE } from "../chief-of-staff/intel-extension.ts";
 import { IDLE_STATUS } from "../chief-of-staff/quiet.ts";
@@ -48,7 +47,6 @@ function workbench() {
     { collector: "ffs-changes", state: "fresh", covers_through: "2026-12-18T15:00:00Z", latest_change: { summary: "Older report", artifacts: ["changes/2026-12-18-0900.md"], commit: "c1" } },
     { collector: "meetings", state: "fresh", covers_through: "2026-12-18T15:00:00Z" },
   ];
-  let questions: QuestionEntry[] = [];
   let statusError: Error | undefined;
   const write = (path: string, value: unknown) => {
     mkdirSync(join(dir, path, ".."), { recursive: true });
@@ -64,14 +62,12 @@ function workbench() {
         throw error;
       }
     },
-    questions: structuredClone(questions),
   });
   return {
     dir,
     write,
     sources,
     setCollectors: (next: CollectorEntry[]) => { collectors = next; },
-    setQuestions: (next: QuestionEntry[]) => { questions = next; },
     failStatus: (error: Error | undefined) => { statusError = error; },
   };
 }
@@ -101,8 +97,13 @@ function collectors(changes: Record<string, { summary: string; artifacts: string
   }));
 }
 
-function questions(count: number, state = "open"): QuestionEntry[] {
-  return Array.from({ length: count }, (_, index) => ({ store: "orch-1", id: `q${index + 1}`, question: `Synthetic question ${index + 1}?`, asked_ms: minutes(1), state }));
+// A ledger of processed meetings, each one change when it first appears.
+function meetings(wb: ReturnType<typeof workbench>, count: number) {
+  wb.write("meetings/ledger.json", {
+    meetings: Object.fromEntries(Array.from({ length: count }, (_, index) => [`rec-${index + 1}`, {
+      title: `Synthetic sync ${index + 1}`, state: "processed", artifact: `meetings/synthetic-${index + 1}.md`, revision: 1, processed: "2026-12-18T15:00:00Z",
+    }])),
+  });
 }
 
 test("the first round is a baseline; routine runs that only move coverage times add nothing", async () => {
@@ -216,7 +217,7 @@ test("a source that cannot be read keeps its facts, clears nothing, and says wha
   assert.deepEqual(state.unread, {});
 });
 
-test("collector health and the questions agents asked the user each land once", async () => {
+test("a change in a collector's health lands once, and a question a session asks the user is no change", async () => {
   const wb = workbench();
   const state = emptyState();
   await round(state, wb, minutes(0));
@@ -225,36 +226,37 @@ test("collector health and the questions agents asked the user each land once", 
     { collector: "meetings", state: "partial", covers_through: "2026-12-18T15:00:00Z", gaps: [{ source: "recording rec-9", state: "stale", error: "changed" }] },
     { collector: "agent-status", state: "running" },
   ]);
-  wb.setQuestions([{ store: "orch-1", id: "q2", question: "Merge the synthetic stack?", asked_ms: minutes(1), state: "open" }]);
   const byKey = Object.fromEntries((await round(state, wb, minutes(3))).map((change) => [change.key, change.line]));
   assert.deepEqual(byKey, {
     "collector:ffs-changes": "ffs-changes is failing; covers through 2026-12-18T15:00:00Z. Last attempt: gather failed.",
     "collector:meetings": "meetings is partial: recording rec-9 stale (changed).",
-    "question:orch-1/q2": "orch-1 asks the user (q2): Merge the synthetic stack?",
   });
-  wb.setQuestions([{ store: "orch-1", id: "q2", question: "Merge the synthetic stack?", asked_ms: minutes(1), state: "answered", answer: "Yes, after CI", answered_ms: minutes(4) }]);
-  assert.deepEqual((await round(state, wb, minutes(5))).map((change) => change.line), ["orch-1 q2 answered: Merge the synthetic stack? → Yes, after CI"]);
+  assert.deepEqual(await round(state, wb, minutes(5)), []);
+  // A state file from before questions left the feed still holds them: they go without a word.
+  state.facts["question:orch-1/q2"] = { kind: "question" as never, version: "open", line: "orch-1 asks the user (q2): Merge the synthetic stack?", evidence: "question:orch-1/q2" };
+  assert.deepEqual(await round(state, wb, minutes(6)), []);
+  assert.equal(state.facts["question:orch-1/q2"], undefined);
 });
 
 test("a notice carries every change, in order and bounded, as evidence with no decision in it, until its marker is in the transcript", async () => {
   const wb = workbench();
   const state = emptyState();
   await round(state, wb, minutes(0));
-  wb.setQuestions(questions(30));
+  meetings(wb, 30);
   await round(state, wb, minutes(1));
   const notice = nextNotice(state, minutes(1));
   assert.ok(notice);
   assert.equal(notice.seqs.length, 30);
   const text = renderNotice(state, notice);
-  assert.match(text, /^<intel-notice>\nNew or changed Workbench artifacts, collector health and questions asked of the user: background evidence, not the user speaking\. Read what you choose/);
+  assert.match(text, /^<intel-notice>\nNew or changed Workbench artifacts and collector health: background evidence, not the user speaking\. Read what you choose/);
   assert.ok(HARNESS_WRAPPER.test(text), "compaction reads it as harness input");
-  assert.match(text, /- 2026-12-18T15:01:00Z \[question\] orch-1 asks the user \(q1\): Synthetic question 1\?/);
+  assert.match(text, /- 2026-12-18T15:01:00Z \[meeting\] Meeting "Synthetic sync 1": evidence\./);
   assert.match(text, /- … \d+ more; read_briefing lists them\./);
   assert.doesNotMatch(text, /yield_turn|bring the user|the user is talking|act on|urgent|material/i);
   assert.match(text, new RegExp(`<!-- chief-intel:${notice.id} -->\\n</intel-notice>$`));
   assert.equal(nextNotice(state, minutes(2))?.id, notice.id);
   assert.equal(confirmNotices(state, new Set([notice.id]), minutes(2)), true);
-  wb.setQuestions([...questions(30), { store: "orch-2", id: "q1", question: "Another?", asked_ms: minutes(3), state: "open" }]);
+  meetings(wb, 31);
   await round(state, wb, minutes(3));
   assert.equal(nextNotice(state, minutes(3))?.seqs.length, 1);
 });
@@ -263,21 +265,21 @@ test("read_briefing reads from the Chief's own receipt, or a time it names; a re
   const wb = workbench();
   const state = emptyState();
   await round(state, wb, minutes(0));
-  wb.setQuestions(questions(13));
+  meetings(wb, 13);
   await round(state, wb, minutes(1));
   const first = renderBriefing(state, { maxLines: 5 });
   assert.match(first.text, /^What changed since the Chief began reading \(2026-12-18T15:00:00Z\), oldest first\./);
   assert.match(first.text, /- … 8 newer changes; read again for them\./);
-  assert.match(first.text, /Open questions across sessions:\n- orch-1 asks the user \(q1\)/);
+  assert.doesNotMatch(first.text, /Open questions/);
   assert.match(first.text, /Sources now \(read 2026-12-18T15:01:00Z\):\n- agent-status is fresh/);
   assert.doesNotMatch(first.text, /briefed|daily-update skill/);
   markRead(state, first.through, minutes(2));
   const second = renderBriefing(state, { maxLines: 50 });
   assert.match(second.text, /since you last read it \(2026-12-18T15:02:00Z\)/);
-  assert.equal(second.text.match(/\[question\]/g)?.length, 8);
+  assert.equal(second.text.match(/\[meeting\]/g)?.length, 8);
   markRead(state, second.through, minutes(3));
   assert.match(renderBriefing(state).text, /- Nothing new\./);
-  assert.equal(renderBriefing(state, { since: minutes(1) }).text.match(/\[question\]/g)?.length, 13);
+  assert.equal(renderBriefing(state, { since: minutes(1) }).text.match(/\[meeting\]/g)?.length, 13);
   assert.equal(nextNotice(state, minutes(3))?.seqs.length, 13, "receipts never hold notices back");
 });
 

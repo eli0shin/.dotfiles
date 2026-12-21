@@ -1,8 +1,8 @@
 // What reaches the Chief of Staff from the background collectors (map 002,
 // D8, D9). Only the process holding the Chief role does any of this; every
 // other session is untouched.
-//   - Every minute it reads the collectors' artifacts and the other
-//     sessions' question history (intel.ts) and records what changed. Every change goes to the
+//   - Every minute it reads the collectors' artifacts (intel.ts) and
+//     records what changed. Every change goes to the
 //     Chief as an <intel-notice> as soon as a round finds it, the way Chief
 //     mail does: steered into a running turn, or starting one when idle.
 //     Nothing ranks, filters or holds a change; what it means, what to do
@@ -19,7 +19,6 @@ import { join } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { coordinationRoot, readQuestionHistory, sessionStore } from "../questions/store.ts";
 import { openAssignments } from "./assignments.ts";
 import {
   NOTICE_MARKER,
@@ -63,7 +62,7 @@ function program(): string {
 }
 
 // The real sources: `workbench-intel status --json`, the Workbench's
-// artifacts and this machine's question history. Reads only.
+// artifacts. Reads only.
 export function workbenchSources(): Promise<IntelSources> {
   const workbench = workbenchDirectory();
   const status = new Promise<IntelSources["status"]>((done) => {
@@ -87,8 +86,7 @@ export function workbenchSources(): Promise<IntelSources> {
     }
     return JSON.parse(text);
   };
-  const questions = readQuestionHistory(coordinationRoot()).catch((error) => (error instanceof Error ? error : new Error(String(error))));
-  return Promise.all([status, questions]).then(([statusValue, questionValue]) => ({ status: statusValue, readJson, questions: questionValue }));
+  return status.then((statusValue) => ({ status: statusValue, readJson }));
 }
 
 export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {}): void {
@@ -168,12 +166,7 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
       lastError = message(error);
       return undefined;
     }
-    // The Chief's own questions and their answers are already in its
-    // conversation; other sessions' reach it as evidence.
-    const read = await sources();
-    const own = sessionId ? sessionStore(sessionId) : undefined;
-    const others = own && Array.isArray(read.questions) ? { ...read, questions: read.questions.filter((question) => question.store !== own) } : read;
-    applyRound(state, await gatherFacts(others, state.facts), now());
+    applyRound(state, await gatherFacts(await sources(), state.facts), now());
     const transcript = await inTranscript(ctx);
     if (transcript.onDisk) confirmNotices(state, transcript.ids, now());
     lastError = undefined;
@@ -305,7 +298,7 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
   pi.registerTool({
     name: BRIEFING_TOOL,
     label: "Read briefing",
-    description: "Which Workbench artifacts are new or changed (meeting evidence files, daily-update evidence, reports) and the questions asked across sessions, from where you last read it or since a time, with each collector's health and the open questions. Where sessions stand is in the agent inventory, agents/status.md, to read directly.",
+    description: "Which Workbench artifacts are new or changed (meeting evidence files, daily-update evidence, reports), from where you last read it or since a time, with each collector's health. Where sessions stand and what they have asked the user is in the agent inventory, agents/status.md, to read directly.",
     parameters: Type.Object({
       since: Type.Optional(Type.String({ description: "An ISO time to list changes from, instead of from where you last read." })),
     }),

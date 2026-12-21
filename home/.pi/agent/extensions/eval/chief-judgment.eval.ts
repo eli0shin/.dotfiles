@@ -42,7 +42,7 @@ const base: CollectorEntry[] = ["agent-status", "daily-evidence", "ffs-changes",
 
 async function noticeFor(change: { collectors?: CollectorEntry[]; files?: Record<string, unknown> }): Promise<string> {
   const sources = (collectors: CollectorEntry[], files: Record<string, unknown>): IntelSources => ({
-    status: { collectors }, readJson: async (path) => files[path], questions: [],
+    status: { collectors }, readJson: async (path) => files[path],
   });
   const state = emptyState();
   applyRound(state, await gatherFacts(sources(base, {}), state.facts), T0);
