@@ -81,14 +81,15 @@ cmd_doctor() {
 
     # Check for base files without generated output
     local base_files
-    base_files=$(find "$DOTFILES_DIR/home" -name "*.base.json" -type f 2>/dev/null || true)
+    base_files=$(find "$DOTFILES_DIR/home" \( -name "*.base.json" -o -name "*.base.md" \) -type f 2>/dev/null || true)
     if [[ -n "$base_files" ]]; then
         while IFS= read -r base_file; do
-            local name="${base_file%.base.json}"
-            if [[ -f "${name}.json" ]]; then
-                success "Generated: ${name}.json"
+            local ext="${base_file##*.}"
+            local name="${base_file%.base."$ext"}"
+            if [[ -f "${name}.${ext}" ]]; then
+                success "Generated: ${name}.${ext}"
             else
-                warn "Missing generated: ${name}.json (run 'dot merge')"
+                warn "Missing generated: ${name}.${ext} (run 'dot merge')"
                 issues=$((issues + 1))
             fi
         done <<< "$base_files"
@@ -284,7 +285,7 @@ complete -c dot -n "__fish_use_subcommand" -a "update" -d "Pull repo and run set
 complete -c dot -n "__fish_use_subcommand" -a "doctor" -d "Check installation health"
 complete -c dot -n "__fish_use_subcommand" -a "edit" -d "Open dotfiles in editor"
 complete -c dot -n "__fish_use_subcommand" -a "package" -d "Manage packages"
-complete -c dot -n "__fish_use_subcommand" -a "merge" -d "Merge config files (*.base.json)"
+complete -c dot -n "__fish_use_subcommand" -a "merge" -d "Merge config files (*.base.json, *.base.md)"
 complete -c dot -n "__fish_use_subcommand" -a "service" -d "Manage brew services"
 complete -c dot -n "__fish_use_subcommand" -a "launch-agent" -d "Manage user LaunchAgents"
 complete -c dot -n "__fish_use_subcommand" -a "pmset" -d "Manage power settings"

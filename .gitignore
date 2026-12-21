@@ -36,6 +36,7 @@ home/.pi/agent/settings.json
 home/.pi/agent/models.json
 home/.pi/agent/keybindings.json
 home/.pi/agent/mcp.json
+home/.pi/agent/AGENTS.md
 home/.config/opencode/opencode.json
 home/.config/opencode/otel.json
 home/.config/review/config.json
@@ -58,6 +59,7 @@ home/.pi/agent/settings.local.json
 home/.pi/agent/models.local.json
 home/.pi/agent/keybindings.local.json
 home/.pi/agent/mcp.local.json
+home/.pi/agent/AGENTS.local.md
 home/.config/opencode/otel.local.json
 
 # Pi state (keep config, exclude auth/runtime state)

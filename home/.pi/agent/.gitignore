@@ -3,7 +3,9 @@
 
 # Explicitly include tracked config and reusable assets
 !.gitignore
-!AGENTS.md
+!AGENTS.base.md
+!AGENTS.personal.md
+!AGENTS.work.md
 !settings.base.json
 !settings.personal.json
 !settings.work.json

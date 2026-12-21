@@ -15,7 +15,7 @@ dot stow --clean      # Remove dirs before stowing (use when stow conflicts)
 dot unstow            # Remove symlinks
 dot update            # Pull repo and run setup
 dot doctor            # Check installation health
-dot merge             # Merge config files (*.base.json -> *.json)
+dot merge             # Merge config files (*.base.json -> *.json, *.base.md -> *.md)
 dot edit              # Open dotfiles in $EDITOR
 dot benchmark-shell [-r N] [-v]  # Benchmark Fish shell startup performance
 dot completions       # Generate Fish shell completions for the dot command
@@ -53,10 +53,11 @@ dot restore --merge   # Restore only files not in dotfiles repo
 
 ### Config Merging System
 
-The repo uses a layered config system for JSON files that need machine-specific customization:
+The repo uses a layered config system for JSON and Markdown files that need machine-specific customization:
 
 ```
-*.base.json  ->  *.json (generated, gitignored)
+*.base.json  ->  *.json (generated, gitignored; home/ and settings/)
+*.base.md    ->  *.md   (generated, gitignored; home/ only)
 ```
 
 Merge order: `base` -> `{profile}` -> `local`
@@ -67,6 +68,8 @@ Example for `settings.base.json`:
 3. `settings.local.json` (gitignored, optional)
 
 Arrays concatenate, objects deep merge. Run `dot merge` or `dot stow` to regenerate.
+
+Markdown layers are appended in the same order, each after a blank line. An empty or whitespace-only layer adds nothing, so empty profile variants leave the output identical to the base. Example: `home/.pi/agent/AGENTS.base.md` + `AGENTS.work.md`/`AGENTS.personal.md` + `AGENTS.local.md` -> `AGENTS.md`. Edit the layers, never the generated `AGENTS.md`. Directories with an allowlist `.gitignore` (such as `home/.pi/agent/`) must allow the base and profile layers, not the generated file.
 
 ### Package Management
 
@@ -81,6 +84,7 @@ Auto-installed hooks run `dot merge` on checkout/merge to regenerate config file
 ## Key Files
 
 - `home/.claude/settings.base.json` - Claude Code settings (base layer)
+- `home/.pi/agent/AGENTS.base.md` - Pi global agent instructions (base layer; `AGENTS.work.md`/`AGENTS.personal.md` are the profile layers)
 - `home/.config/opencode/config.base.json` - OpenCode settings (base layer)
 - `settings/defaults.base.json` - macOS defaults (Finder, Dock, etc.)
 - `settings/keyboard.base.json` - Key remappings (e.g., caps_lock → escape)

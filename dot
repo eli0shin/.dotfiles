@@ -69,7 +69,7 @@ Commands:
     install                 Install packages based on .dotprofile
     list                    List all packages
     (add --personal or --work to target profile-specific files)
-  merge             Merge config files (*.base.json -> *.json)
+  merge             Merge config files (*.base.{json,md} -> *.{json,md})
   service <subcmd>  Manage brew services
     start                   Start services from services.json
     list                    List configured and running services
