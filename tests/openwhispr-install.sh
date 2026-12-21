@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The installer runs only on Linux x86_64 and finds processes through /proc.
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+  printf 'SKIP: OpenWhispr fork installer supports Linux x86_64 only\n'
+  exit 0
+fi
+
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 work_dir=$(mktemp -d)
 pids=()
