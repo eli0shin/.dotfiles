@@ -26,6 +26,7 @@ import {
   type ChiefRole,
 } from "./registry.ts";
 import chiefIntel from "./intel-extension.ts";
+import { chiefLabelPublisher } from "./label.ts";
 import chiefMail from "./mail-extension.ts";
 import { inWorkbench, workbenchDirectory } from "./paths.ts";
 import {
@@ -131,6 +132,10 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
   let currentCtx: ExtensionContext | undefined;
   let interval: ReturnType<typeof setInterval> | undefined;
   let unsubscribe: (() => void) | undefined;
+  const label = chiefLabelPublisher();
+  // This interactive Pi's herdr-core terminal. Headless modes share the
+  // terminal of the Pi that started them, so they never label it.
+  let labelTerminal: string | undefined;
   // Set from session_shutdown to the next session_start: Pi invalidates this
   // instance's pi and ctx on reload, so late work must not touch them.
   let disposed = false;
@@ -176,6 +181,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     if (next === "held") chiefHolderTokens().add(token);
     else chiefHolderTokens().delete(token);
     if (sessionId) setChiefRole(sessionId, next);
+    void label.publish(labelTerminal, next === "held");
     syncTools(ctx);
     ctx.ui.setStatus(STATUS_KEY, next === "held" ? "Chief of Staff" : next === "standby" ? "Chief of Staff: standby" : undefined);
   }
@@ -311,6 +317,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     currentCtx = ctx;
     role = undefined;
     sessionId = ctx.sessionManager.getSessionId();
+    labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
     unsubscribe?.();
     unsubscribe = onRoleChange(onRoleChanged);
     if (interval) clearInterval(interval);
@@ -318,8 +325,13 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     syncTools(ctx);
     // Only a saved Workbench session can hold the role, and Pi resumes a
     // session in its own directory, so every copy of the Chief's session runs
-    // there too. Other sessions never read the role's record.
-    if (!ctx.sessionManager.getSessionFile() || !inWorkbench(ctx.cwd)) return;
+    // there too. Other sessions never read the role's record. A session that
+    // does not hold the role clears the label a Chief's Pi that was killed
+    // left on this terminal.
+    if (!ctx.sessionManager.getSessionFile() || !inWorkbench(ctx.cwd)) {
+      void label.publish(labelTerminal, false);
+      return;
+    }
     // The check runs whether or not the session has the role, so a copy
     // notices another Pi process taking the role up for its session.
     setChiefRefresher(sessionId, check);
@@ -330,6 +342,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
       } catch (error) {
         if (!disposed) ctx.ui.notify(`Could not restore the Chief of Staff role: ${message(error)}`, "warning");
       }
+      if (!disposed) void label.publish(labelTerminal, role === "held");
     });
   });
 
@@ -347,6 +360,9 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     // and the next extension instance takes it over, as this token no longer
     // holds the role here. Another process cannot take it meanwhile.
     if (role === "held" && event.reason !== "reload") await releaseChiefRole(root, token).catch(() => undefined);
+    // Pi waits for this, so the label is gone before it exits.
+    if (event.reason !== "reload") await label.publish(labelTerminal, false);
+    else label.release();
     role = undefined;
   });
 

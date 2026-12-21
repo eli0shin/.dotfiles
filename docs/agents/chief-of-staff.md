@@ -57,6 +57,7 @@ While it holds the role, the Chief reads `workbench-intel status --json`, the me
 - **Restart or resume** the Chief's own session (`/reload`, quitting and resuming): it is the Chief again, silently. A second copy of that session running elsewhere waits on standby.
 - **Replace** it: quit the old Chief's Pi first, then say "you're the chief of staff now" in another Workbench session. The new one gets the working map and the old one's recent dialogue, corrections after the map's last update included. Mail, assignment results and notices that arrived while no Chief ran are delivered once. Nothing already in its transcript is sent or done again.
 - The role, its map, mail, assignments and evidence journal live under `${XDG_STATE_HOME:-~/.local/state}/pi/chief-of-staff` on the machine where the Chief runs.
+- The Pi holding the role labels its herdr-core terminal `dotfiles.pi_chief_of_staff=1`, which Horde reads to pin it. It removes the label when it leaves the role, goes on standby or exits, so one terminal per machine carries it.
 
 ## Acceptance (ticket 017)
 
