@@ -322,6 +322,14 @@ class PiRosterTests(unittest.TestCase):
         self.assertEqual(len(roster["sessions"]), 4)
         self.assertFalse(any(s["this"] for s in roster["sessions"]))
 
+    def test_a_running_core_in_the_linux_runtime_dir_is_read(self):
+        runtime = Path(self.root.name) / "run"
+        socket = runtime / "herdr-core/default.sock"
+        socket.parent.mkdir(parents=True)
+        socket.touch()
+        roster = self.roster(HC_TERMINAL_ID="", XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual(len(roster["sessions"]), 4)
+
     def test_a_core_that_fails_to_answer_is_an_error(self):
         self.fixture_path.write_text("not json")
         result = subprocess.run([sys.executable, str(SCRIPT), "--timeout", "2"], capture_output=True, text=True,

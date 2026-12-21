@@ -63,7 +63,11 @@ def core_running():
     if os.environ.get("HC_TERMINAL_ID"):
         return True
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return os.path.exists(os.path.join(state, "herdr-core", "default", "default.sock"))
+    sockets = [os.path.join(state, "herdr-core", "default", "default.sock")]
+    # On Linux the core's socket is in the runtime dir.
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        sockets.append(os.path.join(os.environ["XDG_RUNTIME_DIR"], "herdr-core", "default.sock"))
+    return any(os.path.exists(socket) for socket in sockets)
 
 
 def blocks(node):
