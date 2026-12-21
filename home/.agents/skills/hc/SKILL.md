@@ -60,6 +60,7 @@ hc run --bg --name <name> --cwd <repo> pi "<task with an exact scope>. Report wi
 - Check `first_message.sent` in its output, then keep working or end your turn. Its report arrives as an event tagged `<hc from=…>`; read the result before summarizing it. hc also sends an event when a child blocks, errors, or exits.
 - Say in the task whether it may start agents of its own. An agent coordinating other agents, including other orchestrators, is fine when you assign that.
 - `hc ls` lists every live terminal, `hc read <t>` shows its screen, `hc send <t> "…"` messages an agent, and `hc interrupt <t>` stops its current turn.
+- A slash command (`/reload`, `/compact`, any `/…`) is typed with `hc keys`, one key per character, then `enter`: `hc keys <t> / r e l o a d`, then `hc keys <t> enter`. `hc send` delivers text as a chat message, which the agent answers instead of running the command, so send a slash command only through `hc keys`; chat messages still go with `hc send`.
 - Orchestrations keep their own contract: workers start only with `spawn-worker` and take messages only through `message-worker`.
 
 ## Other machines
