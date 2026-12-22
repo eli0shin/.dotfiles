@@ -31,8 +31,9 @@ export type OpenStatus = (typeof OPEN_STATUSES)[number];
 export type AssignmentStatus = OpenStatus | (typeof CLOSED_STATUSES)[number];
 
 // What a session's own Pi reports without being asked: the reply a run
-// ended with, a run that ended in an error, and its Pi exiting.
-export const REPORT_KINDS = ["settled", "failed", "stopped"] as const;
+// ended with, a run that ended in an error, a run paused on a usage limit
+// until it resumes on its own, and its Pi exiting.
+export const REPORT_KINDS = ["settled", "failed", "paused", "stopped"] as const;
 export type ReportKind = (typeof REPORT_KINDS)[number];
 
 export type AssignmentOwner = {
@@ -55,7 +56,7 @@ export type AssignmentPlace = {
 
 export type AssignmentEventKind =
   | "prepared" | "launched" | "launch-failed" | "sent" | "delivered" | "undelivered"
-  | "help" | "report" | "failed" | "stopped" | "late" | "resolved" | "reopened" | "resumed" | "note"
+  | "help" | "report" | "failed" | "paused" | "stopped" | "late" | "resolved" | "reopened" | "resumed" | "note"
   | "hands-on" | "handed-back";
 
 export type AssignmentEvent = {
@@ -93,7 +94,8 @@ export type Assignment = {
   owner: AssignmentOwner;
   place: AssignmentPlace;
   // The owner's own Pi reports each settled or failed run and its exit
-  // (errands and ordinary sessions). An orchestrator writes only on purpose.
+  // (errands and ordinary sessions). An orchestrator writes only on purpose,
+  // but for a usage-limit pause, which every owner's Pi reports.
   reports: boolean;
   // Started by the Chief, so it can be started again in the same session.
   launched: boolean;
@@ -417,6 +419,11 @@ export function applyOwnerMessage(assignment: Assignment, record: MailRecord, no
     if (UNFINISHED.includes(assignment.status)) setStatus(assignment, "stopped", now);
     return { changed: true, previous };
   }
+  // It resumes on its own, so the assignment stays where it stood.
+  if (record.report === "paused") {
+    addEvent(assignment, "paused", line, { at: now, messageId: record.id });
+    return { changed: true, previous };
+  }
   if (record.report === "failed") {
     addEvent(assignment, "failed", line, { at: now, messageId: record.id });
     // A result already back stands, and a hands-on review stays pending.
@@ -570,7 +577,7 @@ export function assignmentText(assignment: Assignment, peerTool: string): string
   if (assignment.handsOn) lines.push("", HANDS_ON);
   lines.push("", assignment.reports
     ? "Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends each of your turns reaches the Chief of Staff on its own."
-    : `Reporting: send the Chief of Staff the result or a blocker with ${peerTool}. Your turns, their errors and your exit are not sent to it.`);
+    : `Reporting: send the Chief of Staff the result or a blocker with ${peerTool}. Your turns, their errors and your exit are not sent to it; a usage-limit pause is.`);
   return lines.join("\n");
 }
 

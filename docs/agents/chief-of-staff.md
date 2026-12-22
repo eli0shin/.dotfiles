@@ -27,7 +27,7 @@ No slash command is needed for any of this. Say it in the conversation the chang
 |---|---|---|
 | "be my chief of staff" | a Pi session in the Workbench | `become_chief_of_staff`: the role, its instructions and tools. If another session held it, the result also restores the working map and that session's recent dialogue. |
 | "stop being chief of staff" | the Chief | `stop_being_chief_of_staff`: an ordinary session again. Its notices, mail and Chief tools stop. Mail that arrives waits for the next Chief. |
-| "work with the orchestrator on X", "hand this to that session" | the Chief | `link_session`, `assign_session`. An orchestrator writes to the Chief only on purpose. |
+| "work with the orchestrator on X", "hand this to that session" | the Chief | `link_session`, `assign_session`. An orchestrator writes to the Chief only on purpose, though its usage-limit pauses are reported. |
 | "start an orchestrator for this map", "have an errand look into it" | the Chief | `start_orchestrator`, `start_errand`. The work goes as you asked for it; a new effort's orchestrator writes its own map and asks you its own questions. |
 | "hold on, let's go hands-on for a minute" | the session doing the work, or the Chief | The work is yours until you hand it back. Nothing else directs, reports on or cleans it up meanwhile. |
 | "now go, report to the chief of staff again" | the same | It comes back with one handoff. |

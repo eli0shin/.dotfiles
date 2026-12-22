@@ -27,6 +27,8 @@ import chiefMail, {
   type RosterSession,
 } from "../chief-of-staff/mail-extension.ts";
 import type { MailTransport } from "../chief-of-staff/courier.ts";
+import { recordSubscriptionLimit } from "../claude-bridge/src/rate-limit.ts";
+import { STATE_TYPE } from "../usage-limit-resume/state.ts";
 import { errandOwner, setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-delegation-tests-"));
@@ -147,6 +149,7 @@ function piSession(sessionId: string, options: {
   });
   const ctx = {
     cwd: "/work/repo",
+    model: { provider: "claude-bridge", id: "claude-test" },
     hasUI: true,
     ui: { notify() {}, setStatus() {} },
     isIdle: () => true,
@@ -188,6 +191,18 @@ function piSession(sessionId: string, options: {
           ...(settle.errorMessage ? { errorMessage: settle.errorMessage } : {}),
         },
       });
+      await handlers.get("agent_settled")?.({ aborted: settle.aborted === true }, ctx);
+    },
+    // One run that stops at a Claude usage limit, with its resume scheduled
+    // as usage-limit-resume records it before the run settles.
+    async pause(dueAt: number, settle: { aborted?: boolean } = {}) {
+      await handlers.get("agent_start")?.({}, ctx);
+      const resetAt = dueAt - 120_000;
+      const failure: any = { role: "assistant", provider: "claude-bridge", model: "claude-test", content: [], stopReason: "error", errorMessage: "Claude usage limit reached" };
+      recordSubscriptionLimit(failure, { status: "rejected", rateLimitType: "five_hour", resetsAt: resetAt / 1000 });
+      const failureId = `m${++entries}`;
+      branch.push({ type: "message", id: failureId, message: failure });
+      branch.push({ type: "custom", id: `s${entries}`, customType: STATE_TYPE, data: { failureId, window: "five_hour", resetAt, dueAt, attempt: 1, sameResetRetry: false } });
       await handlers.get("agent_settled")?.({ aborted: settle.aborted === true }, ctx);
     },
     start: () => withTimer(async () => handlers.get("session_start")?.({ reason: "startup" }, ctx)),
@@ -636,7 +651,7 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     await orchestrator.tick();
     assert.equal(orchestrator.sent.length, 1);
     assert.match(lastText(orchestrator), /Assignment a1: Orchestrate 042-synthetic-map[\s\S]*Project map: 042-synthetic-map/);
-    assert.match(lastText(orchestrator), /Your turns, their errors and your exit are not sent to it\./);
+    assert.match(lastText(orchestrator), /Your turns, their errors and your exit are not sent to it; a usage-limit pause is\./);
 
     await orchestrator.tick();
     await chief.tick();
@@ -1046,6 +1061,77 @@ test("every stop of an assigned session is reported, whoever started the run, an
     await peer.shutdown();
     setChiefRole("chief-quiet", undefined);
     setPrWatchHolds("chat-peer", undefined);
+  }
+});
+
+test("a usage-limit pause reaches the Chief once with its resume time, from an errand, an orchestrator and a session the user directs", async () => {
+  const root = machineRoot("paused");
+  const { roster } = liveRoster([
+    rosterSession({ terminal: "t61", sessionId: "paused-peer" }),
+    rosterSession({ terminal: "t62", sessionId: "paused-orch", role: "orchestrator", orchestration: "orch-paused" }),
+  ]);
+  const chief = chiefSession("chief-paused", root, { roster });
+  const peer = peerSession("paused-peer", root);
+  const orchestrator = peerSession("paused-orch", root);
+  setCoordinationRole("paused-orch", "orchestrator");
+  const pauses = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<session-message>[\s\S]*?<\/session-message>/g) ?? [])
+    .filter((block) => /Report: automatic\. Its run paused on a usage limit\./.test(block));
+  const first = Date.parse("2027-01-04T15:02:00Z");
+  const second = Date.parse("2027-01-04T20:02:00Z");
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "paused-peer", title: "Synthetic check", task: "Check the synthetic config." });
+    await chief.call(ASSIGN_TOOL, { session: "paused-orch", title: "Synthetic effort", task: "Run the synthetic effort." });
+    await chief.tick();
+    await peer.start();
+    await orchestrator.start();
+    await peer.tick();
+    await orchestrator.tick();
+    await chief.tick();
+
+    await peer.pause(first);
+    // The same run settling again tells nothing more.
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+    assert.equal(pauses().length, 1);
+    assert.match(pauses()[0]!, /Assignment: a1 · .* · now working[\s\S]*paused at its Claude usage limit and resumes on its own at 2027-01-04T15:02:00Z/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working", "it resumes on its own, so it has not failed");
+    assert.equal((await readAssignment(root, "a1"))?.events.at(-1)?.kind, "paused");
+
+    // The resumed run hitting the limit again is another pause.
+    await peer.pause(second);
+    await chief.tick();
+    assert.equal(pauses().length, 2);
+    assert.match(pauses()[1]!, /2027-01-04T20:02:00Z/);
+
+    // One the user interrupted schedules no resume.
+    await peer.pause(second, { aborted: true });
+    await chief.tick();
+    assert.equal(pauses().length, 2);
+
+    await orchestrator.pause(first);
+    await chief.tick();
+    assert.equal(pauses().length, 3);
+    assert.match(pauses()[2]!, /Assignment: a2 /);
+
+    await peer.call(DIRECTION_TOOL, { user_directs: true, assignment: "a1" });
+    await peer.pause(first);
+    await chief.tick();
+    assert.equal(pauses().length, 4);
+    assert.match(pauses()[3]!, /Direction: the user directs it in that session/);
+
+    // The orchestrator's resumed run stays its own, and no pause read as a failure.
+    await orchestrator.run("Handled a synthetic worker report.");
+    await chief.tick();
+    assert.equal(chief.sent.filter((item) => /Handled a synthetic worker report|Its run ended in an error/.test(item.message.content)).length, 0);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    await orchestrator.shutdown();
+    setChiefRole("chief-paused", undefined);
+    setPrWatchHolds("paused-peer", undefined);
+    setPrWatchHolds("paused-orch", undefined);
+    setCoordinationRole("paused-orch", undefined);
   }
 });
 

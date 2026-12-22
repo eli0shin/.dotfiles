@@ -22,7 +22,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
-import { pendingQuotaWait } from "../usage-limit-resume/state.ts";
+import { pendingQuotaWait, type QuotaWait } from "../usage-limit-resume/state.ts";
 import { handsOnLabelPublisher, type HandsOnLabel } from "../hands-on/label.ts";
 import {
   addEvent,
@@ -176,7 +176,7 @@ export function assignmentGuidance(assignments: AssignmentBrief[], directions: R
     } else {
       lines.push(item.reports
         ? "Reporting: the reply that ends each of your turns reaches the Chief on its own, so end with the result or what blocks you."
-        : `Reporting: send the result or a blocker with ${PEER_TOOL}; your turns, their errors and your exit are not sent.`);
+        : `Reporting: send the result or a blocker with ${PEER_TOOL}; your turns, their errors and your exit are not sent; a usage-limit pause is.`);
     }
     return lines.join("\n");
   });
@@ -310,6 +310,7 @@ function assignmentLines(record: MailRecord, context: AssignmentContext): string
   if (assignment.destination) lines.push(`Destination: ${assignment.destination}`);
   if (record.report === "settled") lines.push("Report: automatic. Its Pi sent the reply its run ended with; the session did not choose to write.");
   else if (record.report === "failed") lines.push("Report: automatic. Its run ended in an error.");
+  else if (record.report === "paused") lines.push("Report: automatic. Its run paused on a usage limit.");
   else if (record.report === "stopped") lines.push("Report: automatic. Its Pi exited.");
   if (context.late) lines.push(`Late: this arrived after ${context.late}.`);
   if (record.director === "user") {
@@ -1621,7 +1622,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started orchestrator ${started.id}${map ? ` for map ${map}` : ""}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns ${map ? "its" : "the effort's map, which it writes with the user, and its"} tickets, workers, PRs and reviews, asks the user its own questions, and writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.${await evidenceNote(started)}`;
+    return `Recorded and started orchestrator ${started.id}${map ? ` for map ${map}` : ""}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns ${map ? "its" : "the effort's map, which it writes with the user, and its"} tickets, workers, PRs and reviews, asks the user its own questions, and writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.${await evidenceNote(started)}`;
   }
 
   async function assignSession(params: DelegateParams & { session: string; map?: string }): Promise<string> {
@@ -1643,7 +1644,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       launched: false,
     }), labelOf(session));
     const link = (await serialized(() => readChiefMailState(root))).links[key];
-    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}${await evidenceNote(assignment)}`;
+    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}${await evidenceNote(assignment)}`;
   }
 
   async function listAssignments(all: boolean): Promise<string> {
@@ -1816,14 +1817,32 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
     if (last === undefined) return;
     if (ends.at(-1) !== last) ends.push(last);
-    // The user interrupting, and a quota pause that resumes on its own, are
-    // not results; the turns that ended before them are.
-    if (aborted || pendingQuotaWait(ctx)) ends.pop();
+    // The user interrupting is not a result, and a quota pause is reported
+    // as one below; the turns that ended before them are results.
+    const pause = aborted ? undefined : pendingQuotaWait(ctx);
+    if (aborted || pause) ends.pop();
     let start = Math.min(runStart, branch.length);
     for (const end of ends) {
       // The turn that sent a handoff has told the Chief already.
       if (!directionChanges.some((change) => change.handoff && change.at >= start && change.at <= end)) await reportTurn(ctx, start, end);
       start = end + 1;
+    }
+    if (pause) await reportPause(pause);
+  }
+
+  // A usage limit stops the whole session, so like its exit it is told for
+  // every assignment it owns, whoever directs it. An orchestrator's is told
+  // too: it can't write while it is paused, and the roster doesn't show it.
+  async function reportPause(pause: QuotaWait): Promise<void> {
+    if (!sessionId) return;
+    const root = rootOf();
+    if (!(await claimReport(root, sessionId, pause.failureId))) return;
+    for (const item of peerAssignments) {
+      await queueToChief(root, sessionId, {
+        text: `This session is paused at its Claude usage limit and resumes on its own at ${time(pause.dueAt)}, while its Pi keeps running.`,
+        assignment: item.id,
+        report: "paused",
+      });
     }
   }
 

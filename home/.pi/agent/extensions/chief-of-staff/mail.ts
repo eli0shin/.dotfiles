@@ -59,7 +59,7 @@ export type Envelope = {
   createdAt: number;
   // The assignment it is about (assignments.ts), and, from a session, a
   // report its own Pi wrote without the model: the reply a run ended with,
-  // a run's error, or its Pi exiting.
+  // a run's error, a usage-limit pause, or its Pi exiting.
   assignment?: string;
   report?: ReportKind;
   // From a session only: who directs the assignment from now. "user": the
