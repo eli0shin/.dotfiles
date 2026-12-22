@@ -138,6 +138,37 @@ test("repeated agent turns, PR and CI changes reach the Chief through no notice:
   assert.equal(JSON.stringify(state).includes("Turn 3 done"), false, "no agent output is held for the Chief either");
 });
 
+test("a notice carries every new mail a collector named, however many", async () => {
+  const wb = workbench();
+  const state = emptyState();
+  await round(state, wb, minutes(0));
+  const mail = Array.from({ length: 80 }, (_, n) => `Synthetic sender ${n}: a subject of ordinary length for message ${n}.`);
+  wb.setCollectors(collectors({
+    "daily-evidence": { summary: `80 changes; new mail from ${mail.join("; ")}`, artifacts: ["daily-evidence/2026-12-18.md"], commit: "d1" },
+    "ffs-changes": { summary: `${mail.join("; ")}`, artifacts: ["changes/2026-12-18-1500.md"], commit: "c2" },
+  }));
+  await round(state, wb, minutes(1));
+  const text = renderNotice(state, nextNotice(state, minutes(1))!);
+  for (const message of mail) assert.equal(text.split(message).length, 3, message);
+  assert.doesNotMatch(text, /more; read_briefing/);
+});
+
+test("a Chief back after a gap hears of every run that changed something meanwhile, once", async () => {
+  const wb = workbench();
+  const state = emptyState();
+  const run = (n: number) => ({ summary: `1 change; new mail from Sender ${n}: Hello`, artifacts: [`daily-evidence/2026-12-1${n}.md`], commit: `d${n}` });
+  const after = (...runs: number[]) => wb.setCollectors([{ collector: "daily-evidence", state: "fresh", latest_change: run(runs.at(-1)!), recent_changes: runs.map(run) }]);
+  after(1, 2);
+  await round(state, wb, minutes(0));
+  after(1, 2, 3, 4, 5);
+  const [change, ...rest] = await round(state, wb, minutes(120));
+  assert.equal(rest.length, 0);
+  assert.equal(change!.line, "daily-evidence: 1 change; new mail from Sender 5: Hello | earlier: 1 change; new mail from Sender 4: Hello | earlier: 1 change; new mail from Sender 3: Hello [daily-evidence/2026-12-15.md, daily-evidence/2026-12-14.md, daily-evidence/2026-12-13.md]");
+  assert.deepEqual(await round(state, wb, minutes(121)), []);
+  after(1, 2, 3, 4, 5, 6);
+  assert.deepEqual((await round(state, wb, minutes(122))).map((c) => c.line), ["daily-evidence: 1 change; new mail from Sender 6: Hello [daily-evidence/2026-12-16.md]"]);
+});
+
 test("new and changed artifacts are announced by where they are: a collector's latest change, each meeting's evidence file", async () => {
   const wb = workbench();
   const state = emptyState();

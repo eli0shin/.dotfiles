@@ -355,16 +355,28 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T15:30:00Z")
         self.assertIn("**Mail from Lee: (no subject)**", self.section("Mentions and mail with no reply from Eli seen"))
 
+    def test_two_people_writing_under_one_subject_are_both_named(self):
+        hello = lambda ident, minute, who: {"id": ident, "date_iso": f"2026-12-18T15:{minute}:00Z", "from": f"{who} <{who}@example.com>", "subject": "Hello", "mailbox": "All Mail"}
+        self.fixtures["mail"] += [hello("932", 21, "Lee"), hello("933", 22, "Kim")]
+        self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("**Mail from Kim, Lee: Hello**", self.section("Mentions and mail with no reply from Eli seen"))
+        self.assertIn("Kim, Lee: Hello", self.status(NAME)["latest_change"]["summary"])
+
     def test_new_mail_is_named_in_the_runs_summary(self):
+        long = "Action required: " + "the documents you uploaded are incomplete, " * 4 + "due Friday"
         self.refresh("2026-12-18T15:30:00Z")
         self.fixtures["mail"] += [
             {"id": "920", "date_iso": "2026-12-18T15:40:00Z", "from": "Shop <no-reply@shop.example.com>", "subject": "Your parts shipped", "mailbox": "All Mail"},
+            *({"id": f"94{n}", "date_iso": f"2026-12-18T15:3{n}:00Z", "from": f"Bank {n} <no-reply@bank.example.com>", "subject": f"Bill {n} is due", "mailbox": "All Mail"} for n in range(1, 6)),
+            {"id": "922", "date_iso": "2026-12-18T15:46:00Z", "from": "City <no-reply@city.example.gov>", "subject": long, "mailbox": "All Mail"},
             {"id": "921", "date_iso": "2026-12-18T15:45:00Z", "from": "Sam Rivera <sam@example.com>", "subject": "Re: Budget numbers for Friday", "mailbox": "All Mail"},
         ]
         self.refresh("2026-12-18T16:00:00Z")
         # Another message in a thread already open is new mail too.
-        self.assertEqual(self.status(NAME)["latest_change"]["summary"],
-                         "2 changes; new mail from Sam Rivera: Re: Budget numbers for Friday; Shop: Your parts shipped")
+        summary = self.status(NAME)["latest_change"]["summary"]
+        self.assertTrue(summary.startswith("8 changes; new mail from Sam Rivera: Re: Budget numbers for Friday; "), summary)
+        for named in ["Shop: Your parts shipped", f"City: {long}", *(f"Bank {n}: Bill {n} is due" for n in range(1, 6))]:  # every one
+            self.assertIn(named, summary)
 
     def test_a_search_that_misses_the_newest_message_is_a_gap(self):
         self.fixtures["mail"] = []

@@ -36,6 +36,7 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 LABEL = "com.elioshinsky.workbench-intel"
 TICK_SECONDS = 300
 KEEP_RUNS = 20
+KEEP_CHANGES = 1000  # changed runs a reader that was away can still hear of: over two weeks at 30 minutes
 DEFAULTS = {"every_minutes": 60, "timeout_minutes": 45, "owned_paths": [], "requires": []}
 PATH_DIRS = [
     str(HOME / ".pi/agent/bin"),
@@ -487,6 +488,9 @@ def finish_landing(name: str, status: dict, running: dict, pending: dict) -> dic
     status["last_success"] = success
     if success["outcome"] == "changed":
         status["latest_change"] = success
+        # For a reader that was away: each changed run, not only the newest.
+        change = {k: success.get(k) for k in ("commit", "finished", "summary", "artifacts")}
+        status["recent_changes"] = [*status.get("recent_changes", []), change][-KEEP_CHANGES:]
     extra = {"coverage": success["coverage"]}
     if pending["run_id"] != running["run_id"]:
         extra["landed_run"] = pending["run_id"]
@@ -689,6 +693,7 @@ def describe(name: str, reference: datetime) -> dict:
         "last_success": success or None,
         "last_attempt": attempt or None,
         "latest_change": status.get("latest_change"),
+        "recent_changes": status.get("recent_changes", []),
         "consecutive_failures": status.get("consecutive_failures", 0),
         "gaps": success.get("gaps") or [],
     }

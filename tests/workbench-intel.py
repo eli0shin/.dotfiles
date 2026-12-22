@@ -241,6 +241,7 @@ class RunTests(Harness):
         entry = self.status("alpha")
         self.assertEqual(entry["latest_change"]["artifacts"], ["alpha/report.md"])
         self.assertEqual(entry["latest_change"]["coverage"]["through"], "2026-12-18T18:00:00Z")
+        self.assertEqual([c["commit"] for c in entry["recent_changes"]], [entry["latest_change"]["commit"]])  # changed runs only
         self.assertEqual(entry["last_success"]["outcome"], "unchanged")
         self.assertEqual(entry["last_success"]["coverage"]["from"], "2026-12-18T18:00:00Z")
         line = self.cli("status", "alpha", WORKBENCH_INTEL_NOW="2026-12-18T19:30:00Z").stdout

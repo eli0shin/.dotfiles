@@ -1024,6 +1024,7 @@ def collect_mail(run: Run) -> None:
         if moment and thread and moment > answered.get(thread, datetime.min.replace(tzinfo=timezone.utc)):
             answered[thread] = moment
     asks: dict[str, dict] = {}
+    writers: dict[str, dict[str, datetime]] = {}  # each thread's senders, with when each last wrote
     for message in received:
         moment, sender, subject = parse(message.get("date_iso")), message.get("from") or "", message.get("subject") or ""
         if not moment or moment < since - OVERLAP or INVITE.match(subject):
@@ -1041,16 +1042,17 @@ def collect_mail(run: Run) -> None:
             if expires > run.now:
                 run.updates.append({
                     "key": "mail-notice:" + hashlib.sha1(str(ident).encode()).hexdigest()[:12], "kind": "mail-notice", "state": "observed",
-                    "title": f"Mail from {name}: {snippet(subject, 100)}", "url": f"apple mail export {ident}",
+                    "title": f"Mail from {name}: {" ".join(subject.split())}", "url": f"apple mail export {ident}",
                     "activity": iso(moment), "expires": iso(expires), "facts": {"id": ident, "from": name},
                 })
             continue
         thread = subject_thread(subject) or f"(no subject) {name.lower()}"  # a reply to it can't be matched, so it stays open
         subject = subject or "(no subject)"
         key = mail_key(thread)
+        writers.setdefault(key, {})[name] = max(moment, writers.get(key, {}).get(name, moment))
         if key not in asks or moment > parse(asks[key]["activity"]):
             # The phase names the newest message, so another one in an open thread is a change.
-            asks[key] = {"key": key, "kind": "mail", "title": f"Mail from {name}: {snippet(subject, 100)}", "url": f"apple mail export {ident}",
+            asks[key] = {"key": key, "kind": "mail", "title": " ".join(subject.split()), "url": f"apple mail export {ident}",
                          "phase": f"{name}, {eastern(moment)}", "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name}}
     for key, item in known.items():
         if key not in asks:
@@ -1058,6 +1060,11 @@ def collect_mail(run: Run) -> None:
     for key, ask in asks.items():
         reply = answered.get(ask["facts"]["thread"])
         moment = parse(ask["activity"])
+        if key in writers:
+            # Everyone waiting on him, newest first: two people can write under one subject.
+            names = sorted(writers[key], key=writers[key].get, reverse=True)
+            waiting = [n for n in names if not reply or writers[key][n] > reply] or names[:1]
+            ask["title"] = f"Mail from {', '.join(waiting)}: {ask['title']}"
         if reply and moment and reply > moment:
             ask.update({"state": "replied", "resolution": f"Eli replied by mail {eastern(reply)}"})
         else:
@@ -1593,13 +1600,11 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
 
 
 def new_mail(events: list[dict]) -> str:
-    """The run's new mail by sender and subject, people's first: the summary is what the Chief of Staff
-    is told of a run, so it says what arrived."""
+    """All of the run's new mail by sender and subject, people's first: the summary is what the Chief of
+    Staff is told of a run, so a message left out of it is one the Chief isn't told of."""
     arrived = [e for kind in ("mail", "mail-notice") for e in events
                if e["kind"] == kind and e["change"] in ("new", "reopened", "changed")]
-    named = [snippet(e["title"].removeprefix("Mail from "), 60) for e in arrived[:3]]
-    more = [f"{len(arrived) - 3} more"] if len(arrived) > 3 else []
-    return "; new mail from " + "; ".join(named + more) if arrived else ""
+    return "; new mail from " + "; ".join(e["title"].removeprefix("Mail from ") for e in arrived) if arrived else ""
 
 
 def write_result(result: dict) -> None:

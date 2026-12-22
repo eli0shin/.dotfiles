@@ -17,7 +17,7 @@ Only the process holding the Chief role reads or writes this. Every minute (`TIC
 | Source | Fact key | Its version (a change when it differs) |
 |---|---|---|
 | `workbench-intel status --json` collectors | `collector:<name>` | its `state`, and for `partial` the gap sources; a running collector keeps its last |
-| the same, `latest_change`, for every collector but the agent inventory (`agent-status`, read, not announced) and `meetings` (announced per file, next row) | `material:<name>` | the change's commit; the line is its summary and artifact paths, such as a dated FFS report or the day's daily-evidence file |
+| the same, `latest_change`, for every collector but the agent inventory (`agent-status`, read, not announced) and `meetings` (announced per file, next row) | `material:<name>` | the change's commit; the line is its summary, whole, and artifact paths, followed by those of every other run since the version last recorded (`recent_changes`), such as a dated FFS report or the day's daily-evidence file |
 | `meetings/ledger.json` | `meeting:<recording>` | revision and state; the line names the meeting and its evidence file, or why it has none |
 
 A version is the evidence, never a polling time: a run that only moved `covers_through` is no change, and `checkedAt` (when the sources were last read) is kept apart from the journal. No content of an artifact is copied: a meeting's items, the day's events and the triage's sessions stay in their files.
@@ -30,7 +30,7 @@ A processed meeting whose revisit failed or stalled is stale evidence that still
 
 ## Notices
 
-Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 lines and 6,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. Its only framing is what it is (background evidence, not the user speaking; read what you choose) and any gap or unread source. When a meeting in it was revised, it lists the open assignments whose evidence names an earlier revision of that meeting.
+Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 changes and 60,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. Its only framing is what it is (background evidence, not the user speaking; read what you choose) and any gap or unread source. When a meeting in it was revised, it lists the open assignments whose evidence names an earlier revision of that meeting.
 
 - **Delivery** is Chief mail's: steered into a running turn, the user's included, or starting a turn when idle.
 - **Receipts:** a notice is resent each minute until its marker is in the transcript and the session file is on disk. One steered into a running turn waits for that run to settle first, since Pi writes a steer only after the turn's tool calls. A successor whose transcript lacks it gets it. Each change is in one notice.
@@ -49,7 +49,7 @@ The Chief's holder has PR Watch's `yield_turn`; its standby copy doesn't. A turn
 
 ## Upstream fields read
 
-`workbench-intel status --json` (`state`, `covers_through`, `gaps`, `last_attempt.error`, `latest_change` with `summary`, `artifacts`, `commit`), `meetings/ledger.json` (`state`, `artifact`, `revision`, `processed`, `stale_since`, `title`, `recorded`). Nothing reads `agents/status.json` or `daily-evidence/ledger.json`. Missing optional fields are left out of a line.
+`workbench-intel status --json` (`state`, `covers_through`, `gaps`, `last_attempt.error`, `latest_change` and `recent_changes` with `summary`, `artifacts`, `commit`), `meetings/ledger.json` (`state`, `artifact`, `revision`, `processed`, `stale_since`, `title`, `recorded`). Nothing reads `agents/status.json` or `daily-evidence/ledger.json`. Missing optional fields are left out of a line.
 
 ## Not verified live
 
