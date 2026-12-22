@@ -22,6 +22,8 @@
     "datadog/lapdog/lapdog",
     "felixkratz/formulae/sketchybar",
     "hashicorp/tap/terraform",
+    "osx-cross/avr/avr-binutils",
+    "osx-cross/avr/avr-gcc@8",
     "plannotator/tap/plannotator-tui",
     "rjyo/moshi/moshi-hook",
     "shaharia-lab/tap/slackcli",
