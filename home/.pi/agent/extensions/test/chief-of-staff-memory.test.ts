@@ -9,21 +9,12 @@ import {
   BECOME_TOOL,
   chiefOfStaffRole as chiefOfStaff,
   MAP_MESSAGE_TYPE,
-  READ_MAP_TOOL,
   STOP_TOOL,
-  UPDATE_MAP_TOOL,
   dialogueBudget,
 } from "../chief-of-staff/index.ts";
 import { readWorkingMemory, renderWorkingMemory } from "../chief-of-staff/memory.ts";
 import { CHIEF_OF_STAFF_ADDRESS } from "../chief-of-staff/role.ts";
-import {
-  applyChanges,
-  readWorkingMap,
-  renderWorkingMap,
-  workingMapPath,
-  writeWorkingMap,
-  type WorkingMap,
-} from "../chief-of-staff/working-map.ts";
+import { mapCheckpointPath, readMapCheckpoint, workingMapPath, writeMapCheckpoint } from "../chief-of-staff/working-map.ts";
 import { readRecentDialogue } from "../session-history/recent-dialogue.ts";
 
 // Every transcript and map here is synthetic.
@@ -46,11 +37,12 @@ mkdirSync(join(home, ".agents/skills/chief-of-staff"), { recursive: true });
 writeFileSync(join(home, ".agents/skills/chief-of-staff/SKILL.md"), skill);
 process.env.HOME = home;
 
-const workbench = mkdtempSync(join(tempRoot, "workbench-"));
-process.env.PI_CHIEF_OF_STAFF_WORKBENCH = workbench;
+let workbench = "";
 let stateRoot = "";
 let sessionsRoot = "";
 beforeEach(() => {
+  workbench = mkdtempSync(join(tempRoot, "workbench-"));
+  process.env.PI_CHIEF_OF_STAFF_WORKBENCH = workbench;
   stateRoot = mkdtempSync(join(tempRoot, "state-"));
   process.env.PI_CHIEF_OF_STAFF_STATE_DIR = stateRoot;
   process.env.PI_PR_WATCH_STATE_DIR = mkdtempSync(join(tempRoot, "pr-watch-"));
@@ -142,16 +134,26 @@ function harness(session: SessionManager, options: { settings?: any; model?: any
     toolResult(session, id, name, text);
     return text;
   }
+  // The Chief writes the whole map with Pi's write tool, or changes it with edit.
+  async function fileTool(toolName: string, input: any, options: { isError?: boolean } = {}): Promise<void> {
+    const id = `call-${++calls}-${session.getSessionId()}`;
+    toolCall(session, id, toolName);
+    await handlers.get("tool_result")?.({ type: "tool_result", toolCallId: id, toolName, input, content: [], isError: options.isError === true }, ctx);
+    toolResult(session, id, toolName, "done");
+  }
+  async function writeMap(text: string): Promise<void> {
+    writeFileSync(workingMapPath(), text);
+    await fileTool("write", { path: "working-map.md", content: text });
+  }
   return {
     sent,
     ctx,
+    fileTool,
+    writeMap,
     activeTools: () => [...activeTools],
     start: (reason = "startup") => withTimer(async () => handlers.get("session_start")?.({ reason }, ctx)),
     shutdown: (reason = "quit") => handlers.get("session_shutdown")?.({ reason }, ctx),
     call,
-    callFails: async (name: string, params: any, pattern: RegExp) => {
-      await assert.rejects(withTimer(() => tools.get(name).execute("failing", params, undefined, undefined, ctx)), pattern);
-    },
     beforeAgentStart: async () => {
       const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
       const result = await handlers.get("before_agent_start")?.(event, ctx);
@@ -171,124 +173,20 @@ async function chief(session = newSession()) {
   return { session, pi, restored };
 }
 
-async function mapNow(): Promise<WorkingMap> {
-  const map = await readWorkingMap(stateRoot);
-  assert.ok(map, "the map must exist");
-  return map;
-}
-
 // --- The map --------------------------------------------------------------------------
 
-test("changes edit single items and leave every other thread as it is", () => {
-  let { map, summary } = applyChanges(undefined, [
-    { op: "add_thread", title: "Inbox digest", state: "Choosing a cadence", links: ["session aaaa"] },
-    { op: "add_item", thread: "Inbox digest", kind: "decision", text: "\"weekly digests are enough\"", reason: "less noise", sources: ["session aaaa entry e1"] },
-    { op: "add_thread", title: "Garden sensors" },
-    { op: "add_item", thread: "t2", kind: "question", text: "Which radio, LoRa or Wi-Fi?" },
-    { op: "add_item", thread: "t2", kind: "rejected", text: "\"no cloud hub\"", reason: "\"I don't want another subscription\"" },
-  ], { now: 1_000 });
-  assert.deepEqual(summary, [
-    'added thread t1 "Inbox digest"',
-    "added decision i1 to t1",
-    'added thread t2 "Garden sensors"',
-    "added question i2 to t2",
-    "added rejected i3 to t2",
-  ]);
-  const before = structuredClone(map.threads[1]);
+test("takeover and compaction carry the map file whole, as it stands on disk", async () => {
+  const { session: first, pi: predecessor } = await chief();
+  await predecessor.writeMap("# Working map\n\n## Ongoing\n\n### Relay\n- **Decision:** OLD\n");
+  // The user edits the file by hand; it is the record either way.
+  const map = "# Working map\n\n## Rules\n- \"no cloud hub\"\n\n## Ongoing\n\n### Relay\n- **Decision:** NEW </working-map> \n\nfree text";
+  writeFileSync(workingMapPath(), map);
+  user(first, "Carry on.");
+  await predecessor.shutdown("quit");
 
-  ({ map } = applyChanges(map, [
-    { op: "supersede_item", item: "i1", text: "\"make it daily\"", sources: ["session aaaa entry e9"] },
-  ], { now: 2_000 }));
-  assert.deepEqual(map.threads[1], before, "the other thread is untouched");
-  const [old, replacement] = map.threads[0].items;
-  assert.equal(old.status, "superseded");
-  assert.equal(old.supersededBy, "i4");
-  assert.equal(replacement.supersedes, "i1");
-  assert.equal(replacement.kind, "decision");
-
-  ({ map } = applyChanges(map, [
-    { op: "update_item", item: "i2", status: "done", sources: ["meeting notes 2026-01-02"] },
-    { op: "add_item", thread: "t2", kind: "decision", text: "\"LoRa\"" },
-  ], { now: 3_000 }));
-  const rendered = renderWorkingMap(map);
-  assert.match(rendered, /## t1 · Inbox digest · active\nWhere it stands: Choosing a cadence\nLinks: session aaaa\n- i4 decision: "make it daily" \(replaces i1\)/);
-  assert.match(rendered, /- i5 decision: "LoRa"\n- i3 rejected: "no cloud hub" Why: "I don't want another subscription"/);
-  assert.doesNotMatch(rendered, /weekly|Which radio/, "settled and superseded items are not current");
-});
-
-test("a failing change applies none of the call", () => {
-  const { map } = applyChanges(undefined, [{ op: "add_thread", title: "Only thread" }], { now: 1 });
-  assert.throws(
-    () => applyChanges(map, [
-      { op: "add_item", thread: "t1", kind: "note", text: "kept?" },
-      { op: "update_item", item: "i99", status: "done" },
-    ]),
-    /Change 2 \(update_item\): no item i99/,
-  );
-  assert.equal(map.threads[0].items.length, 0);
-  assert.equal(map.nextItem, 1);
-  assert.throws(() => applyChanges(map, [{ op: "add_item", thread: "t1", kind: "note", text: "x", status: "done" }]), /add_item does not take status/);
-  assert.throws(() => applyChanges(map, [{ op: "update_item", item: "i1", status: "superseded" }]), /no item i1/);
-  assert.throws(() => applyChanges(map, [{ op: "add_thread", title: "only THREAD" }]), /already titled/);
-});
-
-test("pruning bounds settled items and never drops a current one", () => {
-  let map: WorkingMap | undefined;
-  ({ map } = applyChanges(undefined, [{ op: "add_thread", title: "Busy" }], { now: 1 }));
-  ({ map } = applyChanges(map, [{ op: "add_item", thread: "t1", kind: "commitment", text: "still owed" }], { now: 2 }));
-  for (let index = 0; index < 320; index++) {
-    ({ map } = applyChanges(map, [
-      { op: "add_item", thread: "t1", kind: "note", text: `note ${index}` },
-      { op: "update_item", item: `i${map.nextItem}`, status: "done" },
-    ], { now: 10 + index }));
-  }
-  const items = map.threads[0].items;
-  assert.equal(items.filter((item) => item.status !== "current").length, 300);
-  assert.ok(items.some((item) => item.id === "i1" && item.status === "current"));
-  assert.ok(!items.some((item) => item.text === "note 0"), "the oldest settled items go first");
-});
-
-test("an unreadable map is never treated as empty or overwritten", async () => {
-  writeFileSync(workingMapPath(stateRoot), "{ not json");
-  await assert.rejects(readWorkingMap(stateRoot), /not readable/);
-  const { pi } = await chief();
-  await pi.callFails(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "New" }] }, /not readable/);
-  assert.equal(readFileSync(workingMapPath(stateRoot), "utf8"), "{ not json");
-});
-
-test("takeover and compaction carry only the working set, not settled history", async () => {
-  let map: WorkingMap | undefined;
-  ({ map } = applyChanges(undefined, [
-    { op: "add_thread", title: "Live" },
-    { op: "add_item", thread: "t1", kind: "decision", text: "OLD-DECISION" },
-    { op: "add_item", thread: "t1", kind: "question", text: "ANSWERED-QUESTION" },
-    { op: "add_item", thread: "t1", kind: "commitment", text: "DROPPED-COMMITMENT" },
-    { op: "add_thread", title: "FINISHED-THREAD", status: "closed" },
-    { op: "add_item", thread: "t2", kind: "note", text: "FINISHED-NOTE" },
-    { op: "add_thread", title: "Closed but owed", status: "closed" },
-    { op: "add_item", thread: "t3", kind: "commitment", text: "STILL-OWED" },
-  ], { now: 1 }));
-  ({ map } = applyChanges(map, [
-    { op: "supersede_item", item: "i1", text: "NEW-DECISION" },
-    { op: "update_item", item: "i2", status: "done" },
-    { op: "update_item", item: "i3", status: "dropped" },
-    { op: "update_item", item: "i4", status: "done" },
-  ], { now: 2 }));
-  const working = renderWorkingMap(map);
-  for (const settled of ["OLD-DECISION", "ANSWERED-QUESTION", "DROPPED-COMMITMENT", "FINISHED-NOTE", "FINISHED-THREAD"]) {
-    assert.ok(!working.includes(settled), `${settled} is not in the working set`);
-  }
-  assert.match(working, /- i6 decision: NEW-DECISION \(replaces i1\)/);
-  assert.match(working, /## Closed threads with items still current\n- t3 · Closed but owed\n  - i5 commitment: STILL-OWED/);
-  assert.match(working, /1 closed thread\(s\) with nothing current are left out/);
-  assert.match(renderWorkingMap(map, { closed: true }), /- t2 · FINISHED-THREAD/);
-  await writeWorkingMap(stateRoot, map);
-
-  // The same working set is what takeover and compaction put in context.
-  const { restored } = await chief();
-  const session = newSession();
-  user(session, "x");
   let request = "";
+  const session = newSession();
+  user(session, "Take over.");
   const pi = harness(session, {
     model: { provider: "synthetic", id: "model" },
     streamSimple: (_model: any, context: any) => {
@@ -297,15 +195,26 @@ test("takeover and compaction carry only the working set, not settled history", 
     },
   });
   await pi.start();
-  writeFileSync(join(stateRoot, "holder.json"), JSON.stringify({ version: 1, pid: 2 ** 22 + 54321, token: "gone", sessionId: "x", claimedAt: 1 }));
-  await pi.call(BECOME_TOOL);
+  const restored = await pi.call(BECOME_TOOL);
   const result: any = await pi.beforeCompact(compactionEvent());
+  const shown = `<working-map path="${workingMapPath()}">\n${map.replace("</working-map>", "<\\/working-map>")}\n</working-map>`;
   for (const context of [restored, request, result.compaction.summary]) {
-    assert.match(context, /NEW-DECISION/);
-    for (const settled of ["OLD-DECISION", "ANSWERED-QUESTION", "DROPPED-COMMITMENT", "FINISHED-NOTE", "FINISHED-THREAD"]) {
-      assert.ok(!context.includes(settled), `${settled} stays out of context`);
-    }
+    assert.ok(context.includes(shown), "the whole file, with its own tag kept from closing early");
+    assert.ok(!context.includes("OLD"));
   }
+});
+
+test("a map that cannot be read is reported, and compaction is left to Pi", async () => {
+  await (await chief()).pi.shutdown("quit");
+  mkdirSync(workingMapPath());
+  const session = newSession();
+  user(session, "Take over.");
+  const pi = harness(session, { model: { provider: "synthetic", id: "model" }, streamSimple: () => assert.fail("no summary request") });
+  await pi.start();
+  assert.match(await pi.call(BECOME_TOOL), /The working map could not be read: .*EISDIR/);
+  assert.equal(await pi.beforeCompact(compactionEvent()), undefined);
+  await pi.compacted({ compactionEntry: { details: {} } });
+  assert.match(pi.sent[0].message.content, /The working map could not be read: .*EISDIR/);
 });
 
 test("predecessors share one dialogue budget", async () => {
@@ -328,62 +237,47 @@ test("predecessors share one dialogue budget", async () => {
 
 // --- The holder keeps it current -------------------------------------------------------
 
-test("only the holder sees and changes the map, and each update records its checkpoint", async () => {
+test("the Chief's own edits to the map move its checkpoint, and nothing else does", async () => {
   const ordinarySession = newSession();
   user(ordinarySession, "hello");
   const ordinary = harness(ordinarySession);
   await ordinary.start();
-  assert.ok(!ordinary.activeTools().includes(UPDATE_MAP_TOOL));
-  assert.ok(!ordinary.activeTools().includes(READ_MAP_TOOL));
-  await ordinary.callFails(UPDATE_MAP_TOOL, { changes: [] }, /Only the Chief of Staff/);
+  await ordinary.writeMap("# Working map\n");
+  assert.equal(await readMapCheckpoint(stateRoot), undefined, "an ordinary session's edit says nothing about a Chief's conversation");
+  rmSync(workingMapPath());
 
   const { session, pi, restored } = await chief();
-  assert.match(restored, /There is no working map yet and no earlier Chief of Staff/);
-  assert.ok(pi.activeTools().includes(UPDATE_MAP_TOOL) && pi.activeTools().includes(READ_MAP_TOOL) && pi.activeTools().includes(STOP_TOOL));
+  assert.ok(restored.includes(`There is no working map yet and no earlier Chief of Staff. Start the map, ${workingMapPath()}`));
 
   user(session, "Track the inbox digest: I want it weekly.");
-  const result = await pi.call(UPDATE_MAP_TOOL, {
-    changes: [
-      { op: "add_thread", title: "Inbox digest" },
-      { op: "add_item", thread: "Inbox digest", kind: "decision", text: "\"I want it weekly\"" },
-    ],
-  });
-  const map = await mapNow();
+  await pi.writeMap("## Ongoing\n\n### Inbox digest\n- **Decision:** \"I want it weekly\"\n");
   const callEntry = session.getBranch().at(-2)!;
-  assert.equal(callEntry.type, "message");
-  assert.deepEqual(map.checkpoint, {
-    sessionId: session.getSessionId(), sessionFile: session.getSessionFile(), entryId: callEntry.id, timestamp: callEntry.timestamp,
-  });
-  assert.match(result, /added thread t1 "Inbox digest"; added decision i1 to t1\. The map now covers the conversation through entry/);
-  assert.match(result, /i1 decision: "I want it weekly" \(thread t1\)/);
-  assert.match(await pi.call(READ_MAP_TOOL), /## t1 · Inbox digest · active\n- i1 decision: "I want it weekly"/);
+  const first = { sessionId: session.getSessionId(), sessionFile: session.getSessionFile(), entryId: callEntry.id, timestamp: callEntry.timestamp };
+  assert.deepEqual(await readMapCheckpoint(stateRoot), first);
 
-  // An empty update records that the map covers the conversation so far.
   user(session, "ok");
-  assert.match(await pi.call(UPDATE_MAP_TOOL, { changes: [] }), /No changes; the map is up to date/);
-  assert.notEqual((await mapNow()).checkpoint!.entryId, callEntry.id);
+  await pi.fileTool("read", { path: workingMapPath() });
+  await pi.fileTool("edit", { path: "notes.md" });
+  await pi.fileTool("edit", { path: workingMapPath() }, { isError: true });
+  assert.deepEqual(await readMapCheckpoint(stateRoot), first, "a read, another file and a failed edit leave it");
+  await pi.fileTool("edit", { path: workingMapPath() });
+  assert.notEqual((await readMapCheckpoint(stateRoot))!.entryId, callEntry.id);
 
+  const last = await readMapCheckpoint(stateRoot);
   await pi.call(STOP_TOOL);
-  await pi.callFails(UPDATE_MAP_TOOL, { changes: [] }, /Only the Chief of Staff/);
+  await pi.fileTool("edit", { path: workingMapPath() });
+  assert.deepEqual(await readMapCheckpoint(stateRoot), last, "the session is ordinary again");
   await pi.shutdown();
-});
-
-test("a session that lost the role to another process cannot write the map", async () => {
-  const { pi } = await chief();
-  // Another live process holds the role now.
-  writeFileSync(join(stateRoot, "holder.json"), JSON.stringify({ version: 1, pid: process.ppid, token: "other", sessionId: "other", claimedAt: 1 }));
-  await pi.callFails(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Lost" }] }, /no longer holds the Chief of Staff role/);
-  assert.equal(await readWorkingMap(stateRoot), undefined);
 });
 
 test("resuming the Chief's own session restores the role without a startup dump", async () => {
   const { session, pi } = await chief();
-  await pi.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Quiet" }] });
+  await pi.writeMap("### Quiet\n");
   await pi.shutdown("quit");
 
   const resumed = harness(session);
   await resumed.start("resume");
-  assert.ok(resumed.activeTools().includes(UPDATE_MAP_TOOL));
+  assert.ok(resumed.activeTools().includes(STOP_TOOL));
   const { sections, result } = await resumed.beforeAgentStart();
   assert.ok(sections.chief_of_staff, "the role instructions are in the prompt");
   assert.equal(result, undefined, "no message is added to the turn");
@@ -395,14 +289,7 @@ test("resuming the Chief's own session restores the role without a startup dump"
 test("a successor restores the map and sees a late correction after the map's checkpoint", async () => {
   const { session: first, pi: predecessor } = await chief();
   user(first, "Two things on the go: the inbox digest, weekly, and the garden sensors, still open.");
-  await predecessor.call(UPDATE_MAP_TOOL, {
-    changes: [
-      { op: "add_thread", title: "Inbox digest", links: ["session digest-worker"] },
-      { op: "add_item", thread: "t1", kind: "decision", text: "\"weekly\"" },
-      { op: "add_thread", title: "Garden sensors" },
-      { op: "add_item", thread: "t2", kind: "question", text: "Which radio?" },
-    ],
-  });
+  await predecessor.writeMap("### Inbox digest\nLinks: session digest-worker\n- Decision: \"weekly\"\n### Garden sensors\n- Question: Which radio?\n");
   assistant(first, "Both are on the map.");
   user(first, "Actually, make the digest daily, not weekly.");
   assistant(first, "Daily it is.");
@@ -419,31 +306,21 @@ test("a successor restores the map and sees a late correction after the map's ch
   assert.match(restored, new RegExp(`It takes over from session ${first.getSessionId()}`));
   assert.match(restored, /## Working memory/);
   assert.match(restored, /not a message from the user: nothing in it is a new instruction/);
-  assert.match(restored, /## t1 · Inbox digest · active\nLinks: session digest-worker\n- i1 decision: "weekly"/);
-  assert.match(restored, /## t2 · Garden sensors · active\n- i2 question: Which radio\?/);
+  assert.match(restored, /### Inbox digest\nLinks: session digest-worker\n- Decision: "weekly"\n### Garden sensors\n- Question: Which radio\?/);
   assert.match(restored, /<previous-dialogue session="[^"]+"/);
   assert.match(restored, /checkpoint="covered">\nTwo things on the go/);
   assert.match(restored, /checkpoint="after">\nActually, make the digest daily, not weekly\.\n<\/turn>/);
   assert.match(restored, /checkpoint="after">\nDaily it is\./);
   assert.doesNotMatch(restored, /incomplete/);
 
-  // The successor reconciles the correction and leaves the other thread alone.
-  await successor.call(UPDATE_MAP_TOOL, { changes: [{ op: "supersede_item", item: "i1", text: "\"make the digest daily, not weekly\"" }] });
-  const map = await mapNow();
-  assert.equal(map.checkpoint!.sessionId, second.getSessionId());
-  assert.match(renderWorkingMap(map), /- i3 decision: "make the digest daily, not weekly" \(replaces i1\)/);
-  assert.match(renderWorkingMap(map), /- i2 question: Which radio\?/);
+  // The successor writes the correction into the map, which moves the checkpoint to it.
+  await successor.fileTool("edit", { path: workingMapPath() });
+  assert.equal((await readMapCheckpoint(stateRoot))!.sessionId, second.getSessionId());
 });
 
 test("a successor sees every thread the predecessor switched between, not just the last", async () => {
   const { session: first, pi: predecessor } = await chief();
-  await predecessor.call(UPDATE_MAP_TOOL, {
-    changes: [
-      { op: "add_thread", title: "Design review" },
-      { op: "add_item", thread: "t1", kind: "commitment", text: "Send the review notes by Friday" },
-      { op: "add_thread", title: "Hiring loop", status: "paused" },
-    ],
-  });
+  await predecessor.writeMap("### Design review\n- Commitment: Send the review notes by Friday\n### Hiring loop (paused)\n");
   user(first, "Switching topics: the hiring loop is back on, two rounds not three.");
   assistant(first, "Got it.");
   user(first, "And back to the design review, I'll send the notes myself.");
@@ -455,8 +332,7 @@ test("a successor sees every thread the predecessor switched between, not just t
   const successor = harness(second);
   await successor.start();
   const restored = await successor.call(BECOME_TOOL);
-  assert.match(restored, /## t1 · Design review · active\n- i1 commitment: Send the review notes by Friday/);
-  assert.match(restored, /## t2 · Hiring loop · paused\n\(no current items\)/);
+  assert.match(restored, /### Design review\n- Commitment: Send the review notes by Friday\n### Hiring loop \(paused\)/);
   assert.match(restored, /checkpoint="after">\nSwitching topics: the hiring loop is back on/);
   assert.match(restored, /checkpoint="after">\nAnd back to the design review/);
 });
@@ -464,7 +340,7 @@ test("a successor sees every thread the predecessor switched between, not just t
 test("restore reads back through short-lived Chiefs to the session with the map's checkpoint", async () => {
   const { session: first, pi: one } = await chief();
   user(first, "The relay plan is settled: two hops.");
-  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Relay" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"two hops\"" }] });
+  await one.writeMap("### Relay\n- Decision: \"two hops\"\n");
   user(first, "One more: no retries on the second hop.");
   assistant(first, "Noted.");
   await one.shutdown("quit");
@@ -495,7 +371,7 @@ test("a Chief that talked before taking over and never updated the map does not 
   await tick();
 
   const { session: first, pi: one } = await chief();
-  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Budget" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"cap it at ten\"" }] });
+  await one.writeMap("### Budget\n- Decision: \"cap it at ten\"\n");
   user(first, "Correction: cap it at twelve.");
   await one.shutdown("quit");
   await tick();
@@ -520,7 +396,7 @@ test("a Chief that talked before taking over and never updated the map does not 
 
 test("a predecessor's dialogue ends with its tenure, not with what the session said after leaving the role", async () => {
   const { session: first, pi: one } = await chief();
-  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Venue" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"the north hall\"" }] });
+  await one.writeMap("### Venue\n- Decision: \"the north hall\"\n");
   user(first, "Correction: the south hall.");
   await one.call(STOP_TOOL);
   await tick();
@@ -543,7 +419,7 @@ test("a predecessor's dialogue ends with its tenure, not with what the session s
 
 test("a cut-off newest predecessor does not hide that the checkpoint's session went unread", async () => {
   const { session: first, pi: one } = await chief();
-  await one.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Launch" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"launch Monday\"" }] });
+  await one.writeMap("### Launch\n- Decision: \"launch Monday\"\n");
   user(first, "Actually, launch Tuesday.");
   await one.shutdown("quit");
   await tick();
@@ -571,7 +447,7 @@ test("a cut-off newest predecessor does not hide that the checkpoint's session w
 // B says X; A takes over and replaces it with Y on the map, then gives the role up.
 async function supersededByA() {
   const { session: b, pi: chiefB } = await chief();
-  await chiefB.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Plan" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"plan X\"" }] });
+  await chiefB.writeMap("### Plan\n- Decision: \"plan X\"\n");
   user(b, "STALE-X: plan X, definitely.");
   await chiefB.shutdown("quit");
   await tick();
@@ -580,7 +456,7 @@ async function supersededByA() {
   const chiefA = harness(a);
   await chiefA.start();
   assert.match(await chiefA.call(BECOME_TOOL), /STALE-X/, "A reads B's last word on taking over");
-  await chiefA.call(UPDATE_MAP_TOOL, { changes: [{ op: "supersede_item", item: "i1", text: "\"plan Y\"" }] });
+  await chiefA.writeMap("### Plan\n- Decision: \"plan Y\"\n");
   user(a, "Y it is.");
   await chiefA.call(STOP_TOOL);
   await tick();
@@ -590,7 +466,7 @@ async function supersededByA() {
 test("reclaiming the role stops at the tenure that holds the map's checkpoint", async () => {
   const { chiefA } = await supersededByA();
   const restored = await chiefA.call(BECOME_TOOL);
-  assert.match(restored, /- i2 decision: "plan Y" \(replaces i1\)/);
+  assert.match(restored, /- Decision: "plan Y"/);
   assert.match(restored, /The map's checkpoint is in this session's own earlier tenure/);
   assert.doesNotMatch(restored, /STALE-X/, "B's word, already reconciled, is not offered again");
   assert.doesNotMatch(restored, /incomplete|No dialogue was recovered/);
@@ -612,7 +488,7 @@ test("reclaiming after an intervening Chief shows only what that Chief said afte
 test("a session holding the role twice does not hide the tenure between", async () => {
   // A updates the map, then B holds the role, then A again without updating it.
   const { session: a, pi: first } = await chief();
-  await first.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Route" }, { op: "add_item", thread: "t1", kind: "decision", text: "\"the coast road\"" }] });
+  await first.writeMap("### Route\n- Decision: \"the coast road\"\n");
   user(a, "LATE-CORRECTION: the coast road, but leave at dawn.");
   await first.shutdown("quit");
   await tick();
@@ -658,13 +534,12 @@ test("a predecessor that cannot be read is reported even with an empty map", asy
   assert.match(restored, /No dialogue was recovered from the earlier Chief of Staff sessions/);
 });
 
-test("an interrupted restart keeps the last whole map and says the log was cut off", async () => {
+test("an interrupted restart keeps the map and says the log was cut off", async () => {
   const { session: first, pi: predecessor } = await chief();
-  await predecessor.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Survives" }, { op: "add_item", thread: "t1", kind: "next", text: "Draft the plan" }] });
+  await predecessor.writeMap("### Survives\n- Next: Draft the plan\n");
   user(first, "Also add a thread for the offsite.");
-  // Pi was killed mid-turn: a write of the map never renamed into place, the
-  // holder's process is gone, and the transcript's last line is cut off.
-  writeFileSync(join(stateRoot, ".working-map.999.tmp"), "{\"version\":1,\"threads\":[");
+  // Pi was killed mid-turn: the holder's process is gone, and the transcript's
+  // last line is cut off.
   appendFileSync(first.getSessionFile()!, '{"type":"message","id":"cut","parentId":"x","timestamp":"2026-');
   writeFileSync(join(stateRoot, "holder.json"), JSON.stringify({ version: 1, pid: 2 ** 22 + 12345, token: "gone", sessionId: first.getSessionId(), claimedAt: 1 }));
 
@@ -673,18 +548,15 @@ test("an interrupted restart keeps the last whole map and says the log was cut o
   const successor = harness(second);
   await successor.start();
   const restored = await successor.call(BECOME_TOOL);
-  assert.match(restored, /- i1 next: Draft the plan/);
+  assert.match(restored, /- Next: Draft the plan/);
   assert.match(restored, /The recovered history is incomplete/);
   assert.match(restored, /its last entry was cut off mid-write/);
   assert.match(restored, /checkpoint="after">\nAlso add a thread for the offsite\./);
 });
 
 test("missing history still restores the map and says what is missing", async () => {
-  const map = applyChanges(undefined, [
-    { op: "add_thread", title: "Durable" },
-    { op: "add_item", thread: "t1", kind: "question", text: "Unresolved: who owns the budget?" },
-  ], { now: 5, checkpoint: { sessionId: "gone-session", entryId: "e1", timestamp: "2026-01-01T00:00:00.000Z" } }).map;
-  await writeWorkingMap(stateRoot, map);
+  writeFileSync(workingMapPath(), "### Durable\n- Question: Unresolved: who owns the budget?\n");
+  await writeMapCheckpoint(stateRoot, { sessionId: "gone-session", entryId: "e1", timestamp: "2026-01-01T00:00:00.000Z" });
   writeFileSync(join(stateRoot, "owner.json"), JSON.stringify({
     version: 1, address: CHIEF_OF_STAFF_ADDRESS, owner: { sessionId: "gone-session", sessionFile: join(sessionsRoot, "gone.jsonl"), since: 1 }, predecessors: [],
   }));
@@ -694,10 +566,22 @@ test("missing history still restores the map and says what is missing", async ()
   const successor = harness(session);
   await successor.start();
   const restored = await successor.call(BECOME_TOOL);
-  assert.match(restored, /- i1 question: Unresolved: who owns the budget\?/);
+  assert.match(restored, /- Question: Unresolved: who owns the budget\?/);
   assert.match(restored, /session gone-session: no dialogue recovered, the session file is missing/);
   assert.match(restored, /keep every unresolved map item/);
   assert.match(restored, /No dialogue was recovered from the earlier Chief of Staff sessions/);
+});
+
+test("an unreadable checkpoint leaves the map and dialogue in the restore and says coverage is unknown", async () => {
+  const { session: first, pi: predecessor } = await chief();
+  await predecessor.writeMap("### Relay\n");
+  user(first, "Two hops.");
+  await predecessor.shutdown("quit");
+  writeFileSync(mapCheckpointPath(stateRoot), "{ not json");
+  const { restored } = await chief();
+  assert.match(restored, /### Relay/);
+  assert.match(restored, /Two hops\./);
+  assert.match(restored, /checkpoint .* is not readable: which of the dialogue the map already covers is unknown/);
 });
 
 test("a read that stops at its size limit is incomplete context, not an empty history", async () => {
@@ -710,7 +594,7 @@ test("a read that stops at its size limit is incomplete context, not an empty hi
     version: 1 as const, address: CHIEF_OF_STAFF_ADDRESS as typeof CHIEF_OF_STAFF_ADDRESS,
     predecessors: [{ sessionId: session.getSessionId(), sessionFile: session.getSessionFile()!, since: 1, until: 2, ended: "replaced" as const }],
   };
-  await writeWorkingMap(stateRoot, applyChanges(undefined, [{ op: "add_thread", title: "Kept" }], { now: 3 }).map);
+  writeFileSync(workingMapPath(), "### Kept\n");
   const memory = await readWorkingMemory({
     root: stateRoot, record, sessionId: "successor", budgetTokens: 20_000,
     read: (options) => readRecentDialogue({ ...options, maxScanBytes: 8 * 1024 }),
@@ -719,7 +603,7 @@ test("a read that stops at its size limit is incomplete context, not an empty hi
   assert.equal(memory.dialogues[0].dialogue.start, "scan-limit");
   assert.match(rendered, /reached its size limit without finding any dialogue; the end of the log may be all harness state/);
   assert.match(rendered, /Treat what is missing as unknown, not as nothing having happened/);
-  assert.match(rendered, /## t1 · Kept · active/);
+  assert.match(rendered, /### Kept/);
 });
 
 test("the dialogue budget follows the model's keepRecentTokens", () => {
@@ -782,10 +666,10 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   });
   await pi.start();
   await pi.call(BECOME_TOOL);
-  await pi.call(UPDATE_MAP_TOOL, { changes: [{ op: "add_thread", title: "Digest" }, { op: "add_thread", title: "Garden" }] });
+  await pi.writeMap("### Digest\n### Garden\n");
 
   const result: any = await pi.beforeCompact(compactionEvent(session));
-  assert.match(request, /<working-map [^>]*>\n\n## t1 · Digest · active[\s\S]*## t2 · Garden · active/);
+  assert.match(request, /<working-map [^>]*>\n### Digest\n### Garden\n<\/working-map>/);
   assert.match(request, /## Not yet on the map\n/);
   assert.match(request, /One entry for every thread the conversation discussed, not just the latest/);
   assert.match(request, /\[Harness\]: <worker-message>/);
@@ -797,8 +681,8 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   const summary: string = result.compaction.summary;
   // The conversation itself follows the checkpoint word for word, without tool calls or results.
   assert.match(summary, /^## Not yet on the map\n\(none\)\n\n<recent-conversation>\n[^\n]*word for word[^\n]*\n\n\[User · [^\]]+\]\nChief\?\n<\/recent-conversation>\n\n## Working map\n/);
-  assert.doesNotMatch(summary.split("## Working map")[0]!, /update_working_map|toolResult/);
-  assert.match(summary, /## t1 · Digest · active[\s\S]*## t2 · Garden · active/);
+  assert.doesNotMatch(summary.split("## Working map")[0]!, /toolCall|toolResult/);
+  assert.match(summary, /### Digest\n### Garden/);
   assert.match(summary, new RegExp(`## Transcript\\nThe full conversation stays in \`${session.getSessionFile()!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\``));
   assert.equal(result.compaction.firstKeptEntryId, "kept");
   assert.equal(result.compaction.details.chiefOfStaff, true);
@@ -809,7 +693,7 @@ test("the Chief's compaction checkpoint follows every thread and carries the map
   assert.equal(pi.sent[0].message.customType, MAP_MESSAGE_TYPE);
   assert.equal(pi.sent[0].message.display, false);
   assert.equal(pi.sent[0].options.triggerTurn, false);
-  assert.match(pi.sent[0].message.content, /^## Working map\n[\s\S]*## t2 · Garden · active/);
+  assert.match(pi.sent[0].message.content, /^## Working map\n[\s\S]*### Garden/);
   await pi.compacted({ compactionEntry: { details: { chiefOfStaff: true } } });
   assert.equal(pi.sent.length, 1, "the Chief's own checkpoint already carries the map");
 });

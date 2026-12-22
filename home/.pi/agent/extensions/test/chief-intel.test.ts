@@ -520,7 +520,7 @@ test("nothing rewrites what the Chief writes; a turn it ends with yield_turn rep
     await chief.tick();
     const results = await chief.settle([
       { role: "custom", customType: INTEL_MESSAGE_TYPE, content: "<intel-notice>x</intel-notice>" },
-      { role: "assistant", content: [{ type: "text", text: "Checking the map." }, { type: "toolCall", name: "read_working_map" }] },
+      { role: "assistant", content: [{ type: "text", text: "Checking the map." }, { type: "toolCall", name: "read" }] },
       { role: "assistant", content: [{ type: "text", text: "Nothing for the user." }, { type: "toolCall", name: "yield_turn" }] },
     ]);
     assert.deepEqual(results, [undefined, undefined, undefined], "no message is replaced");

@@ -10,7 +10,6 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { savedCoordinationRole, type RoleHolder } from "../pr-watch.ts";
 import { DEFAULT_DIALOGUE_BUDGET_TOKENS } from "../session-history/recent-dialogue.ts";
@@ -39,23 +38,17 @@ import {
   takeUpChiefRole,
 } from "./role.ts";
 import {
-  ITEM_KINDS,
-  WORKING_MAP_OPS,
-  applyChanges,
+  isWorkingMapPath,
   readWorkingMap,
-  renderChanged,
   renderWorkingMap,
-  writeWorkingMap,
+  workingMapPath,
+  writeMapCheckpoint,
   type MapCheckpoint,
-  type WorkingMapChange,
 } from "./working-map.ts";
 
 export const BECOME_TOOL = "become_chief_of_staff";
 export const STOP_TOOL = "stop_being_chief_of_staff";
-export const READ_MAP_TOOL = "read_working_map";
-export const UPDATE_MAP_TOOL = "update_working_map";
-const HOLDER_TOOLS = [STOP_TOOL, READ_MAP_TOOL, UPDATE_MAP_TOOL];
-const CHIEF_TOOLS = [BECOME_TOOL, ...HOLDER_TOOLS];
+const CHIEF_TOOLS = [BECOME_TOOL, STOP_TOOL];
 // The hidden message that carries the map past a compaction the Chief's own
 // checkpoint did not write.
 export const MAP_MESSAGE_TYPE = "chief-of-staff-working-map";
@@ -90,25 +83,6 @@ function currentCheckpoint(ctx: ExtensionContext, sessionId: string): MapCheckpo
   const sessionFile = ctx.sessionManager.getSessionFile();
   return { sessionId, ...(sessionFile ? { sessionFile } : {}), entryId: leaf.id, timestamp: leaf.timestamp };
 }
-
-const CHANGE = Type.Object({
-  op: Type.Unsafe<(typeof WORKING_MAP_OPS)[number]>(StringEnum(WORKING_MAP_OPS, {
-    description: "add_thread: a new initiative (title; state, status, links). update_thread: edit a thread (thread; title, state, status, links to add, removeLinks). add_item: a new item (thread, kind, text; reason, sources). update_item: edit an item in place or settle it (item; text, reason, status, sources to add). supersede_item: replace an item whose substance changed (item, text; reason, sources, kind), keeping the old one as superseded.",
-  })),
-  thread: Type.Optional(Type.String({ description: "Thread id (t3), or the exact title of a thread that is not closed, including one this call adds." })),
-  item: Type.Optional(Type.String({ description: "Item id (i12)." })),
-  title: Type.Optional(Type.String()),
-  state: Type.Optional(Type.String({ description: "Where the thread stands now, in a line or two. Empty clears it." })),
-  status: Type.Optional(Type.String({ description: "Thread: active, paused or closed. Item: current, done (answered, kept, finished) or dropped." })),
-  kind: Type.Optional(Type.Unsafe<(typeof ITEM_KINDS)[number]>(StringEnum(ITEM_KINDS, {
-    description: "decision and rejected in the user's own words, with the reason; alternative: an option still open; question: unresolved; commitment: what you or someone promised; next: the next step; note: other context worth keeping.",
-  }))),
-  text: Type.Optional(Type.String()),
-  reason: Type.Optional(Type.String({ description: "Why, in the user's words where they gave one. Empty clears it." })),
-  sources: Type.Optional(Type.Array(Type.String(), { description: "Where it came from: session ID and entry, ticket, PR, file, URL, meeting." })),
-  links: Type.Optional(Type.Array(Type.String(), { description: "Who carries the thread: orchestrator or independent session IDs, project map tickets, PRs, documents." })),
-  removeLinks: Type.Optional(Type.Array(Type.String())),
-});
 
 // The role; the mail between the Chief and the sessions it links, which
 // runs in every session: the Chief's side in the holder, a linked session's
@@ -169,7 +143,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
   function syncTools(ctx: ExtensionContext): void {
     const canBecome = !role && !coordinationRole(sessionId) && inWorkbench(ctx.cwd) &&
       Boolean(ctx.sessionManager.getSessionFile());
-    const visible = role === "held" ? HOLDER_TOOLS : canBecome ? [BECOME_TOOL] : [];
+    const visible = role === "held" ? [STOP_TOOL] : canBecome ? [BECOME_TOOL] : [];
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !CHIEF_TOOLS.includes(name)), ...visible];
     if (CHIEF_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
@@ -281,28 +255,9 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
         budgetTokens: dialogueBudget(typeof pi.getSettings === "function" ? pi.getSettings() : undefined, ctx.model),
       }));
     } catch (error) {
-      memory = `## Working memory\n\nThe working memory could not be restored: ${message(error)}. The map file is left as it is; read it with ${READ_MAP_TOOL} once that works.`;
+      memory = `## Working memory\n\nThe working memory could not be restored: ${message(error)}. The map is ${workingMapPath()}.`;
     }
     return `${instructions}\n\n${memory}`;
-  }
-
-  async function updateMap(ctx: ExtensionContext, changes: WorkingMapChange[]): Promise<string> {
-    if (role !== "held") throw new Error("Only the Chief of Staff changes the working map");
-    // Another process may have taken the role since the last check.
-    if (!await holdsChiefRole(root, sessionId!, token)) {
-      await resume(ctx);
-      throw new Error("This session no longer holds the Chief of Staff role, so it cannot change the working map");
-    }
-    const now = Date.now();
-    const result = applyChanges(await readWorkingMap(root), changes, { now, checkpoint: currentCheckpoint(ctx, sessionId!) });
-    await writeWorkingMap(root, result.map);
-    const touched = new Set([
-      ...result.map.threads.filter((thread) => thread.updatedAt === now).map((thread) => thread.id),
-      ...result.map.threads.flatMap((thread) => thread.items.filter((item) => item.updatedAt === now).map((item) => item.id)),
-    ]);
-    const checkpoint = result.map.checkpoint ? ` The map now covers the conversation through entry ${result.map.checkpoint.entryId}.` : "";
-    if (changes.length === 0) return `No changes; the map is up to date.${checkpoint}`;
-    return `${result.summary.join("; ")}.${checkpoint}\n\n${renderChanged(result.map, touched)}`;
   }
 
   async function stop(ctx: ExtensionContext): Promise<string> {
@@ -376,11 +331,25 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     event.systemPromptOptions.sections.chief_of_staff = await chiefOfStaffInstructions();
   });
 
+  // The Chief edits the map like any file. Its own edit brings the map up to
+  // date with the conversation, so the checkpoint moves to where the session is.
+  pi.on("tool_result", async (event, ctx) => {
+    if (role !== "held" || event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return;
+    if (!isWorkingMapPath(event.input.path, ctx.cwd)) return;
+    const checkpoint = currentCheckpoint(ctx, sessionId!);
+    if (!checkpoint) return;
+    try {
+      await writeMapCheckpoint(root, checkpoint);
+    } catch (error) {
+      if (!disposed) ctx.ui.notify(`Could not record the working map's checkpoint: ${message(error)}`, "warning");
+    }
+  });
+
   // Every compaction while holding the role, Pi's threshold or /compact. If
   // the Chief's checkpoint fails, Pi's default runs instead.
   pi.on("session_before_compact", async (event, ctx) => {
     if (role !== "held") return undefined;
-    return chiefCompaction(event, ctx, root);
+    return chiefCompaction(event, ctx);
   });
 
   // Pi's own summary follows no map, so after it a hidden message carries the
@@ -391,7 +360,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     if (details?.chiefOfStaff === true) return;
     let map: string;
     try {
-      map = renderWorkingMap(await readWorkingMap(root));
+      map = renderWorkingMap(await readWorkingMap());
     } catch (error) {
       map = `The working map could not be read: ${message(error)}.`;
     }
@@ -407,36 +376,6 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     executionMode: "sequential",
     async execute(_id, _params, _signal, _onUpdate, ctx) {
       const text = await serialized(() => become(ctx));
-      return { content: [{ type: "text", text }], details: undefined };
-    },
-  });
-
-  pi.registerTool({
-    name: READ_MAP_TOOL,
-    label: "Read working map",
-    description: "Read the Chief of Staff's working map: every open initiative's thread with its current decisions, rejections, alternatives, open questions, commitments and next steps.",
-    parameters: Type.Object({
-      closed: Type.Optional(Type.Boolean({ description: "Also list closed threads that have nothing current, one line each." })),
-    }),
-    executionMode: "sequential",
-    async execute(_id, params) {
-      if (role !== "held") throw new Error("Only the Chief of Staff reads the working map");
-      const map = await serialized(() => readWorkingMap(root));
-      return { content: [{ type: "text", text: renderWorkingMap(map, { closed: params.closed === true }) }], details: undefined };
-    },
-  });
-
-  pi.registerTool({
-    name: UPDATE_MAP_TOOL,
-    label: "Update working map",
-    description: "Change the Chief of Staff's working map, item by item, as the conversation changes it: a new initiative, a decision in the user's words, a rejection and why, an open question, a commitment, a next step, an item answered, kept or dropped, a decision the user reversed. Every other thread and item stays as it is. All changes apply or none do. Each update records that the map now covers the conversation so far; call it with no changes to record that after reconciling.",
-    promptSnippet: "Update the Chief of Staff's working map item by item",
-    parameters: Type.Object({
-      changes: Type.Array(CHANGE, { description: "Applied in order. Empty records that the map is up to date." }),
-    }),
-    executionMode: "sequential",
-    async execute(_id, params, _signal, _onUpdate, ctx) {
-      const text = await serialized(() => updateMap(ctx, params.changes as WorkingMapChange[]));
       return { content: [{ type: "text", text }], details: undefined };
     },
   });

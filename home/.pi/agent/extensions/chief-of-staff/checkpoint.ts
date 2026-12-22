@@ -11,7 +11,7 @@
 import type { ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { datedConversation, transcriptPointer } from "../orchestrator.ts";
 import { DEFAULT_DIALOGUE_BUDGET_TOKENS, readRecentDialogue } from "../session-history/recent-dialogue.ts";
-import { readWorkingMap, renderWorkingMap, type WorkingMap } from "./working-map.ts";
+import { readWorkingMap, renderWorkingMap } from "./working-map.ts";
 
 const SUMMARY_MAX_TOKENS = 16_384;
 
@@ -20,7 +20,7 @@ const SUMMARY_SYSTEM_PROMPT =
 
 export const CHIEF_SUMMARY_PROMPT = `The <conversation> above is a Chief of Staff session: one continuing conversation in which the user thinks, designs and routes work with the assistant, their Chief of Staff, across all of their initiatives at once. Write the checkpoint the Chief will continue from. Whatever the checkpoint and the working map leave out is gone from its context.
 
-<working-map> is the Chief's working map as it stands now: one thread per initiative, with the decisions, rejections, alternatives, open questions, commitments and next steps that stand. It follows your checkpoint verbatim, so don't repeat what it says. Your checkpoint carries what the map does not.
+<working-map> is the Chief's working map as it stands now, a markdown file: the user's standing rules, and each ongoing initiative with the decisions, rejections, alternatives, open questions, commitments and next steps that stand. It follows your checkpoint verbatim, so don't repeat what it says. Your checkpoint carries what the map does not.
 
 Who speaks:
 - [User] messages come from the user, and only the user makes decisions.
@@ -35,7 +35,7 @@ Who speaks:
 Use exactly these sections, in this order. Write "(none)" under an empty section.
 
 ## Not yet on the map
-Each decision, correction, rejection, commitment or question the user made or was asked in the conversation that the map does not record, or that changes an item on it. One bullet each: the thread id (or "new: <title>"), the map item it changes if any, the user's words quoted, and the date. A later word from the user wins over an earlier one; give only the latest, noting what it replaced.
+Each decision, correction, rejection, commitment or question the user made or was asked in the conversation that the map does not record, or that changes an item on it. One bullet each: the initiative it belongs to (or "new: <title>"), the map item it changes if any, the user's words quoted, and the date. A later word from the user wins over an earlier one; give only the latest, noting what it replaced.
 
 ## Threads in discussion
 One entry for every thread the conversation discussed, not just the latest: where the discussion stands, the alternatives still open, and the last thing the user said about it. Leave out threads the conversation did not touch.
@@ -104,10 +104,10 @@ export async function recentConversation(event: SessionBeforeCompactEvent, ctx: 
 
 // The map as it stands at compaction, after the checkpoint.
 export function mapSection(map: string): string {
-  return `\n\n## Working map\nThe working map as it stood at this compaction, read from its file. It is the current record: change it with update_working_map, and read it again with read_working_map.\n${map}`;
+  return `\n\n## Working map\nThe working map as it stood at this compaction, read from its file. The file is the current record: edit it there.\n${map}`;
 }
 
-export async function chiefCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext, root: string) {
+export async function chiefCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
   const { preparation, signal } = event;
   const model = ctx.model;
   const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
@@ -117,9 +117,9 @@ export async function chiefCompaction(event: SessionBeforeCompactEvent, ctx: Ext
     if (ctx.hasUI) ctx.ui.notify(`Chief of Staff summary failed (${reason}); using Pi's default compaction`, "warning");
     return undefined;
   };
-  let map: WorkingMap | undefined;
+  let map: string | undefined;
   try {
-    map = await readWorkingMap(root);
+    map = await readWorkingMap();
   } catch (error) {
     // Without the map the checkpoint would drop every thread it holds.
     return fallBack(error instanceof Error ? error.message : String(error));
@@ -144,7 +144,7 @@ export async function chiefCompaction(event: SessionBeforeCompactEvent, ctx: Ext
         firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore,
         usage: response.usage,
-        details: { chiefOfStaff: true, mapCheckpoint: map?.checkpoint },
+        details: { chiefOfStaff: true },
       },
     };
   } catch (error) {
