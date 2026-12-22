@@ -77,7 +77,12 @@ elif tool == "slackcli":
         out = {"messages": fx["threads"].get(f"{args[2]}:{opt('--thread-ts')}", [])}
 elif tool == "apple":
     if args[:2] == ["mail", "search"]:
-        out = {None: fx["newest"], "inbox": fx["inbox"], "sent": fx["sent"]}[opt("--mailbox")]
+        # Gmail: no message is under inbox or sent. The newest is in a wide search too, unless that finds nothing.
+        out = fx["newest"] if opt("--limit") == "1" else fx["mail"] and fx["mail"] + fx["newest"] if "--mailbox" not in args else []
+    elif args[:2] == ["mail", "accounts"]:
+        out = [{"name": "Google", "addresses": ["eli@example.com"]}]
+    elif args[:2] == ["mail", "status"]:
+        out = {"filesystem": {"path": "/synthetic/Envelope Index", "readable": True}}
     elif args[:2] == ["calendar", "events"]:
         out = fx["events"]
     elif args[:2] == ["reminders", "show-all"]:
@@ -93,6 +98,10 @@ elif tool == "acli":
         out = fx.get("jira_view", {}).get(args[3])
         if out is None or out == "FAIL":  # a story that isn't there, or a read that failed
             print("✗ Error: request timed out" if out else "✗ Error: Issue does not exist or you do not have permission to see it."); sys.exit(1)
+elif tool == "sqlite3":
+    if fx["classes"] == "FAIL":
+        print("Error: no such column: m.automated_conversation", file=sys.stderr); sys.exit(1)
+    out = fx["classes"]
 if out is None:
     print("stub: unknown command " + " ".join(sys.argv), file=sys.stderr); sys.exit(9)
 print(json.dumps(out))
@@ -127,13 +136,13 @@ FIXTURES = {
     ],
     "threads": {THREAD: [{"ts": "1797606000.000100", "user": "U0ALEX001", "text": "can you review the widget schema?"}]},
     "newest": [{"id": "900", "date_iso": "2026-12-18T15:20:00Z", "from": "Sam <sam@example.com>", "subject": "Lunch"}],
-    "inbox": [
+    "mail": [
         {"id": "901", "date_iso": "2026-12-18T15:10:00Z", "from": "Sam Rivera <sam@example.com>", "subject": "Budget numbers for Friday"},
         {"id": "902", "date_iso": "2026-12-18T15:11:00Z", "from": "GitHub <notifications@github.com>", "subject": "[example-org/widgets] PR #12"},
         {"id": "903", "date_iso": "2026-12-18T15:12:00Z", "from": "Pat <pat@example.com>", "subject": "Invitation: Planning @ Fri"},
         {"id": "904", "date_iso": "2026-12-18T15:13:00Z", "from": "Greenhouse <no-reply@greenhouse.io>", "subject": "Scorecard due for a synthetic candidate"},
     ],
-    "sent": [],
+    "classes": [["<901>", 0, 0, 0], ["<904>", 2, 0, 0]],  # message ID, automated_conversation, unwanted category, offers to unsubscribe
     "events": [
         {"id": "evt-standup", "title": "Standup", "start": "2026-12-18T10:00:00-05:00", "end": "2026-12-18T10:15:00-05:00", "allDay": False, "my_status": "accepted"},
         {"id": "evt-review", "title": "Design review", "start": "2026-12-18T14:00:00-05:00", "end": "2026-12-18T15:00:00-05:00", "allDay": False, "my_status": None},
@@ -155,7 +164,7 @@ READS = [
     ("gh", "search", "prs"), ("gh", "pr", "view"), ("gh", "api"),
     ("slackcli", "auth", "list"), ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
     ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "search"), ("acli", "jira", "workitem", "view"),
-    ("apple", "mail", "search"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
+    ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
 ]
 
 
@@ -170,7 +179,7 @@ class DailyEvidenceTests(Harness):
         write(self.workbench / ".tickets/done/.keep", "")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "seed")
-        for tool in ("gh", "slackcli", "apple", "acli"):
+        for tool in ("gh", "slackcli", "apple", "acli", "sqlite3"):
             write(self.bin / tool, STUB, 0o755)
         self.fixtures = copy.deepcopy(FIXTURES)
         self.env.update({"FIXTURES": str(self.tmp / "fixtures.json"), "CALLS": str(self.tmp / "calls.log")})
@@ -242,7 +251,7 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(sorted(k.split(":")[0] for k in keys if k.startswith(("event:", "ooo:"))), ["event", "event", "ooo"])
         mail = [i for i in self.ledger()["items"].values() if i["kind"] == "mail"]
         self.assertEqual(sorted(i["title"] for i in mail),
-                         ["Mail from Greenhouse: Scorecard due for a synthetic candidate", "Mail from Sam Rivera: Budget numbers for Friday"])
+                         ["Mail from Greenhouse: Scorecard due for a synthetic candidate", "Mail from Sam Rivera: Budget numbers for Friday", "Mail from Sam: Lunch"])
 
         digest = self.digest()
         self.assertIn("Covers-From: 2026-12-11T15:30:00Z\nCovers-Through: 2026-12-18T15:30:00Z\n", digest)
@@ -298,10 +307,80 @@ class DailyEvidenceTests(Harness):
 
     def test_a_mail_answered_from_sent_is_replied(self):
         self.refresh("2026-12-18T15:30:00Z")
-        self.fixtures["sent"] = [{"id": "950", "date_iso": "2026-12-18T15:45:00Z", "from": "Eli", "subject": "RE: Budget numbers for Friday"}]
+        reply = {"id": "950", "date_iso": "2026-12-18T15:45:00Z", "from": "Eli <Eli@example.com>", "subject": "RE: Budget numbers for Friday"}
+        self.fixtures["mail"].append({**reply, "mailbox": "Drafts"})
+        self.refresh("2026-12-18T15:50:00Z")
+        self.assertIn("Budget numbers", self.section("Mentions and mail with no reply from Eli seen"))  # a draft is no reply
+        self.fixtures["mail"][-1]["mailbox"] = "All Mail"
         self.refresh("2026-12-18T16:00:00Z")
         replied = [i for i in self.ledger()["items"].values() if i["kind"] == "mail" and i["state"] == "replied"]
         self.assertEqual([i["resolution"] for i in replied], ["Eli replied by mail Dec 18 10:45 AM"])
+
+    def test_mail_sent_from_an_address_no_account_lists_is_a_reply_when_filed_as_sent(self):
+        self.fixtures["mail"].append({"id": "951", "date_iso": "2026-12-18T15:20:00Z", "from": "alias@example.net",
+                                      "subject": "Re: Budget numbers for Friday", "mailbox": "Sent Items"})
+        self.refresh("2026-12-18T15:30:00Z")
+        states = {i["facts"]["thread"]: i["state"] for i in self.ledger()["items"].values() if i["kind"] == "mail"}
+        self.assertEqual(states["budget numbers for friday"], "replied")
+
+    def test_a_persons_mail_is_an_ask_a_machines_is_a_notice_and_bulk_mail_is_left_out(self):
+        at = lambda minute: f"2026-12-18T15:{minute}:00Z"
+        self.fixtures["mail"] += [
+            {"id": "910", "date_iso": at(14), "from": "Support <case_relations@example.com>", "subject": "Your case 1234", "mailbox": "All Mail"},
+            {"id": "911", "date_iso": at(15), "from": "MVA <MVA-No-Reply@state.example.gov>", "subject": "Your test is due in 14 days", "mailbox": "All Mail"},
+            {"id": "912", "date_iso": at(16), "from": "Shop <orders@shop.example.com>", "subject": "Your parts shipped", "mailbox": "All Mail"},
+            {"id": "913", "date_iso": at(17), "from": "Shop <deals@shop.example.com>", "subject": "Half off widgets", "mailbox": "All Mail"},
+            {"id": "914", "date_iso": at(18), "from": "Robin <robin@gmail.com>", "subject": "Audio file to fix", "mailbox": "All Mail"},
+        ]
+        self.fixtures["classes"] += [["<910>", 0, 0, 0], ["<911>", 2, 0, 1], ["<912>", 2, 1, 0], ["<913>", 2, 1, 1], ["<914>", 2, 0, 0]]
+        self.refresh("2026-12-18T15:30:00Z")
+        asks, notices = self.section("Mentions and mail with no reply from Eli seen"), self.section("Mail from automated senders, last 3 days")
+        self.assertIn("**Mail from Support: Your case 1234**", asks)
+        self.assertIn("**Mail from Robin: Audio file to fix**", asks)  # a person's, though Mail classed it automated
+        self.assertNotIn("due in 14 days", asks)
+        self.assertIn("**Mail from MVA: Your test is due in 14 days**", notices)
+        self.assertIn("**Mail from Shop: Your parts shipped**", notices)
+        self.assertNotIn("Half off widgets", self.digest())
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)  # each notice is new once
+        self.fixtures["newest"][0]["date_iso"] = "2026-12-22T15:00:00Z"
+        self.refresh("2026-12-22T15:30:00Z")
+        self.assertNotIn("Your parts shipped", self.digest("2026-12-22"))
+        self.assertIn("Your case 1234", self.digest("2026-12-22"))
+
+    def test_mail_an_earlier_run_did_not_see_is_found_within_the_week(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"].append({"id": "930", "date_iso": "2026-12-14T12:00:00Z", "from": "Lee <lee@example.com>",
+                                      "subject": "Can you call me today?", "mailbox": "All Mail"})
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertIn("**Mail from Lee: Can you call me today?**", self.section("Mentions and mail with no reply from Eli seen"))
+
+    def test_a_persons_mail_with_no_subject_is_an_ask(self):
+        self.fixtures["mail"].append({"id": "931", "date_iso": "2026-12-18T15:18:00Z", "from": "Lee <lee@example.com>", "subject": "", "mailbox": "All Mail"})
+        self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("**Mail from Lee: (no subject)**", self.section("Mentions and mail with no reply from Eli seen"))
+
+    def test_new_mail_is_named_in_the_runs_summary(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"] += [
+            {"id": "920", "date_iso": "2026-12-18T15:40:00Z", "from": "Shop <no-reply@shop.example.com>", "subject": "Your parts shipped", "mailbox": "All Mail"},
+            {"id": "921", "date_iso": "2026-12-18T15:45:00Z", "from": "Sam Rivera <sam@example.com>", "subject": "Re: Budget numbers for Friday", "mailbox": "All Mail"},
+        ]
+        self.refresh("2026-12-18T16:00:00Z")
+        # Another message in a thread already open is new mail too.
+        self.assertEqual(self.status(NAME)["latest_change"]["summary"],
+                         "2 changes; new mail from Sam Rivera: Re: Budget numbers for Friday; Shop: Your parts shipped")
+
+    def test_a_search_that_misses_the_newest_message_is_a_gap(self):
+        self.fixtures["mail"] = []
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("gaps: mail the search of the last 8 days left out the newest message, from Dec 18 10:20 AM", result.stdout)
+        self.assertIn("mail failed", self.digest().split("---")[1])
+
+    def test_mail_whose_classes_cannot_be_read_is_a_gap(self):
+        self.fixtures["classes"] = "FAIL"
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertIn("gaps: mail sqlite3 -readonly", result.stdout)
+        self.assertIn("mail failed", self.digest().split("---")[1])
 
     # --- duplicates ------------------------------------------------------
 
@@ -1019,7 +1098,7 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T15:30:00Z")
         before = {k: v for k, v in self.ledger()["items"].items() if v["kind"] == "mail"}
         self.fixtures["newest"] = [{"id": "800", "date_iso": "2026-12-15T12:00:00Z"}]
-        self.fixtures["inbox"] = []
+        self.fixtures["mail"] = []
         result = self.refresh("2026-12-18T16:00:00Z")
         self.assertEqual(result.returncode, 0)
         self.assertIn("gaps: mail stale since Dec 15 7:00 AM: Mail.app isn't syncing", result.stdout)

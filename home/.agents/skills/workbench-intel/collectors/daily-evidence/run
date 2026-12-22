@@ -37,6 +37,8 @@ OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmle
 KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
+MAIL_NOTICE_DAYS = 3  # mail no one can answer (a bill, a shipment, a due date) is kept this long
+MAIL_READ = 5000  # messages per run, newest first; a week of all mailboxes is about a thousand
 WHATSAPP_STALE = timedelta(days=1)
 # Per-run read bounds. Open mentions beyond the bound are re-read on later runs, least recently
 # read first, so every one is revisited; until then it stays as last read and says when that was.
@@ -79,8 +81,10 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 UNCHECKED = re.compile(r"^\s*[-*] \[ \] (.+)$", re.MULTILINE)
 CORRECTION = re.compile(r"^- (\S+) `([^`]+)` (resolved|mute|not-urgent)(?:\s+(?:—|--?)\s+(.*))?$")
 OOO = re.compile(r"\b(OOO|out of (the )?office|PTO|vacation)\b", re.IGNORECASE)
-# What the daily update reads elsewhere or skips: notifications, invites, on-call notices.
-AUTOMATED = re.compile(r"github\.com|atlassian|jira|confluence|slack\.com|pagerduty|opsgenie|no-?reply|notifications?@|mailer-daemon", re.IGNORECASE)
+# Mail the daily update reads elsewhere or skips: other tools' notifications and on-call notices.
+SKIPPED_SENDER = re.compile(r"notifications@github\.com|getsentry\.com|atlassian|jira|confluence|slack\.com|pagerduty|opsgenie", re.IGNORECASE)
+NO_REPLY = re.compile(r"(no|not)[-_.]?reply|notifications?@|mailer-daemon", re.IGNORECASE)  # an address no reply reaches
+PERSONAL = re.compile(r"@(gmail|googlemail|hotmail|outlook|live|msn|yahoo|ymail|aol|icloud|me|mac|proton|protonmail|comcast|verizon)\.(com|net|me)>?\s*$", re.IGNORECASE)
 WANTED_AUTOMATED = re.compile(r"greenhouse", re.IGNORECASE)  # its scorecards come only by mail
 INVITE = re.compile(r"^(updated )?(invitation|accepted|declined|tentatively accepted|canceled|cancelled)( event)?:", re.IGNORECASE)
 FAILED_CHECK = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
@@ -947,38 +951,88 @@ def mail_key(thread: str) -> str:
     return "mail:" + hashlib.sha1(thread.encode()).hexdigest()[:12]
 
 
+def mail_classes(since: datetime) -> dict[str, dict]:
+    """How Mail itself classed each message received since then, by message ID, read from Mail's index
+    since no `apple mail` command reports it. `automated` (automated_conversation) is 2 for a machine's
+    mail, 0 for correspondence and 1 in between, sometimes a person. `unwanted` is a promotion (category
+    3), a newsletter (subcategory 5) or social mail (subcategory 3), and `list` is mail that offers to
+    unsubscribe. A message not classed yet is none of these."""
+    index = (command(["apple", "mail", "status", "--json"]).get("filesystem") or {}).get("path")
+    if not index:
+        raise SourceError("apple mail status: no path to Mail's index")
+    rows = command(["sqlite3", "-readonly", index,
+                    "SELECT json_group_array(json_array(g.message_id_header, m.automated_conversation, "
+                    "g.model_category = 3 OR g.model_subcategory IN (3, 5), m.unsubscribe_type <> 0)) "
+                    "FROM messages m JOIN message_global_data g ON g.ROWID = m.global_message_id "
+                    f"WHERE m.date_received >= {int(since.timestamp())}"])
+    return {ident.strip("<>"): {"automated": automated == 2, "unwanted": bool(unwanted), "list": bool(listed)}
+            for ident, automated, unwanted, listed in rows if ident}
+
+
 def collect_mail(run: Run) -> None:
+    """Every mailbox but trash, junk and drafts, never the inbox alone: Mail keeps all of a Gmail account
+    under All Mail, where a search by inbox or sent finds nothing, and what Eli needs is often not in his
+    inbox. Mail from one of his own addresses, or in a sent mailbox, is his. A person's mail is an ask,
+    open until he replies; a machine's (a bill, a shipment, a due date) is a notice, an observation kept
+    for MAIL_NOTICE_DAYS, since no reply will ever close it. Every run reads the whole window again, so
+    mail that Mail receives late, or an earlier run didn't see, is still found; keys make that harmless."""
     newest = command(["apple", "mail", "search", "", "--limit", "1", "--json"])
     newest_at = parse(newest[0].get("date_iso")) if newest else None
     if not newest_at or run.now - newest_at > MAIL_STALE:
         raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: Mail.app isn't syncing",
                           state="stale", since=iso(newest_at))
     known = run.open_previous("mail")
-    since = run.window("mail")
-    oldest = min([since] + [parse(i.get("activity")) or since for i in known.values()])
-    days = str(min(8, max(1, math.ceil((run.now - oldest + OVERLAP) / timedelta(days=1)))))
-    inbox = command(["apple", "mail", "search", "", "--mailbox", "inbox", "--since", days, "--limit", "300", "--json"])
-    sent = command(["apple", "mail", "search", "", "--mailbox", "sent", "--since", days, "--limit", "300", "--json"])
+    since = run.now - FIRST_WINDOW
+    days = str(math.ceil((FIRST_WINDOW + OVERLAP) / timedelta(days=1)))
+    own = {address.lower() for account in command(["apple", "mail", "accounts", "--json"]) for address in account.get("addresses") or []}
+    found = command(["apple", "mail", "search", "", "--since", days, "--limit", str(MAIL_READ), "--json"])
+    if newest[0].get("id") not in {message.get("id") for message in found}:
+        raise SourceError(f"the search of the last {days} days left out the newest message, from {eastern(newest_at)}")
+    if len(found) >= MAIL_READ:
+        run.sources["mail"] = {"state": "incomplete", "through": iso(since),
+                               "error": f"read only the newest {MAIL_READ} messages of the last {days} days"}
+    classes = mail_classes(since - OVERLAP)
+    sent, received = [], []
+    for message in found:
+        mailbox = (message.get("mailbox") or "").lower()
+        if mailbox.startswith(("draft", "outbox")):
+            continue  # not sent, so not a reply
+        address = re.sub(r"^.*<([^>]*)>.*$", r"\1", message.get("from") or "", flags=re.DOTALL).strip().lower()
+        (sent if address in own or mailbox.startswith("sent") else received).append(message)
     answered: dict[str, datetime] = {}
     for message in sent:
         moment, thread = parse(message.get("date_iso")), subject_thread(message.get("subject"))
         if moment and thread and moment > answered.get(thread, datetime.min.replace(tzinfo=timezone.utc)):
             answered[thread] = moment
     asks: dict[str, dict] = {}
-    for message in inbox:
+    for message in received:
         moment, sender, subject = parse(message.get("date_iso")), message.get("from") or "", message.get("subject") or ""
         if not moment or moment < since - OVERLAP or INVITE.match(subject):
             continue
-        if AUTOMATED.search(sender) and not WANTED_AUTOMATED.search(sender):
+        ident, wanted = message.get("id"), WANTED_AUTOMATED.search(sender)
+        classed = classes.get(ident) or {}
+        # Mail has filed receipts and account notices as promotions, but those offer no unsubscribing.
+        if not wanted and (SKIPPED_SENDER.search(sender) or (classed.get("unwanted") and classed.get("list"))):
             continue
-        thread = subject_thread(subject)
-        if not thread:
+        # and it has classed a person's mail as automated.
+        machine = NO_REPLY.search(sender) or (classed.get("automated") and (classed.get("list") or not PERSONAL.search(sender)))
+        name = re.sub(r"\s*<[^>]*>", "", sender).strip().strip('"') or sender
+        if machine and not wanted:
+            expires = moment + timedelta(days=MAIL_NOTICE_DAYS)
+            if expires > run.now:
+                run.updates.append({
+                    "key": "mail-notice:" + hashlib.sha1(str(ident).encode()).hexdigest()[:12], "kind": "mail-notice", "state": "observed",
+                    "title": f"Mail from {name}: {snippet(subject, 100)}", "url": f"apple mail export {ident}",
+                    "activity": iso(moment), "expires": iso(expires), "facts": {"id": ident, "from": name},
+                })
             continue
+        thread = subject_thread(subject) or f"(no subject) {name.lower()}"  # a reply to it can't be matched, so it stays open
+        subject = subject or "(no subject)"
         key = mail_key(thread)
         if key not in asks or moment > parse(asks[key]["activity"]):
-            name = re.sub(r"\s*<[^>]*>", "", sender).strip().strip('"') or sender
-            asks[key] = {"key": key, "kind": "mail", "title": f"Mail from {name}: {snippet(subject, 100)}", "url": f"apple mail export {message.get('id')}",
-                         "activity": iso(moment), "facts": {"thread": thread, "id": message.get("id"), "from": name}}
+            # The phase names the newest message, so another one in an open thread is a change.
+            asks[key] = {"key": key, "kind": "mail", "title": f"Mail from {name}: {snippet(subject, 100)}", "url": f"apple mail export {ident}",
+                         "phase": f"{name}, {eastern(moment)}", "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name}}
     for key, item in known.items():
         if key not in asks:
             asks[key] = {"key": key, "activity": item.get("activity"), "facts": {"thread": item.get("facts", {}).get("thread", "")}}
@@ -1489,6 +1543,8 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
         + last_read(i, run.now, "replies")
         for i in asks
     ])
+    notices = sorted((i for i in items if i.get("kind") == "mail-notice"), key=lambda i: i.get("activity") or "", reverse=True)
+    section(f"Mail from automated senders, last {MAIL_NOTICE_DAYS} days", [f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" for i in notices])
     # Newest first; the reader judges from each post's text which events are still ahead.
     posts = sorted((i for i in items if i.get("kind") == "event-post"), key=lambda i: i.get("activity") or "", reverse=True)
     section(f"Slack event channel posts, last {EVENT_POST_DAYS} days", [
@@ -1563,6 +1619,16 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
 
 
 # --- the run ----------------------------------------------------------------
+
+
+def new_mail(events: list[dict]) -> str:
+    """The run's new mail by sender and subject, people's first: the summary is what the Chief of Staff
+    is told of a run, so it says what arrived."""
+    arrived = [e for kind in ("mail", "mail-notice") for e in events
+               if e["kind"] == kind and e["change"] in ("new", "reopened", "changed")]
+    named = [snippet(e["title"].removeprefix("Mail from "), 60) for e in arrived[:3]]
+    more = [f"{len(arrived) - 3} more"] if len(arrived) > 3 else []
+    return "; new mail from " + "; ".join(named + more) if arrived else ""
 
 
 def write_result(result: dict) -> None:
@@ -1654,7 +1720,7 @@ def main() -> int:
     gaps = [{"source": name, "state": s["state"], "error": s["error"], "since": s.get("since"), "through": s.get("through")}
             for name, s in run.sources.items() if s.get("state") != "ok"]
     if events:
-        summary = f"{len(events)} change{'s' if len(events) != 1 else ''}"
+        summary = f"{len(events)} change{'s' if len(events) != 1 else ''}" + new_mail(events)
     else:
         summary = f"No changes, {eastern(run.since)} – {eastern(now)}"
     rel = lambda p: str(p.relative_to(workbench))
