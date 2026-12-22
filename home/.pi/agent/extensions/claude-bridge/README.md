@@ -136,6 +136,8 @@ The bridge forwards pi's structured parts — project context files, skills, cus
 
 The bridge records these parts per pi session at `before_agent_start`, `agent_start` and `turn_start`, and looks them up by the request's session id. It never matches on the rendered prompt text, so pi re-rendering the prompt (a model switch rewriting its `<model>` section, an idle `triggerTurn`) can't fail a turn. A session with nothing recorded sends its turn with no appended instructions.
 
+Pi's own `tools` and `rules` prompt sections are part of the preset swap and don't arrive either. The bridge makes up for them in `src/tool-guidance.ts`: each tool's `promptGuidelines` go at the end of its description, and when `codemode` is served next to `read`, `edit`, `write` and `bash`, the system prompt gets a section making it the default way to act ([why](diag/CODEMODE.md)).
+
 To add instructions, use `message`, `context`, `--append-system-prompt`, or a `systemPromptOptions.sections` entry.
 
 ### Hooks written for Claude Code

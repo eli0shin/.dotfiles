@@ -30,6 +30,7 @@ import {
 } from "./prompt-capture.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer, TOOL_RELIST_TIMEOUT_MS, type McpToolDef } from "./mcp-server.js";
+import { codemodeGuidance, withGuidelines } from "./tool-guidance.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { askClaudeCallTags, askClaudeToolDescription, buildAskClaudeParams, resolveAskClaudeDefaults, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-schema.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -1947,7 +1948,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	};
 
 	// Resolve Pi's loadout before deciding whether a live process is reusable.
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
+	const { mcpTools: piTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
+	let mcpTools = piTools;
 	let promptCapture: PromptCapture | undefined;
 	let systemPromptAppend: string | undefined;
 	let configuration: string;
@@ -1956,7 +1958,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	try {
 		promptCapture = promptCaptures.resolve(options?.sessionId);
 		if (!promptCapture) debug(`prompt-capture: nothing recorded for session ${options?.sessionId ?? "(none)"}; sending no append`);
+		mcpTools = withGuidelines(piTools, promptCapture?.toolGuidelines);
 		systemPromptAppend = promptCapture ? projectPromptCapture(promptCapture, {
+			toolGuidance: codemodeGuidance(mcpTools.map((tool) => tool.name)),
 			skillReadTool: mcpTools.some((tool) => tool.name === "read") ? "mcp" : "none",
 		}) : undefined;
 		// Tools are hashed apart from the rest: a live process can take added
@@ -2855,6 +2859,7 @@ export default function (pi: ExtensionAPI) {
 		contextFiles?: { path: string; content: string }[];
 		skills?: Parameters<typeof promptCaptures.record>[1]["skills"];
 		sections?: Record<string, string>;
+		toolGuidelines?: Record<string, string[]>;
 		selectedTools?: string[];
 	} | undefined) {
 		if (!sessionId || !options) return;
@@ -2865,6 +2870,7 @@ export default function (pi: ExtensionAPI) {
 			contextFiles: options.contextFiles ?? [],
 			skills: hasRead ? options.skills ?? [] : [],
 			sections: options.sections,
+			toolGuidelines: options.toolGuidelines,
 		}, source);
 	}
 	const hookSessionId = (ctx: ExtensionContext | undefined) => ctx?.sessionManager?.getSessionId();
