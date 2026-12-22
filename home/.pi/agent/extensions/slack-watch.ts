@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 // Watches Slack conversations through slackcli and wakes the session when someone
@@ -169,6 +170,21 @@ function isWatchState(value: unknown): value is WatchState {
 }
 
 export default function slackWatch(pi: ExtensionAPI): void {
+  // Rendering only, folded like PR Watch: the transcript and model keep the full payload.
+  pi.registerMessageRenderer(NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
+    const box = new Box(outputPad, 0);
+    box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${NOTIFICATION_TYPE}`), 0, 0));
+    if (expanded) {
+      const text = typeof message.content === "string"
+        ? message.content
+        : message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+      box.addChild(new Markdown(text, 0, 0, getMarkdownTheme(), {
+        color: (value) => theme.fg("customMessageText", value),
+      }));
+    }
+    return box;
+  });
+
   let state: WatchState = { watches: [], pending: [] };
   let interval: ReturnType<typeof setInterval> | undefined;
   let polling = false;

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CustomMessageComponent, initTheme, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Container, Text, stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
 
+import { installActivityView } from "../compact-activity/index.ts";
 import slackWatch, { formatMessage, parseSlackTarget, selectNewMessages, type SlackMessage } from "../slack-watch.ts";
 
 const CHANNEL = "C0B7X5NRH08";
@@ -61,7 +64,8 @@ test("formatMessage names mentions and lists buttons", () => {
 function createHarness() {
   const handlers = new Map<string, (event: any, ctx: any) => Promise<unknown> | unknown>();
   const tools = new Map<string, any>();
-  const sent: Array<{ content: string; options: unknown }> = [];
+  const sent: Array<{ content: string; options: unknown; message: any }> = [];
+  const messageRenderers = new Map<string, MessageRenderer>();
   const saved: any[] = [];
   const execCalls: string[][] = [];
   let branch: unknown[] = [];
@@ -95,12 +99,15 @@ function createHarness() {
       tools.set(tool.name, tool);
     },
     registerCommand() {},
+    registerMessageRenderer(customType: string, renderer: MessageRenderer) {
+      messageRenderers.set(customType, renderer);
+    },
     appendEntry(customType: string, data: unknown) {
       saved.push(structuredClone(data));
       branch = [...branch, { type: "custom", customType, data: structuredClone(data) }];
     },
     sendMessage(message: { content: string }, options: unknown) {
-      sent.push({ content: message.content, options });
+      sent.push({ content: message.content, options, message: structuredClone(message) });
     },
     async exec(command: string, args: string[]) {
       assert.equal(command, "slackcli");
@@ -127,6 +134,7 @@ function createHarness() {
     ctx,
     sent,
     saved,
+    messageRenderers,
     execCalls,
     replies,
     tool: (name: string) => tools.get(name),
@@ -259,4 +267,49 @@ test("watch_slack rejects a conversation slackcli cannot read", async (t) => {
     harness.tool("watch_slack").execute("1", { target: CHANNEL, thread_ts: THREAD }, undefined, undefined, harness.ctx),
     /thread_not_found/,
   );
+});
+
+test("a delivered notification folds to its title like PR Watch, and expands to the full payload", async (t) => {
+  initTheme("dark");
+  const harness = createHarness();
+  t.after(() => harness.restore());
+  await watchThread(harness, { note: "deploys" });
+  harness.replies.push({ ts: "1793225666.545569", user: "USPARKY", text: "Deploy finished." });
+  await harness.tick();
+  const [{ message, content }] = harness.sent;
+  const renderer = harness.messageRenderers.get(message.customType);
+  assert.ok(renderer, "the delivered custom type has a renderer, so Pi does not print the payload in full");
+
+  // Live and saved notifications render the same way: Pi rebuilds saved ones from the entry.
+  for (const saved of [message, { ...message, content: [{ type: "text", text: content }] }]) {
+    const entry = { role: "custom" as const, timestamp: 0, ...saved };
+    const original = structuredClone(entry);
+    const component: CustomMessageComponent = new CustomMessageComponent(entry, renderer);
+    const plain = (): string[] => component.render(80).map(stripTerminalSequences).map((line) => line.trimEnd());
+    assert.deepEqual(plain(), ["", " \u25b8 slack-watch-notification"]);
+    component.setExpanded(true);
+    const expanded = plain().join("\n");
+    assert.match(expanded, /\u25be slack-watch-notification/);
+    assert.match(expanded, /<slack-watch-harness-notification>/);
+    assert.match(expanded, /Deploy finished\./);
+    assert.match(expanded, /Watching grants no authority to post here/);
+    assert.deepEqual(entry, original, "rendering leaves the model's payload intact");
+  }
+
+  // Compact Tools folds it into the activity group, and a title click opens it.
+  const notice = new CustomMessageComponent({ role: "custom", timestamp: 0, ...message }, renderer);
+  const chat = new Container();
+  chat.children = [new Text("Earlier transcript", 0, 0), notice];
+  const { view } = installActivityView(chat, () => {}, (text) => text, () => false);
+  const render = () => chat.render(80).map(stripTerminalSequences);
+  assert.match(render().join("\n"), /\+ 1 message/);
+  assert.doesNotMatch(render().join("\n"), /Deploy finished|slack-watch-notification/);
+  view.toggleLatestGroup();
+  assert.match(render().join("\n"), /\u25b8 slack-watch-notification/);
+  assert.doesNotMatch(render().join("\n"), /Deploy finished/);
+  const output = render();
+  const y = output.findIndex((line) => line.includes("slack-watch-notification"));
+  const click = { type: "click", button: "left", x: 5, y, screenX: 5, screenY: y, width: 80, height: output.length } as TuiMouseEvent;
+  assert.equal(chat.handleMouse(click)?.handled, true);
+  assert.match(render().join("\n"), /\u25be slack-watch-notification[\s\S]*Deploy finished\./);
 });
