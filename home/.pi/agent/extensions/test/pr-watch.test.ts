@@ -6340,10 +6340,9 @@ test("ask_user and withdraw_question are declared to orchestrators and ordinary 
       question: { type: "string", minLength: 1, maxLength: 300, description: "The question, in one line" },
     });
     // When to ask is in the description, so it holds in every session.
-    assert.match(ask.description, /^Put a question to the user that only they can decide, while you are partway through work they handed off and the decision blocks part of that work\. /);
-    assert.match(ask.description, / Ask in chat instead while the user is talking with you: planning, brainstorming, grilling, the opening exchange of a session, or anything that answers or follows up on their last message\. Before you have started the work, you are still planning with them\. /);
-    assert.match(ask.description, / After asking, keep doing whatever the question doesn't block; if it blocks everything, end the turn with one short line saying you asked, without repeating the question in chat\. /);
-    assert.match(ask.description, /so your replies leave it out\.$/);
+    assert.match(ask.description, /^Ask the user for a decision only they can make\. Use it when you need one partway through work, and for any question you asked in chat that they didn't answer\. Never remind them in chat\.\n/);
+    assert.match(ask.description, /\nAsk in chat only while you're planning or talking something through with them, and only once\.\n/);
+    assert.match(ask.description, / keep doing whatever isn't blocked and leave the question out of your replies\. If everything is blocked, end the turn with one short line saying you asked\.$/);
     assert.doesNotMatch(ask.description, /orchestrat|worker|the map/);
     const withdraw = ordinary.tools.get("withdraw_question")!;
     assert.deepEqual(withdraw.parameters.required, ["id", "reason"]);
