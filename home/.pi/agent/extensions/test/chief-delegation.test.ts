@@ -1049,6 +1049,205 @@ test("every stop of an assigned session is reported, whoever started the run, an
   }
 });
 
+test("a reply that ends a turn reaches the Chief though a queued message carries the run on, and a background command's exit starts a run like any other", async () => {
+  const root = machineRoot("carried-on");
+  const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "carried-peer" })]);
+  const chief = chiefSession("chief-carried", root, { roster });
+  const peer = peerSession("carried-peer", root);
+  const reports = () => chief.sent.flatMap((item) => (item.message.content as string).split(/(?=<session-message>)/)).filter((text) => /Report: automatic/.test(text));
+  const settle = async (aborted = false) => {
+    await peer.emit("agent_settled", { aborted });
+    await chief.tick();
+  };
+  const reply = (id: string, text: string, message: Record<string, unknown> = {}) =>
+    peer.branch.push({ type: "message", id, message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", ...message } });
+  const yields = (id: string) =>
+    peer.branch.push({ type: "message", id, message: { role: "assistant", content: [{ type: "toolCall", id: `call-${id}`, name: "yield_turn", arguments: {} }], stopReason: "toolUse" } });
+  const review = (id: string) => peer.branch.push({ type: "custom_message", id, customType: "code-review-result", content: "No findings.", display: true });
+  try {
+    await chief.start();
+    await chief.call(ASSIGN_TOOL, { session: "carried-peer", title: "Mail fix", task: "Fix the synthetic mail." });
+    await chief.tick();
+    await peer.start();
+    await peer.tick();
+    await chief.tick();
+
+    // The reply, then a review result queued behind it, then a silent end.
+    await peer.emit("agent_start");
+    reply("r1", "Written; waiting on the review.");
+    review("v1");
+    yields("y1");
+    await settle();
+    assert.equal(reports().length, 1);
+    assert.match(reports()[0]!, /Written; waiting on the review\./);
+
+    // Two replies in one run, the second after Pi started its loop again.
+    await peer.emit("agent_start");
+    reply("r2", "First half done.");
+    review("v2");
+    await peer.emit("agent_start");
+    reply("r3", "Second half done.");
+    await settle();
+    assert.equal(reports().length, 3);
+    assert.match(reports()[1]!, /First half done\./);
+    assert.match(reports()[2]!, /Second half done\./);
+
+    // An interruption or a failure after a reply leaves the reply standing.
+    await peer.emit("agent_start");
+    reply("r4", "Third part done.");
+    review("v3");
+    reply("r5", "Partial th", { stopReason: "aborted" });
+    await settle(true);
+    assert.equal(reports().length, 4);
+    assert.match(reports()[3]!, /Third part done\./);
+    await peer.emit("agent_start");
+    reply("r6", "Fourth part done.");
+    review("v4");
+    reply("r7", "", { stopReason: "error", errorMessage: "provider returned 529" });
+    await settle();
+    assert.equal(reports().length, 6);
+    assert.match(reports()[4]!, /Fourth part done\./);
+    assert.match(reports()[5]!, /provider returned 529/);
+
+    // hc types a finished command into the session with the user role.
+    await peer.emit("agent_start");
+    peer.branch.push({ type: "message", id: "hc", message: { role: "user", content: [{ type: "text", text: "<hc>t9 refresh exited (exit 0).</hc>" }] } });
+    reply("r8", "Merged and live.");
+    await settle();
+    await settle();
+    assert.equal(reports().length, 7, "settling twice reports once");
+    assert.match(reports()[6]!, /Merged and live\./);
+
+    // The handoff covers the turn that sent it, not one the run went on to.
+    await peer.emit("agent_start");
+    await peer.call(DIRECTION_TOOL, { user_directs: true });
+    reply("r9", "Yours now.");
+    await settle();
+    await peer.emit("agent_start");
+    await peer.call(DIRECTION_TOOL, { user_directs: false, handoff: "The user chose the short form." });
+    reply("r10", "Handed back.");
+    review("v5");
+    reply("r11", "Finished the short form.");
+    await settle();
+    assert.equal(reports().length, 8);
+    assert.match(reports()[7]!, /Finished the short form\./);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-carried", undefined);
+    setPrWatchHolds("carried-peer", undefined);
+  }
+});
+
+test("each turn of a run goes by its own assignment, direction and end, not by what the run went on to", async () => {
+  const root = machineRoot("own-turn");
+  const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "turn-peer" })]);
+  const chief = chiefSession("chief-turn", root, { roster });
+  const peer = peerSession("turn-peer", root);
+  const mail = () => chief.sent.map((item) => item.message.content as string).join("\n");
+  const reports = () => mail().match(/Report: automatic/g)?.length ?? 0;
+  let ids = 0;
+  const says = (content: any[], message: Record<string, unknown> = {}) => {
+    const id = `t${++ids}`;
+    peer.branch.push({ type: "message", id, message: { role: "assistant", content, stopReason: "stop", ...message } });
+    return id;
+  };
+  const reply = (text: string, message: Record<string, unknown> = {}) => says([{ type: "text", text }], message);
+  const typed = (text: string) => peer.branch.push({ type: "message", id: `t${++ids}`, message: { role: "user", content: [{ type: "text", text }] } });
+  const settle = async () => {
+    await peer.emit("agent_settled", { aborted: false });
+    await chief.tick();
+  };
+  try {
+    await chief.start();
+    await peer.start();
+
+    // The user's own conversation, before the assignment's mail joins the run,
+    // and interrupted while that mail is still queued in Pi.
+    await peer.emit("agent_start");
+    typed("what's my locker code?");
+    reply("Your synthetic locker code is 0000.");
+    await chief.call(ASSIGN_TOOL, { session: "turn-peer", title: "First", task: "Do the first synthetic thing." });
+    await chief.tick();
+    await peer.tick();
+    const queued = peer.branch.splice(peer.branch.findIndex((entry) => entry.type === "custom_message"));
+    assert.equal(queued.length, 1);
+    reply("And your synthetic gate co", { stopReason: "aborted" });
+    // Pi adds mail sent while it settles only once every handler is done.
+    const push = peer.branch.push;
+    peer.branch.push = (...entries: any[]) => (queued.push(...entries), peer.branch.length);
+    await peer.emit("agent_settled", { aborted: true });
+    peer.branch.push = push;
+    await chief.tick();
+    assert.equal(reports(), 0);
+    assert.equal((await readAssignment(root, "a1"))?.status, "dispatched");
+
+    await peer.emit("agent_start");
+    reply("Your synthetic locker code is still 0000.");
+    peer.branch.push(queued[0]);
+    says([{ type: "toolCall", id: "y1", name: "yield_turn", arguments: {} }], { stopReason: "toolUse" });
+    await settle();
+    assert.equal(reports(), 0);
+    assert.doesNotMatch(mail(), /locker/);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
+
+    // A result, then the user takes the assignment over in the same run.
+    await peer.emit("agent_start");
+    reply("First result.");
+    typed("let me go hands-on");
+    await peer.call(DIRECTION_TOOL, { user_directs: true, assignment: "a1" });
+    reply("It's yours.");
+    await settle();
+    assert.equal(reports(), 1);
+    assert.match(mail(), /First result\./);
+    assert.doesNotMatch(mail(), /It's yours\./);
+
+    // A second assignment's result, then the first one's hand-back.
+    await chief.call(ASSIGN_TOOL, { session: "turn-peer", title: "Second", task: "Do the second synthetic thing." });
+    await chief.tick();
+    await peer.tick();
+    await chief.tick();
+    await peer.emit("agent_start");
+    reply("Second result.");
+    typed("report to the chief again");
+    await peer.call(DIRECTION_TOOL, { user_directs: false, assignment: "a1", handoff: "Synthetic handoff." });
+    reply("Handed back.");
+    await settle();
+    assert.equal(reports(), 2);
+    assert.match(mail(), /Second result\./);
+    assert.match(mail(), /Synthetic handoff\./);
+    assert.doesNotMatch(mail(), /Handed back\./);
+
+    // A reply cut off at the output limit, which Pi leaves out and tries again.
+    await peer.emit("agent_start");
+    const cut = reply("The full answ", { stopReason: "length" });
+    peer.branch.push({ type: "context_edit", id: "edit", targetId: cut, replacement: null });
+    await peer.emit("agent_start");
+    reply("The full answer.");
+    await settle();
+    assert.equal(reports(), 3);
+    assert.doesNotMatch(mail(), /The full answ\n/);
+    assert.match(mail(), /The full answer\./);
+
+    // A yield beside another tool doesn't end the turn.
+    await peer.emit("agent_start");
+    says([
+      { type: "toolCall", id: "ask", name: "ask_user", arguments: { context: "Synthetic.", question: "Which venue?" } },
+      { type: "toolCall", id: "y2", name: "yield_turn", arguments: {} },
+    ], { stopReason: "toolUse" });
+    peer.branch.push({ type: "message", id: "asked", message: { role: "toolResult", toolCallId: "ask", toolName: "ask_user", content: [{ type: "text", text: "Asked q1." }], details: { id: "q1" }, isError: false } });
+    says([{ type: "toolCall", id: "y3", name: "yield_turn", arguments: {} }], { stopReason: "toolUse" });
+    await settle();
+    assert.equal(reports(), 4);
+    assert.match(mail(), /- q1: Which venue\?/);
+  } finally {
+    await chief.shutdown();
+    await peer.shutdown();
+    setChiefRole("chief-turn", undefined);
+    setPrWatchHolds("turn-peer", undefined);
+  }
+});
+
 test("a run that ends after asking for help stays waiting on the answer, and a late receipt leaves a result standing", async () => {
   const root = machineRoot("help-settle");
   const owner = { key: `${HERE}/form-peer`, machineId: HERE, sessionId: "form-peer", local: true };

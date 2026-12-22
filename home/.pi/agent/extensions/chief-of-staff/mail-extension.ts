@@ -524,17 +524,21 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   let peerAssignments: AssignmentBrief[] = [];
   // Who directs each of them, as this session's own record has it (D5).
   let peerDirections: Record<string, AssignmentDirection> = {};
-  // The run that handed an assignment back sent its handoff; its reply is
+  // Changes of direction since the current run started: where the branch
+  // stood, and the direction before. A run is reported once it settles, and
+  // each of its turns goes by who directed its assignment when it ended.
+  // `handoff`: this session sent the handoff there, so the turn that did is
   // not reported as well.
-  let handedBackThisRun = false;
+  let directionChanges: Array<{ id: string; at: number; before?: AssignmentDirection; handoff?: true }> = [];
   const handsOnLabel = handsOnLabelPublisher();
   let labelTerminal: string | undefined;
   // Set once this process has labelled the terminal, so it also clears it.
   let labelled = false;
   // Whether this session was last seen as an orchestrator (noteRole).
   let wasOrchestrator = false;
-  // Where the branch stood when the current run started: a report is about
-  // what the run wrote after it.
+  // Where the branch stood when the current run started, and not when Pi
+  // carried it on after a retry or a queued message: a report is about what
+  // the run wrote after it.
   let runStart = 0;
   // The Chief's liveness check: when it last ran, and the owners it found
   // missing once (a second miss in a row stops the assignment).
@@ -660,6 +664,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     for (const item of peerAssignments) {
       const fromChief = item.direction;
       if (!fromChief || !newer(fromChief, local[item.id])) continue;
+      directionChanges.push({ id: item.id, at: ctx.sessionManager.getBranch().length, before: local[item.id] });
       local[item.id] = { ...fromChief };
       changed = true;
       if (fromChief.by === "chief-of-staff" && heldByUser(fromChief)) {
@@ -749,19 +754,35 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       : content.map((block) => (block.type === "text" ? block.text ?? "" : "")).join("\n");
   }
 
-  // The assignment the session is working on now: the one the latest
-  // message from the Chief names, else the newest it owns.
-  function currentAssignment(ctx: ExtensionContext): AssignmentBrief | undefined {
-    if (peerAssignments.length === 0) return undefined;
+  // The open assignment named by the latest message from the Chief in the
+  // branch up to `end`.
+  function namedAssignment(ctx: ExtensionContext, end = Infinity): AssignmentBrief | undefined {
     const branch = ctx.sessionManager.getBranch();
-    for (let index = branch.length - 1; index >= 0; index -= 1) {
+    for (let index = Math.min(end, branch.length - 1); index >= 0; index -= 1) {
       const entry = branch[index]!;
       if (entry.type !== "custom_message" || entry.customType !== MAIL_MESSAGE_TYPE) continue;
       const ids = [...entryText(entry.content).matchAll(ASSIGNMENT_LINE)].map((match) => match[1]!).reverse();
       const found = ids.map((id) => peerAssignments.find((item) => item.id === id)).find(Boolean);
       if (found) return found;
     }
-    return peerAssignments.at(-1);
+    return undefined;
+  }
+
+  // The assignment the session is working on now: the one the latest
+  // message from the Chief names, else the newest it owns.
+  function currentAssignment(ctx: ExtensionContext): AssignmentBrief | undefined {
+    return namedAssignment(ctx) ?? peerAssignments.at(-1);
+  }
+
+  // The assignment the turn that ended there worked on: none when the
+  // Chief's mail about its work came after it, or is still on its way.
+  async function turnAssignment(ctx: ExtensionContext, end: number): Promise<AssignmentBrief | undefined> {
+    const named = namedAssignment(ctx, end);
+    if (named || namedAssignment(ctx)) return named;
+    const newest = peerAssignments.at(-1);
+    if (!newest || !sessionId || !peerLink) return undefined;
+    const pending = await pendingFromChief(rootOf(), sessionId, peerLink.linkId);
+    return pending.some((envelope) => envelope.assignment === newest.id) ? undefined : newest;
   }
 
   // The IDs delivered for good: in the branch, with the session file on
@@ -1748,11 +1769,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return lines.join("\n");
   }
 
-  // The questions a run put to the user with ask_user and got an id for, as
+  // The questions a turn put to the user with ask_user and got an id for, as
   // "- q3: the question", in the order asked.
-  function askedInRun(runEntries: any[]): string[] {
+  function askedInTurn(entries: any[]): string[] {
     const questions = new Map<string, string>();
-    for (const entry of runEntries) {
+    for (const entry of entries) {
       const content = entry?.type === "message" && entry.message?.role === "assistant" ? entry.message.content : undefined;
       if (!Array.isArray(content)) continue;
       for (const block of content) {
@@ -1760,7 +1781,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       }
     }
     const asked: string[] = [];
-    for (const entry of runEntries) {
+    for (const entry of entries) {
       const result = entry?.type === "message" ? entry.message : undefined;
       if (result?.role !== "toolResult" || result.toolName !== "ask_user" || result.isError) continue;
       const id = typeof result.details?.id === "string" ? result.details.id : undefined;
@@ -1770,43 +1791,71 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   }
 
   // A linked session reports, without its model, like a worker to its
-  // orchestrator: the reply each run ended with (for an assignment that
-  // asks for that), and a run that ended in an error, once per run and once
+  // orchestrator: the reply each turn ended with (for an assignment that
+  // asks for that), and a run that ended in an error, once per turn and once
   // per run of failures. Whoever started the run, a stop is a stop; a run
   // while the user directs the assignment is theirs and is not sent.
+  //
+  // A run can hold several turns the model ended: a message queued while it
+  // replied, such as a finished code review, carries the run on past the
+  // reply. Each one is reported as if the run had ended there.
   async function reportRun(ctx: ExtensionContext, aborted: boolean): Promise<void> {
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink || peerAssignments.length === 0) return;
-    // The user interrupting, and a quota pause that resumes on its own, are
-    // not results.
-    if (aborted || pendingQuotaWait(ctx)) return;
     const branch = ctx.sessionManager.getBranch();
-    const runEntries = branch.slice(Math.min(runStart, branch.length));
-    let entry: any;
-    for (let index = runEntries.length - 1; index >= 0; index -= 1) {
-      const candidate: any = runEntries[index];
-      if (candidate?.type === "message" && candidate.message?.role === "assistant") {
-        entry = candidate;
-        break;
-      }
+    // Where each turn ended: after a reply or yield_turn, and at the last
+    // thing the run wrote, however it ended.
+    const ends: number[] = [];
+    let last: number | undefined;
+    // A reply Pi cut off and tried again is left out of the model's context.
+    const omitted = new Set(branch.flatMap((entry) => (entry.type === "context_edit" && entry.replacement === null ? [entry.targetId] : [])));
+    for (let index = Math.min(runStart, branch.length); index < branch.length; index += 1) {
+      const entry = branch[index]!;
+      if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+      last = index;
+      if (endsTurn(entry.message) && !omitted.has(entry.id)) ends.push(index);
     }
-    if (!entry) return;
+    if (last === undefined) return;
+    if (ends.at(-1) !== last) ends.push(last);
+    // The user interrupting, and a quota pause that resumes on its own, are
+    // not results; the turns that ended before them are.
+    if (aborted || pendingQuotaWait(ctx)) ends.pop();
+    let start = Math.min(runStart, branch.length);
+    for (const end of ends) {
+      // The turn that sent a handoff has told the Chief already.
+      if (!directionChanges.some((change) => change.handoff && change.at >= start && change.at <= end)) await reportTurn(ctx, start, end);
+      start = end + 1;
+    }
+  }
+
+  // Whether the model ended its turn with this message: a reply that calls no
+  // tool, or yield_turn alone, since Pi goes on after a yield beside another
+  // tool. An error or an interruption ends nothing by itself.
+  function endsTurn(reply: { content: any; stopReason?: string }): boolean {
+    if (reply.stopReason === "error" || reply.stopReason === "aborted") return false;
+    return !Array.isArray(reply.content) || reply.content.every((block: any) => block?.type !== "toolCall" || block.name === YIELD_TOOL);
+  }
+
+  // Who directed an assignment when the turn that ended there did.
+  function directionAt(id: string, end: number): AssignmentDirection | undefined {
+    const change = directionChanges.find((item) => item.id === id && item.at > end);
+    return change ? change.before : peerDirections[id];
+  }
+
+  // Reports the turn in the branch from `start` to `end`, an assistant message.
+  async function reportTurn(ctx: ExtensionContext, start: number, end: number): Promise<void> {
+    if (!sessionId) return;
+    const branch = ctx.sessionManager.getBranch();
+    const entry: any = branch[end];
     const root = rootOf();
     const failed = entry.message.stopReason === "error";
-    // A run that worked ends a run of failures, so the next one is reported.
+    // A turn that worked ends a run of failures, so the next one is reported.
     if (!failed) await clearFailures(root, sessionId);
-    // A run ended with yield_turn had nothing for anyone: whatever it wrote
+    // A turn ended with yield_turn had nothing for anyone: whatever it wrote
     // on the way is narration, and the Chief gets none of it. A question it
     // put to the user still reaches the Chief, which hears of questions asked
     // on other machines only this way.
-    const asked = !failed && callsYield(entry.message) ? askedInRun(runEntries) : undefined;
-    if (asked?.length === 0) {
-      handedBackThisRun = false;
-      return;
-    }
-    // The run that handed an assignment back sent its handoff instead.
-    const handedBack = handedBackThisRun;
-    handedBackThisRun = false;
-    if (handedBack) return;
+    const asked = !failed && callsYield(entry.message) ? askedInTurn(branch.slice(start, end + 1)) : undefined;
+    if (asked?.length === 0) return;
     const visible = Array.isArray(entry.message.content)
       ? entry.message.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("\n").trim()
       : "";
@@ -1816,18 +1865,19 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         ? `It asked the user with ask_user and ended its run silently; the answer comes back to it:\n${asked.join("\n")}`
         : visible;
     if (!text) return;
-    const current = currentAssignment(ctx);
-    // Handed back in the Chief's conversation, a run about that assignment
+    const current = await turnAssignment(ctx, end);
+    const direction = current && directionAt(current.id, end);
+    // Handed back in the Chief's conversation, a turn about that assignment
     // that ends without sending the handoff sends its reply as the handoff.
-    // A run about another assignment reports as usual.
-    const owing = current && peerDirections[current.id]?.handoffOwed ? current : undefined;
+    // A turn about another assignment reports as usual.
+    const owing = direction?.handoffOwed ? current : undefined;
     if (owing && !failed && !asked && visible) {
       if (await claimReport(root, sessionId, entry.id)) await handBack(owing, visible);
       return;
     }
     // While the user directs it, its runs are their conversation. An
     // orchestrator writes to the Chief only on purpose.
-    if (!current || userHolds(current.id) || !reportsNow(current)) return;
+    if (!current || heldByUser(direction) || !reportsNow(current)) return;
     if (!(await claimReport(root, sessionId, entry.id))) return;
     // One report for a run of failures, such as a provider retrying.
     if (failed && !(await claimFailure(root, sessionId, current.id))) return;
@@ -2081,12 +2131,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         local[item.id] = { director: "user", since, by: "session", handsOnSince: since };
         await writeDirections(directory, local);
         peerDirections = local;
+        directionChanges.push({ id: item.id, at: ctx.sessionManager.getBranch().length, before: current });
         return `The user directs ${item.id} now. The Chief's messages about it wait and your runs on it are not reported; your other assignments go on as before. When the user hands it back, call ${DIRECTION_TOOL} with user_directs false and your handoff.`;
       }
       if (!heldByUser(current)) throw new Error(`The user is not directing ${item.id}; the Chief of Staff does. Nothing to hand back.`);
       if (!params.handoff?.trim()) throw new Error("Handing back needs the handoff: what changed while the user directed it, what they decided, where it stands and what comes next");
       const id = await handBack(item, params.handoff);
-      handedBackThisRun = true;
+      directionChanges.push({ id: item.id, at: ctx.sessionManager.getBranch().length, before: current, handoff: true });
       return `Handed ${item.id} back to the Chief of Staff with handoff ${id}. Its messages about it reach you again.`;
     });
     publishHandsOnLabel();
@@ -2137,7 +2188,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     side = undefined;
     peerLink = undefined;
     peerDirections = {};
-    handedBackThisRun = false;
+    directionChanges = [];
     labelled = false;
     handsOnLabel.reset();
     labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
@@ -2185,8 +2236,11 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    if (!agentRunning) {
+      runStart = ctx.sessionManager.getBranch().length;
+      directionChanges = [];
+    }
     agentRunning = true;
-    runStart = ctx.sessionManager.getBranch().length;
     void tick();
   });
 
