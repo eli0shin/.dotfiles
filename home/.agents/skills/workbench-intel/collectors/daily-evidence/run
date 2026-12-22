@@ -871,12 +871,11 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
                 base = PERMALINK_BASE.match(link)
                 if base:
                     run.ledger.setdefault("slack_urls", {})[workspace["id"]] = base.group(1)
-                # The thread he wrote in is read whole, below. In a DM or a watched channel the
-                # searches bring its later replies, so it is read once, for what came before.
-                covered = bool(channel.get("is_im") or channel.get("is_mpim") or channel.get("name") in watched)
-                if mine and (root != ts or not covered):
+                # The thread he wrote in is read whole, below.
+                direct = bool(channel.get("is_im") or channel.get("is_mpim"))
+                if mine and (root != ts or not (direct or channel.get("name") in watched)):
                     known = threads.setdefault(f"{channel['id']}:{root}", {"where": where})
-                    known.update(mine=max(ts, known.get("mine") or ts, key=float), once=covered)
+                    known.update(mine=max(ts, known.get("mine") or ts, key=float), direct=direct, name=channel.get("name"))
             if page >= int(found.get("pages") or 1):
                 return run.now
         notes.append(f"{what}: more than {MAX_SEARCH_PAGES} pages of messages; those after {eastern(last)} are read next run")
@@ -896,7 +895,11 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
     # least recently read first.
     for key in [k for k, t in threads.items() if parse(t.get("mine")) < run.now - timedelta(days=MESSAGE_DAYS)]:
         del threads[key]
-    owed = sorted(((k, t) for k, t in threads.items() if not (t.get("once") and t.get("read"))), key=lambda kv: kv[1].get("read") or "")
+    # In a DM or a channel he watches now, the searches bring a thread's later replies, so it is
+    # read once after each message of his, for what came before. Anywhere else it is read every run.
+    covered = lambda t: t.get("direct") or t.get("name") in watched
+    owed = sorted(((k, t) for k, t in threads.items() if not covered(t) or not t.get("read") or parse(t["read"]) < parse(t["mine"])),
+                  key=lambda kv: kv[1].get("read") or "")
     due = owed[:MAX_THREAD_READS]
     if len(due) < len(owed):
         notes.append(f"read {len(due)} of the {len(owed)} threads Eli wrote in that were due; the rest are read next run")

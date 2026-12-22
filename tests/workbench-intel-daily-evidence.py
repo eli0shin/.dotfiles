@@ -580,6 +580,14 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T17:30:00Z")
         self.assertEqual(len([c for c in self.calls() if "--thread-ts=1796000000.000100" in c]), 1)
         self.assertGreater(len([c for c in self.calls() if "--thread-ts=1797603000.000100" in c]), 3)  # one outside is read every run
+        # Once he stops watching the channel, nothing else brings that thread's replies: it is read every run again.
+        self.follow({"slack_channels": {"T0EXAMPLE": []}})
+        self.refresh("2026-12-18T18:00:00Z")
+        self.refresh("2026-12-18T18:30:00Z")
+        self.assertEqual(len([c for c in self.calls() if "--thread-ts=1796000000.000100" in c]), 3)
+        self.follow({"slack_channels": {"T0EXAMPLE": ["gears", "Not A Name"], "nowhere": []}})
+        self.refresh("2026-12-18T19:00:00Z")
+        self.assertEqual(len([c for c in self.calls() if "--thread-ts=1796000000.000100" in c]), 3)
         unread = self.section("follow.json entries I couldn't read")
         self.assertIn("slack_channels `T0EXAMPLE`: `Not A Name` isn't a channel name", unread)
         self.assertIn("slack_channels `nowhere`", unread)
