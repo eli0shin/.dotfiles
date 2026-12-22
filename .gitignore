@@ -69,7 +69,6 @@ home/.pi/agent/git/
 
 # Claude state (keep config, exclude state)
 home/.claude/plugins/
-home/.claude/skills/synced/
 home/.claude/projects/
 home/.claude/todos/
 home/.claude/plans/
