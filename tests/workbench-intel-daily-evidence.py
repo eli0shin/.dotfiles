@@ -40,11 +40,7 @@ def opt(name):
     return args[args.index(name) + 1] if name in args else None
 out = None
 if tool == "gh":
-    if args[:2] == ["search", "prs"] and opt("--author") != "@me":  # someone Eli covers for
-        out = fx.get("covering_prs", {}).get(opt("--author"), [])
-        if out == "FAIL":  # a login GitHub can't search
-            print("Invalid search query. The listed users cannot be searched", file=sys.stderr); sys.exit(1)
-    elif args[:2] == ["search", "prs"]:
+    if args[:2] == ["search", "prs"]:
         out = fx["merged"] if "--merged-at" in args else fx["open"]
     elif args[:2] == ["pr", "view"]:
         out = fx["views"].get(args[2])
@@ -66,6 +62,10 @@ elif tool == "slackcli":
             sys.stdout.write(raw["stdout"]); sys.stderr.write(raw["stderr"]); sys.exit(raw["code"])
         if args[2].startswith("from:"):  # what Eli wrote himself
             out = {"matches": fx.get("said", []), "page": 1, "pages": fx.get("said_pages", 1)}
+        elif args[2].startswith("is:dm"):  # every DM and group DM
+            out = {"matches": fx.get("dms", []), "page": 1, "pages": 1}
+        elif args[2].startswith("in:#"):  # a channel he watches
+            out = {"matches": fx.get("in", {}).get(args[2].split()[0][4:], []), "page": 1, "pages": 1}
         else:
             out = {"matches": fx.get("workspace_mentions", {}).get(workspace, fx["mentions"]), "page": 1, "pages": 1}
     elif args[:2] == ["users", "info"]:
@@ -90,10 +90,6 @@ elif tool == "apple":
 elif tool == "acli":
     if args[:3] == ["jira", "auth", "status"]:
         sys.stdout.write(fx.get("jira_status", "✓ Authenticated\n  Site: example.atlassian.net\n  Authentication Type: oauth\n")); sys.exit(0)
-    elif args[:3] == ["jira", "workitem", "search"]:
-        out = fx.get("jira_search", {}).get(opt("--jql"), [])
-        if out == "FAIL":  # JQL Jira refuses
-            print("✗ Error: failed to parse JQL query", file=sys.stderr); sys.exit(1)
     elif args[:3] == ["jira", "workitem", "view"]:
         out = fx.get("jira_view", {}).get(args[3])
         if out is None or out == "FAIL":  # a story that isn't there, or a read that failed
@@ -163,7 +159,7 @@ TICKETS = {
 READS = [
     ("gh", "search", "prs"), ("gh", "pr", "view"), ("gh", "api"),
     ("slackcli", "auth", "list"), ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
-    ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "search"), ("acli", "jira", "workitem", "view"),
+    ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "view"),
     ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
 ]
 
@@ -269,7 +265,7 @@ class DailyEvidenceTests(Harness):
         self.assertIn("**ship gears**", self.section("Waiting on others"))
         self.assertIn("example-org/gears#7 open", self.section("Waiting on others"))
         self.assertIn("one line per correction", (self.workbench / NAME / "corrections.md").read_text())
-        self.assertEqual(json.loads((self.workbench / NAME / "follow.json").read_text()), {"slack_channels": {}, "jira": {}, "covering": []})
+        self.assertEqual(json.loads((self.workbench / NAME / "follow.json").read_text()), {"slack_channels": {}})
         self.assertFalse([c for c in self.calls() if c[0] == "acli"])  # Jira is read only where its setting is on
         self.assertNotIn("jira", digest)
 
@@ -424,8 +420,8 @@ class DailyEvidenceTests(Harness):
         self.assertIn("slack (Example) ok, slack (Other Place) ok, mail ok", self.digest())
         searches = [c for c in self.calls() if c[1:3] == ["search", "messages"]]
         self.assertEqual([(c[3].split()[0], c[4]) for c in searches],
-                         [("<@U0ELI0001>", "--workspace=T0EXAMPLE"), ("from:<@U0ELI0001>", "--workspace=T0EXAMPLE"),
-                          ("<@U0ELI0002>", "--workspace=T0OTHER01"), ("from:<@U0ELI0002>", "--workspace=T0OTHER01")])
+                         [("<@U0ELI0001>", "--workspace=T0EXAMPLE"), ("is:dm", "--workspace=T0EXAMPLE"), ("from:<@U0ELI0001>", "--workspace=T0EXAMPLE"),
+                          ("<@U0ELI0002>", "--workspace=T0OTHER01"), ("is:dm", "--workspace=T0OTHER01"), ("from:<@U0ELI0002>", "--workspace=T0OTHER01")])
         self.assertIn(["slackcli", "conversations", "read", "C0OTHER01", "--workspace=T0OTHER01", "--thread-ts=1797606300.000100",
                        "--limit=200", "--json"], self.calls())
 
@@ -510,93 +506,91 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.ledger()["sources"][SLACK]["state"], "incomplete")
         self.assertIn("#meetups had more than 200 posts in 30 days; only the newest were read", self.section("Gaps", "2027-01-11"))
 
-    # --- what Eli wrote, what he follows, and whose work he covers -------------
+    # --- what Eli wrote, the channels he watches, and the stories his work names ----
 
-    def test_what_eli_wrote_in_slack_is_evidence_for_a_week(self):
-        said = lambda ts, channel, text, link="": {
-            "ts": ts, "user": "U0ELI0001", "channel": channel, "text": text,
-            "permalink": f"https://example.slack.com/archives/{channel['id']}/p{ts.replace('.', '')}{link}"}
-        self.fixtures["said"] = [
-            said("1797605000.000100", {"id": "C0SYNTH01", "name": "widgets"}, "I'll write up the widget\nrollout by Friday"),
-            said("1797604000.000200", {"id": "C0SYNTH01", "name": "widgets"}, "on it", "?thread_ts=1797603000.000100&cid=C0SYNTH01"),
-            said("1797603500.000300", {"id": "D0SAM0001", "name": "U0SAM0001", "user": "U0SAM0001", "is_im": True}, "I have to send you the budget numbers"),
-            said("1797603400.000400", {"id": "G0GROUP01", "name": "mpdm-eli--sam--jo-1", "is_mpim": True}, "I'm gonna review it tonight"),
-            {**said("1797603300.000500", {"id": "C0SYNTH01", "name": "widgets"}, "not Eli's"), "user": "U0ALEX001"},
-            said("1797000100.000600", {"id": "C0SYNTH01", "name": "widgets"}, "more than a week old"),
+    def test_the_slack_conversations_eli_is_in_are_evidence_for_a_week(self):
+        def message(ts, channel, text, user="U0ELI0001", username="eli", link=""):
+            return {"ts": ts, "user": user, "username": username, "channel": channel, "text": text,
+                    "permalink": f"https://example.slack.com/archives/{channel['id']}/p{ts.replace('.', '')}{link}"}
+        widgets, gears = {"id": "C0SYNTH01", "name": "widgets"}, {"id": "C0GEARS01", "name": "gears"}
+        sam = {"id": "D0SAM0001", "name": "U0SAM0001", "user": "U0SAM0001", "is_im": True}
+        group = {"id": "G0GROUP01", "name": "mpdm-eli--sam--jo-1", "is_mpim": True}
+        in_thread = "?thread_ts=1797603000.000100&cid=C0SYNTH01"
+        promise = message("1797603500.000300", sam, "I have to send you the budget numbers")
+        reply = message("1797604000.000200", widgets, "I'll write up the widget\nrollout by Friday", link=in_thread)
+        self.fixtures["dms"] = [
+            message("1797603600.000350", sam, "thanks, by when?", "U0SAM0001", "sam"), promise,
+            message("1797603400.000400", group, "can someone review tonight?", "U0JO00001", "jo"),
+            message("1797000100.000600", sam, "more than a week old", "U0SAM0001", "sam"),
         ]
+        self.fixtures["said"] = [reply, promise]
+        self.fixtures["threads"]["C0SYNTH01:1797603000.000100"] = [
+            {"ts": "1797603000.000100", "user": "U0ALEX001", "text": "who owns the widget rollout?"},
+            {"ts": "1797604000.000200", "user": "U0ELI0001", "text": "I'll write up the widget\nrollout by Friday"},
+            {"ts": "1797604500.000250", "user": "U0ALEX001", "text": "great, thanks"},
+        ]
+        self.fixtures["in"] = {"gears": [message("1797602000.000700", gears, "gear deploy at noon", "U0JO00001", "jo")],
+                               "widgets": [message("1797601000.000800", widgets, "not watched", "U0JO00001", "jo")]}
         self.fixtures["users"] = {"U0SAM0001": {"id": "U0SAM0001", "name": "sam", "real_name": "Sam Rivera"}}
         self.assertIn("changed", self.refresh("2026-12-18T15:30:00Z").stdout)
-        searches = [c for c in self.calls() if c[1:3] == ["search", "messages"] and c[3].startswith("from:")]
-        self.assertEqual(searches, [["slackcli", "search", "messages", "from:<@U0ELI0001> after:2026-12-10", "--workspace=T0EXAMPLE", "--limit=100",
-                                     "--page=1", "--sort=timestamp", "--sort-dir=desc", "--json"]])
-        wrote = self.item("slack-said:C0SYNTH01:1797605000.000100")
-        self.assertEqual((wrote["kind"], wrote["state"], wrote["title"], wrote["expires"], wrote["facts"]["text"]),
-                         ("said", "observed", "Eli in #widgets (Example)", "2026-12-25T14:43:20Z", "I'll write up the widget rollout by Friday"))
-        self.assertEqual(self.item("slack-said:C0SYNTH01:1797604000.000200")["facts"]["root"], "1797603000.000100")
-        self.assertEqual(self.item("slack-said:D0SAM0001:1797603500.000300")["title"], "Eli in a DM with Sam Rivera (Example)")
-        self.assertEqual(self.item("slack-said:G0GROUP01:1797603400.000400")["facts"]["where"], "a group DM")
-        self.assertIsNone(self.item("slack-said:C0SYNTH01:1797603300.000500"))
-        self.assertIsNone(self.item("slack-said:C0SYNTH01:1797000100.000600"))
-        section = self.section("What Eli wrote in Slack")
-        self.assertIn('- Dec 18 9:43 AM, #widgets (https://example.slack.com/archives/C0SYNTH01/p1797605000000100): "I\'ll write up the widget rollout by Friday"', section)
-        self.assertLess(section.index("a group DM"), section.index("a DM with Sam Rivera"))  # in the order he wrote them
-        self.assertNotIn("slack-said", self.section("Changes today"))  # listed once, in their own section
-        self.assertNotIn("I'll write up", self.section("Mentions and mail with no reply from Eli seen"))
+
+        # Nothing is watched until Eli names it: DMs, his own messages and their threads only.
+        searches = [c[3] for c in self.calls() if c[1:3] == ["search", "messages"]]
+        self.assertEqual(searches, ["<@U0ELI0001> after:2026-12-10", "is:dm after:2026-12-10", "from:<@U0ELI0001> after:2026-12-10"])
+        asked = self.item("slack-msg:D0SAM0001:1797603600.000350")
+        self.assertEqual((asked["kind"], asked["state"], asked["title"], asked["expires"], asked["facts"]["text"]),
+                         ("message", "observed", "sam in a DM with Sam Rivera (Example)", "2026-12-25T14:20:00Z", "thanks, by when?"))
+        self.assertEqual(self.item("slack-msg:D0SAM0001:1797603500.000300")["facts"]["from"], "Eli")
+        self.assertEqual(self.item("slack-msg:G0GROUP01:1797603400.000400")["facts"]["where"], "a group DM (eli, sam, jo)")
+        self.assertIsNone(self.item("slack-msg:D0SAM0001:1797000100.000600"))
+        self.assertIsNone(self.item("slack-msg:C0GEARS01:1797602000.000700"))
+        # The thread he wrote in is read whole: what he answered, and what came after.
+        self.assertIn(["slackcli", "conversations", "read", "C0SYNTH01", "--workspace=T0EXAMPLE", "--thread-ts=1797603000.000100", "--limit=200", "--json"], self.calls())
+        after = self.item("slack-msg:C0SYNTH01:1797604500.000250")
+        self.assertEqual((after["facts"]["from"], after["facts"]["root"], after["url"]),
+                         ("U0ALEX001", "1797603000.000100", "https://example.slack.com/archives/C0SYNTH01/p1797604500000250?thread_ts=1797603000.000100&cid=C0SYNTH01"))
+        section = self.section("Slack conversations Eli is in: DMs, threads he wrote in, and the channels he watches")
+        self.assertIn('- **#widgets**\n  - Dec 18 9:10 AM, U0ALEX001 (https://example.slack.com/archives/C0SYNTH01/p1797603000000100?thread_ts=1797603000.000100&cid=C0SYNTH01): '
+                      '"who owns the widget rollout?"\n    - Dec 18 9:26 AM, Eli (', section)
+        self.assertIn('"I\'ll write up the widget rollout by Friday"\n    - Dec 18 9:35 AM, U0ALEX001 (', section)
+        self.assertIn('- **a DM with Sam Rivera**\n  - Dec 18 9:18 AM, Eli (https://example.slack.com/archives/D0SAM0001/p1797603500000300): "I have to send you the budget numbers"\n'
+                      '  - Dec 18 9:20 AM, sam (', section)
+        self.assertNotIn("slack-msg", self.section("Changes today"))  # each is in its conversation, once
 
         # A name is looked up once; the same messages again change nothing.
         self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
         self.assertEqual(len([c for c in self.calls() if c[1:3] == ["users", "info"]]), 1)
 
-        # The next day's file holds that day's messages; a week on, a message leaves the evidence.
-        self.fixtures["said"].insert(0, said("1797690000.000700", {"id": "C0SYNTH01", "name": "widgets"}, "rollout note is up"))
-        self.refresh("2026-12-19T15:30:00Z")
-        self.assertIn("rollout note is up", self.section("What Eli wrote in Slack", "2026-12-19"))
-        self.assertNotIn("by Friday", self.section("What Eli wrote in Slack", "2026-12-19"))
-        self.assertIsNotNone(self.item("slack-said:C0SYNTH01:1797605000.000100"))
-        self.refresh("2026-12-25T15:30:00Z")
-        self.assertIsNone(self.item("slack-said:C0SYNTH01:1797605000.000100"))
-        self.assertIsNotNone(self.item("slack-said:C0SYNTH01:1797690000.000700"))
-
-        self.fixtures["said_pages"] = 9
-        self.refresh("2026-12-25T16:00:00Z")
-        self.assertIn("Eli wrote more than 5 pages of messages in 7 days; only the newest were read", self.section("Gaps", "2026-12-25"))
-
-    def test_posts_in_the_channels_eli_follows_are_evidence_for_a_week(self):
-        self.refresh("2026-12-18T15:00:00Z")  # the first run writes an empty follow.json
-        self.follow({
-            "slack_channels": {"T0EXAMPLE": {"url": "https://example.slack.com", "channels": {"C0DATA001": "data-support"}},
-                               "nowhere": {"channels": {}}},
-            "jira": {"": "project = WID"},
-            "covering": [{"name": "Alex"}],
-        })
-        self.fixtures["channels"] = {"C0DATA001": {"has_more": False, "messages": [
-            {"ts": "1797000100.000200", "user": "U0JO00001", "text": "more than a week old"},
-            {"ts": "1797600000.000300", "user": "U0JO00001", "text": "The widget events table is missing a column", "reply_count": 4},
-            {"ts": "1797601000.000400", "user": "U0SAM0001", "text": "Backfill starts Monday"},
-        ], "users": [{"id": "U0JO00001", "name": "jo", "real_name": "Jo Park"}, {"id": "U0SAM0001", "name": "sam"}]}}
-        self.refresh("2026-12-18T15:30:00Z")
-        post = self.item("slack-channel:C0DATA001:1797600000.000300")
-        self.assertEqual((post["kind"], post["state"], post["title"], post["url"], post["expires"], post["facts"]["replies"]),
-                         ("channel-post", "observed", "Post by Jo Park in #data-support (Example)",
-                          "https://example.slack.com/archives/C0DATA001/p1797600000000300", "2026-12-25T13:20:00Z", 4))
-        self.assertIsNone(self.item("slack-channel:C0DATA001:1797000100.000200"))
-        section = self.section("Posts in the Slack channels Eli follows")
-        self.assertIn('`slack-channel:C0DATA001:1797600000.000300`, Dec 18 8:20 AM, 4 replies: "The widget events table is missing a column"', section)
-        self.assertIn('Dec 18 8:36 AM: "Backfill starts Monday"', section)
-        self.assertNotIn("slack-channel", self.section("Changes today"))
-        self.assertIn(["slackcli", "conversations", "read", "C0DATA001", "--workspace=T0EXAMPLE", "--oldest=1797003000",
-                       "--exclude-replies", "--limit=200", "--json"], self.calls())
-        # An entry that can't be read is named, and the rest of the file still counts.
+        # A channel he chooses to watch is read from then on, and only that one.
+        self.follow({"slack_channels": {"T0EXAMPLE": ["gears", "Not A Name"], "nowhere": []}})
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(self.item("slack-msg:C0GEARS01:1797602000.000700")["title"], "jo in #gears (Example)")
+        self.assertIsNone(self.item("slack-msg:C0SYNTH01:1797601000.000800"))
+        self.assertIn("in:#gears after:2026-12-10", [c[3] for c in self.calls() if c[1:3] == ["search", "messages"]])
         unread = self.section("follow.json entries I couldn't read")
-        for entry in ("slack_channels `nowhere`", "jira ``", "covering `Alex`"):
-            self.assertIn(entry, unread)
+        self.assertIn("slack_channels `T0EXAMPLE`: `Not A Name` isn't a channel name", unread)
+        self.assertIn("slack_channels `nowhere`", unread)
         self.assertEqual(self.git("status", "--porcelain"), "")  # the collector never rewrites the file
 
-        self.follow("{ not json")
-        self.refresh("2026-12-18T16:00:00Z")
-        self.assertIn("the file isn't valid JSON", self.section("follow.json entries I couldn't read"))
+        # The next day's file holds that day's messages; a week on, a message leaves the evidence.
+        self.fixtures["dms"].insert(0, message("1797690000.000900", sam, "numbers sent"))
+        self.refresh("2026-12-19T15:30:00Z")
+        tomorrow = self.section("Slack conversations Eli is in: DMs, threads he wrote in, and the channels he watches", "2026-12-19")
+        self.assertIn("numbers sent", tomorrow)
+        self.assertNotIn("budget numbers", tomorrow)
+        self.refresh("2026-12-25T15:30:00Z")
+        self.assertIsNone(self.item("slack-msg:D0SAM0001:1797603500.000300"))
+        self.assertIsNotNone(self.item("slack-msg:D0SAM0001:1797690000.000900"))
+        # His last message in the thread is a week old: it is no longer read.
+        Path(self.env["CALLS"]).unlink()
+        self.refresh("2026-12-25T16:00:00Z")
+        self.assertFalse([c for c in self.calls() if "--thread-ts=1797603000.000100" in c])
 
-    def test_jira_stories_carry_their_status_and_acceptance_criteria(self):
+        self.fixtures["said_pages"] = 9
+        self.refresh("2026-12-25T16:30:00Z")
+        self.assertIn("Eli's own messages: more than 5 pages of messages since 2026-12-24; only the newest were read", self.section("Gaps", "2026-12-25"))
+
+    def test_the_jira_stories_elis_open_work_names_carry_their_status_and_acceptance_criteria(self):
         text = lambda words, **mark: {"type": "text", "text": words, **({"marks": [{"type": "strong"}]} if mark else {})}
         para = lambda *runs: {"type": "paragraph", "content": list(runs)}
         heading = lambda words: {"type": "heading", "attrs": {"level": 2}, "content": [text(words)]}
@@ -604,17 +598,18 @@ class DailyEvidenceTests(Harness):
         story = lambda key, summary, status, category, description=None, assignee="Eli": {"key": key, "fields": {
             "summary": summary, "status": {"name": status, "statusCategory": {"key": category}},
             "assignee": {"displayName": assignee} if assignee else None, "description": {"type": "doc", "content": description or []}}}
-        mine = 'assignee = currentUser() AND statusCategory = "In Progress"'
         self.settings(jira=True)
         self.fixtures["open"][0]["title"] = "WID-7: Add the widget endpoint (UTF-8 safe)"
-        self.fixtures["jira_search"] = {mine: [story("WID-3", "Store widget events", "In Progress", "indeterminate", [
+        write(self.workbench / ".tickets/todo/003-wid-3-store-widget-events.md", "---\nAssigned-To: Eli\nTags: []\nBlocked-By: []\n---\n\n# WID-3 store widget events\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "an action item")
+        self.fixtures["jira_view"] = {"WID-3": story("WID-3", "Store widget events", "In Progress", "indeterminate", [
             heading("What to build"), para(text("An events table.")),
             heading("Acceptance"), bullets("Events land within a minute", "A replay is idempotent"),
             {"type": "taskList", "content": [{"type": "taskItem", "attrs": {"state": "DONE"}, "content": [text("Dashboard updated")]},
                                              {"type": "taskItem", "attrs": {"state": "TODO"}, "content": [text("Runbook written")]}]},
             heading("Out of scope"), bullets("Backfill"),
-        ])]}
-        self.fixtures["jira_view"] = {"WID-7": story("WID-7", "Add the widget endpoint", "In Review", "indeterminate", [
+        ]), "WID-7": story("WID-7", "Add the widget endpoint", "In Review", "indeterminate", [
             para(text("Done when", bold=True)), para(text("The endpoint answers 200.")),
         ], assignee=None)}
         self.refresh("2026-12-18T15:30:00Z")
@@ -625,18 +620,20 @@ class DailyEvidenceTests(Harness):
                          ("jira", "open", "In Progress", "WID-3 Store widget events", "https://example.atlassian.net/browse/WID-3"))
         self.assertEqual(found["facts"]["criteria"], ["Events land within a minute", "A replay is idempotent", "[x] Dashboard updated", "[ ] Runbook written"])
         section = self.section("Jira stories")
-        self.assertIn("`jira:WID-3`: In Progress, assigned to Eli; assigned to Eli and in progress\n  - acceptance: Events land within a minute\n", section)
+        self.assertIn("`jira:WID-3`: In Progress, assigned to Eli; named by action item 003\n  - acceptance: Events land within a minute\n", section)
         self.assertIn("`jira:WID-7`: In Review, unassigned; named by example-org/widgets#12\n  - acceptance: The endpoint answers 200.\n", section)
         self.assertNotIn("Backfill", section)
-        views = [c for c in self.calls() if c[:4] == ["acli", "jira", "workitem", "view"]]
-        self.assertEqual(views, [["acli", "jira", "workitem", "view", "WID-7", "--fields", "summary,status,assignee,description", "--json"]])  # UTF-8 names no story
+        self.assertIn(["acli", "jira", "workitem", "view", "WID-7", "--fields", "summary,status,assignee,description", "--json"], self.calls())
+        self.assertIsNone(self.item("jira:UTF-8"))  # a token with a key's shape names no story
+        self.assertEqual({c[2] for c in self.calls() if c[0] == "acli"}, {"auth", "workitem"})
+        self.assertFalse([c for c in self.calls() if c[:4] == ["acli", "jira", "workitem", "search"]])  # stories are read by key, never searched
 
-        # A status that moves is one change; a story no longer his is read once more and leaves.
+        # A story that is done closes; one his work no longer names is read once more and leaves.
         self.fixtures["jira_view"]["WID-7"]["fields"]["status"] = {"name": "Done", "statusCategory": {"key": "done"}}
-        self.fixtures["jira_view"]["WID-3"] = story("WID-3", "Store widget events", "In Progress", "indeterminate", assignee="Alex")
-        self.fixtures["jira_search"] = {}
+        self.git("mv", ".tickets/todo/003-wid-3-store-widget-events.md", ".tickets/done/003-wid-3-store-widget-events.md")
+        self.git("commit", "-qm", "done")
         self.refresh("2026-12-18T16:00:00Z")
-        self.assertEqual(sorted(self.events_at("2026-12-18T16:00:00Z")), [("jira:WID-3", "gone"), ("jira:WID-7", "resolved")])
+        self.assertEqual(sorted(e for e in self.events_at("2026-12-18T16:00:00Z") if e[0].startswith("jira:")), [("jira:WID-3", "gone"), ("jira:WID-7", "resolved")])
         self.assertEqual(self.item("jira:WID-7")["resolution"], "moved to Done")
         self.assertEqual(self.section("Jira stories"), "")
 
@@ -663,58 +660,6 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T17:00:00Z")
         self.assertNotIn("jira", self.ledger()["sources"])
         self.assertIsNone(self.item("jira:WID-7"))
-
-    def test_the_open_work_of_someone_eli_covers_for_is_evidence_until_the_cover_ends(self):
-        self.settings(jira=True)
-        self.refresh("2026-12-18T15:00:00Z")
-        self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "2026-12-22"},
-                                  {"name": "Past Cover", "github": "past-example", "until": "2026-12-01"}]})
-        theirs = 'assignee = "alex@example.com" AND statusCategory = "In Progress"'
-        prs = [{"number": 44, "title": "Rotate the gear keys", "url": "https://github.com/example-org/gears/pull/44",
-                "repository": {"nameWithOwner": "example-org/gears"}, "isDraft": True}]
-        stories = [{"key": "WID-9", "fields": {"summary": "Gear key rotation", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
-                                               "assignee": {"displayName": "Alex Kim"}, "description": None}}]
-        self.fixtures["covering_prs"] = {"alex-example": prs}
-        self.fixtures["jira_search"] = {theirs: stories}
-        self.refresh("2026-12-18T15:30:00Z")
-        pr = self.item("covering-pr:example-org/gears#44")
-        self.assertEqual((pr["kind"], pr["state"], pr["phase"], pr["facts"]["for"]), ("covering-pr", "open", "draft", "Alex Kim"))
-        self.assertIn("- **Alex Kim**, until 2026-12-22\n  - **Rotate the gear keys** (https://github.com/example-org/gears/pull/44) `covering-pr:example-org/gears#44`: draft\n",
-                      self.section("Covering for others"))
-        self.assertNotIn("Past Cover", self.digest())
-        self.assertIn("`jira:WID-9`: In Progress, assigned to Alex Kim; covering for Alex Kim until 2026-12-22", self.section("Jira stories"))
-        self.assertEqual([c[3] for c in self.calls() if c[:3] == ["gh", "search", "prs"] and c[3:5] != ["--author", "@me"]], ["--author"])
-        self.assertNotIn(["gh", "pr", "view", "https://github.com/example-org/gears/pull/44"], [c[:4] for c in self.calls()])
-
-        self.assertIn("github ok, covering ok, slack (Example) ok", self.digest())
-
-        # A login GitHub can't search and JQL Jira refuses are gaps of their own: Eli's own PRs and
-        # stories land, and the covered work stays as last read.
-        self.fixtures["covering_prs"]["alex-example"] = self.fixtures["jira_search"][theirs] = "FAIL"
-        self.refresh("2026-12-18T16:00:00Z")
-        sources = self.ledger()["sources"]
-        self.assertEqual((sources["github"]["state"], sources["covering"]["state"], sources["jira"]["state"]), ("ok", "failed", "incomplete"))
-        self.assertIn("Alex Kim: gh search prs: exit 1", sources["covering"]["error"])
-        self.assertIn("covering for Alex Kim until 2026-12-22: acli jira workitem: exit 1", sources["jira"]["error"])
-        self.assertEqual((pr["state"], self.item("jira:WID-9")["state"]), ("open", "open"))
-        self.assertEqual(self.events_at("2026-12-18T16:00:00Z"), [])
-
-        # An entry of follow.json that can't be read closes nothing either.
-        self.fixtures["covering_prs"]["alex-example"], self.fixtures["jira_search"][theirs] = [], []
-        self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "Dec 22"}]})
-        self.refresh("2026-12-18T16:30:00Z")
-        self.assertEqual((self.item("covering-pr:example-org/gears#44")["state"], self.item("jira:WID-9")["state"]), ("open", "open"))
-        self.assertIn("covering `Alex Kim`", self.section("follow.json entries I couldn't read"))
-        self.follow({"covering": [{"name": "Alex Kim", "github": "alex-example", "jira": "alex@example.com", "until": "2026-12-22"}]})
-        self.fixtures["covering_prs"]["alex-example"], self.fixtures["jira_search"][theirs] = prs, stories
-
-        # The day after the cover ends, their work leaves the evidence and is no longer read.
-        Path(self.env["CALLS"]).unlink()
-        self.fixtures["jira_view"] = {"WID-9": stories[0]}
-        self.refresh("2026-12-23T15:30:00Z")
-        self.assertEqual({("covering-pr:example-org/gears#44", "gone"), ("jira:WID-9", "gone")} - set(self.events_at("2026-12-23T15:30:00Z")), set())
-        self.assertEqual(self.section("Covering for others", "2026-12-23"), "")
-        self.assertFalse([c for c in self.calls() if "alex-example" in c or theirs in c])
 
     # --- a changed fact, recorded once, with no verdict ----------------------
 

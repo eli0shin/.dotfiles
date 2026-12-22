@@ -47,10 +47,10 @@ RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
 MAX_CHATS = 40  # WhatsApp chats read per run
 WHATSAPP_READ = "50"  # of each chat's newest messages; the last message alone decides replied or open
 EVENT_POST_DAYS = 30  # event channels are read this far back every run, and a post stays this long after it
-EVENT_POST_READ = "200"  # top-level posts per event or followed channel per run
-SAID_DAYS = 7  # Eli's own Slack messages and followed channels' posts are read this far back every run, and stay this long
-JIRA_READ = "100"  # stories per Jira search
-MAX_JIRA_VIEWS = 30  # stories read one by one per run: those Eli's open work names, and those recorded open
+EVENT_POST_READ = "200"  # top-level posts per event channel per run
+MESSAGE_DAYS = 7  # a Slack message of a conversation Eli is in stays this long
+MAX_THREAD_READS = 20  # threads Eli wrote in, outside DMs and watched channels, read per run
+MAX_JIRA_VIEWS = 30  # stories read per run
 MAX_CRITERIA = 12  # acceptance lines kept per story
 MAX_SEARCH_PAGES = 5
 MAX_DEPLOYMENT_PAGES = 5  # of 100 deployments, per repo per run
@@ -65,13 +65,11 @@ SLACK_ID = re.compile(r"^[A-Z][A-Z0-9]{5,}$")
 SLACK_TS = re.compile(r"^\d{9,10}\.\d{1,6}$")
 SLACK_PROFILE = re.compile(r"^\w[\w.-]*$")  # a slackcli profile name, passed as --workspace
 SLACK_WORKSPACE_URL = re.compile(r"^https://[\w-]+\.slack\.com$")
+CHANNEL_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+PERMALINK_BASE = re.compile(r"^(https://[\w.-]+\.slack\.com)/archives/")
 JIRA_KEY = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b")
 JIRA_SITE = re.compile(r"^[\w-]+(\.[\w-]+)+$")
-JIRA_PERSON = re.compile(r"^[\w.@:+-]+$")  # an account ID or address, quoted into JQL
-GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
-DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 JIRA_MISSING = re.compile(r"does not exist or you do not have permission", re.IGNORECASE)  # acli, of a story it can't show
-JIRA_MINE = "assigned to Eli and in progress"
 ACCEPTANCE = re.compile(r"^(acceptance|done when)\b", re.IGNORECASE)
 SLACK_JOINED = re.compile(r"^<@[A-Z0-9]+> has (joined|left) the channel$")
 WHATSAPP_JID = re.compile(r"^[\w.+-]+@[\w.]+$")
@@ -103,7 +101,7 @@ Eli's corrections to daily evidence. The daily-evidence collector reads this fil
 
 """
 
-FOLLOW_TEMPLATE = json.dumps({"slack_channels": {}, "jira": {}, "covering": []}, indent=2) + "\n"
+FOLLOW_TEMPLATE = json.dumps({"slack_channels": {}}, indent=2) + "\n"
 
 
 class SourceError(Exception):
@@ -190,7 +188,7 @@ def snippet(text: str, limit: int = 160) -> str:
 
 class Run:
     def __init__(self, workbench: Path, now: datetime, ledger: dict, left_out: set[str] = frozenset(), whatsapp: bool = False,
-                 event_channels: dict | None = None, follow: dict | None = None, jira: bool = False, follow_whole: bool = True):
+                 event_channels: dict | None = None, follow: dict | None = None, jira: bool = False):
         self.workbench = workbench
         self.now = now
         self.ledger = ledger
@@ -198,8 +196,7 @@ class Run:
         self.whatsapp = whatsapp  # whether WhatsApp is a source, from the collector's settings
         self.whatsapp_reads: dict[str, str] = {}  # chat key -> the chat's last-message date as this run read it
         self.event_channels = event_channels or {}  # workspace ID -> its event channels, from the collector's settings
-        self.follow = follow or read_follow(None, now)[0]  # what Eli follows beyond his own work, from the Workbench's follow.json
-        self.follow_whole = follow_whole  # whether every entry of follow.json was read; when not, what it named stays as last read
+        self.follow = follow or {"slack_channels": {}}  # workspace ID -> the channels Eli chose to watch, from the Workbench's follow.json
         self.jira = jira  # whether Jira is a source, from the collector's settings
         # After a long pause the run reads at most the daily update's week, and its coverage says so.
         self.since = max(parse(ledger.get("covers_through")) or now - FIRST_WINDOW, now - FIRST_WINDOW)
@@ -281,11 +278,12 @@ def jira_on() -> bool:
     return settings.get("jira") is True
 
 
-def channel_entries(entries) -> dict:
-    """Slack channels by workspace ID: each workspace's `url` and its `channels` (ID -> name).
-    Entries that don't validate are left out."""
+def slack_event_channels() -> dict:
+    """The collector's `slack_event_channels` setting: per workspace ID, its `url` and the `channels`
+    (ID -> name) where community events are posted. Entries that don't validate are left out."""
+    settings = json.loads(os.environ.get("WORKBENCH_INTEL_SETTINGS") or "{}")
     found = {}
-    for workspace, entry in (entries if isinstance(entries, dict) else {}).items():
+    for workspace, entry in (settings.get("slack_event_channels") or {}).items():
         channels = entry.get("channels") if isinstance(entry, dict) else None
         if not SLACK_ID.match(str(workspace)) or not isinstance(channels, dict):
             continue
@@ -296,46 +294,27 @@ def channel_entries(entries) -> dict:
     return found
 
 
-def slack_event_channels() -> dict:
-    """The collector's `slack_event_channels` setting: the channels where community events are posted."""
-    settings = json.loads(os.environ.get("WORKBENCH_INTEL_SETTINGS") or "{}")
-    return channel_entries(settings.get("slack_event_channels"))
-
-
-def read_follow(path: Path | None, now: datetime) -> tuple[dict, list[str]]:
-    """What Eli follows beyond his own work, from the Workbench's `daily-evidence/follow.json`, which
-    the collector reads and never changes: `slack_channels` (as channel_entries reads them), whose
-    posts are evidence; `jira`, searches by name (name -> JQL); and `covering`, the people whose
-    work Eli covers (`name`, `until` as YYYY-MM-DD, and `github` or `jira` or both), dropped once
-    `until` has passed. Returns it with what couldn't be read."""
-    follow, unread = {"slack_channels": {}, "jira": {}, "covering": []}, []
-    if not path or not path.is_file():
+def read_follow(path: Path) -> tuple[dict, list[str]]:
+    """The Slack channels Eli chose to watch, from the Workbench's `daily-evidence/follow.json`,
+    which the collector reads and never changes: `slack_channels`, per workspace ID a list of
+    channel names. Nothing is watched until he names it. Returns it with what couldn't be read."""
+    follow, unread = {"slack_channels": {}}, []
+    if not path.is_file():
         return follow, unread
     try:
         raw = json.loads(path.read_text())
     except json.JSONDecodeError as err:
         return follow, [f"the file isn't valid JSON ({err})"]
-    if not isinstance(raw, dict):
-        return follow, ["the file must be a JSON object"]
-    channels = raw.get("slack_channels") or {}
-    follow["slack_channels"] = channel_entries(channels)
-    unread += [f"slack_channels `{w}`: needs a workspace ID with `channels` of channel ID to name"
-               for w in (channels if isinstance(channels, dict) else {"": None}) if w not in follow["slack_channels"]]
-    searches = raw.get("jira") or {}
-    for name, jql in (searches if isinstance(searches, dict) else {"": None}).items():
-        if name and isinstance(jql, str) and jql.strip():
-            follow["jira"][" ".join(str(name).split())] = jql
-        else:
-            unread.append(f"jira `{name}`: needs a name and its JQL")
-    today = now.astimezone(EASTERN).date().isoformat()
-    people = raw.get("covering") or []
-    for person in people if isinstance(people, list) else [None]:
-        name, until, login, account = ((person.get(k) or "") for k in ("name", "until", "github", "jira")) if isinstance(person, dict) else ("",) * 4
-        if (not name or not DAY.match(str(until)) or not (login or account)
-                or (login and not GITHUB_LOGIN.match(str(login))) or (account and not JIRA_PERSON.match(str(account)))):
-            unread.append(f"covering `{name or person}`: needs `name`, `until` as YYYY-MM-DD, and `github` or `jira`")
-        elif until >= today:
-            follow["covering"].append({"name": " ".join(str(name).split()), "until": until, "github": login, "jira": account})
+    channels = raw.get("slack_channels") if isinstance(raw, dict) else None
+    if not isinstance(channels, dict):
+        return follow, ["the file must be a JSON object with `slack_channels`"]
+    for workspace, names in channels.items():
+        if not SLACK_ID.match(str(workspace)) or not isinstance(names, list):
+            unread.append(f"slack_channels `{workspace}`: needs a workspace ID with a list of channel names")
+            continue
+        good = [n for n in names if isinstance(n, str) and CHANNEL_NAME.match(n)]
+        unread += [f"slack_channels `{workspace}`: `{n}` isn't a channel name" for n in names if n not in good]
+        follow["slack_channels"][workspace] = good
     return follow, unread
 
 
@@ -684,37 +663,6 @@ def collect_github(run: Run) -> None:
             run.updates.append({"key": key, "facts": {"blockers": []}})
 
 
-def collect_covering(run: Run) -> None:
-    """The open PRs of each person whose work Eli covers (follow.json), until the cover ends. Its
-    own source, so a login GitHub can't search is a gap here and Eli's own PRs still land."""
-    seen = set()
-    for person in run.follow["covering"]:
-        if not person["github"]:
-            continue
-        try:
-            found = gh("search", "prs", "--author", person["github"], "--state", "open", "--limit", "100",
-                       "--json", "number,title,url,repository,isDraft")
-        except SourceError as err:
-            raise SourceError(f"{person['name']}: {err}"[:300])
-        for pr in found:
-            repo = (pr.get("repository") or {}).get("nameWithOwner") or ""
-            url = pr.get("url") or ""
-            if not REPO.match(repo) or not PR_URL.fullmatch(url) or run.leaves_out(repo):
-                continue
-            key = f"covering-{pr_key(repo, pr['number'])}"
-            seen.add(key)
-            run.updates.append({
-                "key": key, "kind": "covering-pr", "title": pr.get("title") or key, "url": url, "state": "open",
-                "phase": "draft" if pr.get("isDraft") else "open",
-                "facts": {"for": person["name"], "until": person["until"], "repo": repo, "number": pr["number"]},
-            })
-    if not run.follow_whole:  # who Eli covers wasn't read whole: their PRs not found stay as last read
-        return
-    for key in run.open_previous("covering-pr"):
-        if key not in seen:
-            run.updates.append({"key": key, "state": "gone", "resolution": "no longer open, or the cover ended"})
-
-
 # --- Slack ------------------------------------------------------------------
 
 
@@ -827,9 +775,8 @@ def collect_slack(run: Run, workspace: dict) -> None:
     rechecks = sorted(known.items(), key=lambda kv: kv[1]["checked"])[: MAX_THREADS - len(read)]
     if len(rechecks) < len(known):
         notes.append(f"{len(known) - len(rechecks)} open mentions weren't re-checked this run; they stay as last read")
-    notes += read_said(run, workspace, me)
-    notes += read_channel_posts(run, workspace, run.event_channels.get(workspace["id"]), "event-post", "slack-post", EVENT_POST_DAYS)
-    notes += read_channel_posts(run, workspace, run.follow["slack_channels"].get(workspace["id"]), "channel-post", "slack-channel", SAID_DAYS)
+    notes += read_conversations(run, workspace, me, since)
+    notes += read_event_posts(run, workspace)
     if notes:
         run.sources[source] = {"state": "incomplete", "error": "; ".join(notes)}
         if cut:
@@ -866,54 +813,112 @@ def slack_name(run: Run, workspace: dict, user: str) -> str:
     return names.get(user) or "someone"
 
 
-def read_said(run: Run, workspace: dict, me: str) -> list[str]:
-    """Every message Eli wrote in the workspace in the last SAID_DAYS, each an observation until it
-    is that old. What he told people he would do is in its text, for the reader to judge. Returns
-    notes on what wasn't read."""
-    floor = run.now - timedelta(days=SAID_DAYS)
-    after = (floor - timedelta(days=1)).astimezone(EASTERN).date().isoformat()
-    for page in range(1, MAX_SEARCH_PAGES + 1):
-        # Newest first, so a cut-off search leaves out only the oldest.
-        found = command(["slackcli", "search", "messages", f"from:<@{me}> after:{after}", f"--workspace={workspace['profile']}", "--limit=100",
-                         f"--page={page}", "--sort=timestamp", "--sort-dir=desc", "--json"], none_found=NO_MESSAGES)
-        for match in found.get("matches") or []:
-            ts, channel, text = str(match.get("ts") or ""), match.get("channel") or {}, snippet(match.get("text"), 600)
-            posted = parse(ts) if SLACK_TS.match(ts) else None
-            if not posted or posted < floor or match.get("user") != me or not SLACK_ID.match(channel.get("id") or "") or not text:
-                continue
-            if channel.get("is_im"):
-                where = f"a DM with {slack_name(run, workspace, channel.get('user') or channel.get('name') or '')}"
-            elif channel.get("is_mpim"):
-                where = "a group DM"
-            else:
-                where = f"#{channel.get('name') or channel['id']}"
-            thread = re.search(r"thread_ts=(\d+\.\d+)", match.get("permalink") or "")
-            run.updates.append({
-                "key": f"slack-said:{channel['id']}:{ts}", "kind": "said", "state": "observed",
-                "title": f"Eli in {where} ({workspace['name']})", "url": match.get("permalink"),
-                "activity": iso(posted), "expires": iso(posted + timedelta(days=SAID_DAYS)),
-                "facts": {"workspace": workspace["id"], "channel": channel["id"], "ts": ts, "root": thread.group(1) if thread else ts,
-                          "posted_at": iso(posted), "where": where, "text": text},
-            })
-        if page >= int(found.get("pages") or 1):
-            return []
-    return [f"Eli wrote more than {MAX_SEARCH_PAGES} pages of messages in {SAID_DAYS} days; only the newest were read"]
+def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> list[str]:
+    """The Slack conversations Eli is in, message by message: every DM and group DM, every
+    message he wrote with the thread it is in, and the channels he chose to watch (follow.json).
+    Each message is an observation kept MESSAGE_DAYS. What they ask of him and what he told people
+    he would do is in their text, for the reader to judge. Returns notes on what wasn't read."""
+    profile = f"--workspace={workspace['profile']}"
+    week = run.now - timedelta(days=MESSAGE_DAYS)
+    recent = max(since - OVERLAP, week)
+    watched = run.follow["slack_channels"].get(workspace["id"]) or []
+    threads = run.ledger.setdefault("slack_threads", {}).setdefault(workspace["id"], {})  # "<channel>:<root>" -> a thread Eli wrote in
+    notes, seen = [], set()
+
+    def record(channel: str, ts: str, root: str, where: str, author: str, text: str, url, keep: datetime | None = None) -> None:
+        key, posted = f"slack-msg:{channel}:{ts}", parse(ts)
+        if key in seen or not text:
+            return
+        seen.add(key)
+        run.updates.append({
+            "key": key, "kind": "message", "state": "observed", "title": f"{author} in {where} ({workspace['name']})", "url": url,
+            "activity": iso(posted), "expires": iso(max(posted, keep or posted) + timedelta(days=MESSAGE_DAYS)),
+            "facts": {"workspace": workspace["id"], "channel": channel, "ts": ts, "root": root, "posted_at": iso(posted),
+                      "where": where, "from": author, "text": text},
+        })
+
+    def search(query: str, what: str, floor: datetime) -> None:
+        after = (floor - timedelta(days=1)).astimezone(EASTERN).date().isoformat()
+        for page in range(1, MAX_SEARCH_PAGES + 1):
+            # Newest first, so a cut-off search leaves out only the oldest.
+            found = command(["slackcli", "search", "messages", f"{query} after:{after}", profile, "--limit=100", f"--page={page}",
+                             "--sort=timestamp", "--sort-dir=desc", "--json"], none_found=NO_MESSAGES)
+            for match in found.get("matches") or []:
+                ts, channel, link = str(match.get("ts") or ""), match.get("channel") or {}, match.get("permalink") or ""
+                if not SLACK_TS.match(ts) or parse(ts) < floor or not SLACK_ID.match(channel.get("id") or ""):
+                    continue
+                mine = match.get("user") == me
+                if channel.get("is_im"):
+                    where = f"a DM with {slack_name(run, workspace, channel.get('user') or channel.get('name') or '')}"
+                elif channel.get("is_mpim"):
+                    where = f"a group DM ({(channel.get('name') or '').removeprefix('mpdm-').rsplit('-', 1)[0].replace('--', ', ')})"
+                else:
+                    where = f"#{channel.get('name') or channel['id']}"
+                thread = re.search(r"thread_ts=(\d+\.\d+)", link)
+                root = thread.group(1) if thread else ts
+                record(channel["id"], ts, root, where, "Eli" if mine else match.get("username") or match.get("user") or "a bot", snippet(match.get("text"), 400), link or None)
+                base = PERMALINK_BASE.match(link)
+                if base:
+                    run.ledger.setdefault("slack_urls", {})[workspace["id"]] = base.group(1)
+                # A thread he wrote in that no search reads whole is read on its own, below.
+                if mine and not (channel.get("is_im") or channel.get("is_mpim")) and channel.get("name") not in watched:
+                    known = threads.setdefault(f"{channel['id']}:{root}", {"where": where})
+                    known["mine"] = max(ts, known.get("mine") or ts, key=float)
+            if page >= int(found.get("pages") or 1):
+                return
+        notes.append(f"{what}: more than {MAX_SEARCH_PAGES} pages of messages since {after}; only the newest were read")
+
+    # Each search reads from where it was last read, and the week back the first time: when the
+    # collector first reads conversations, and when Eli starts watching a channel.
+    searches = {"is:dm": "DMs", f"from:<@{me}>": "Eli's own messages", **{f"in:#{name}": f"#{name}" for name in watched}}
+    reads = run.ledger.setdefault("slack_reads", {})
+    before = reads.get(workspace["id"]) or {}
+    reads[workspace["id"]] = {}
+    for query, what in searches.items():
+        last = parse(before.get(query))
+        search(query, what, min(recent, max(last - OVERLAP, week)) if last else week)
+        reads[workspace["id"]][query] = iso(run.now)
+
+    # The threads Eli wrote in elsewhere, while his last message there is within MESSAGE_DAYS:
+    # least recently read first.
+    for key in [k for k, t in threads.items() if parse(t.get("mine")) < run.now - timedelta(days=MESSAGE_DAYS)]:
+        del threads[key]
+    due = sorted(threads.items(), key=lambda kv: kv[1].get("read") or "")[:MAX_THREAD_READS]
+    if len(due) < len(threads):
+        notes.append(f"read {len(due)} of the {len(threads)} threads Eli wrote in; the rest are read next run")
+    base = (run.ledger.get("slack_urls") or {}).get(workspace["id"])
+    for key, thread in due:
+        channel, root = key.split(":")
+        thread["read"] = iso(run.now)
+        try:
+            found = command(["slackcli", "conversations", "read", channel, profile, f"--thread-ts={root}", "--limit=200", "--json"])
+        except SourceError as err:
+            notes.append(f"a thread in {thread.get('where')} couldn't be read ({err})"[:200])
+            continue
+        names = {u.get("id"): u.get("name") or u.get("real_name") for u in found.get("users") or [] if isinstance(u, dict)}
+        for message in found.get("messages") or []:
+            ts, user = str(message.get("ts") or ""), message.get("user")
+            if SLACK_TS.match(ts) and not SLACK_JOINED.match((message.get("text") or "").strip()):
+                record(channel, ts, root, thread.get("where") or channel, "Eli" if user == me else names.get(user) or user or "a bot",
+                       snippet(message.get("text"), 400),
+                       f"{base}/archives/{channel}/p{ts.replace('.', '')}?thread_ts={root}&cid={channel}" if base else None, parse(thread["mine"]))
+    return notes
 
 
-def read_channel_posts(run: Run, workspace: dict, config: dict | None, kind: str, prefix: str, days: int) -> list[str]:
-    """Every top-level post of the last `days` in the workspace's channels of one kind, each an
-    observation until it is that old: the event channels (the `slack_event_channels` setting), where
-    whether a post's event is still ahead is in its text, and the channels Eli follows (follow.json),
-    where what bears on his work is. Both are for the reader to judge. Returns notes on what wasn't read."""
+def read_event_posts(run: Run, workspace: dict) -> list[str]:
+    """Every top-level post of the last EVENT_POST_DAYS in the workspace's event channels (the
+    `slack_event_channels` setting), each an observation until it is that old. Whether its event is
+    still ahead is in its text, for the reader to judge. Returns notes on what wasn't read."""
+    config = run.event_channels.get(workspace["id"])
     if not config:
         return []
     notes = []
-    oldest = str(int((run.now - timedelta(days=days)).timestamp()))
+    oldest = str(int((run.now - timedelta(days=EVENT_POST_DAYS)).timestamp()))
     for channel, name in config["channels"].items():
         found = command(["slackcli", "conversations", "read", channel, f"--workspace={workspace['profile']}", f"--oldest={oldest}",
                          "--exclude-replies", f"--limit={EVENT_POST_READ}", "--json"])
         if found.get("has_more"):
-            notes.append(f"#{name} had more than {EVENT_POST_READ} posts in {days} days; only the newest were read")
+            notes.append(f"#{name} had more than {EVENT_POST_READ} posts in {EVENT_POST_DAYS} days; only the newest were read")
         names = {u.get("id"): u.get("real_name") or u.get("name") for u in found.get("users") or [] if isinstance(u, dict)}
         for message in found.get("messages") or []:
             ts, body = str(message.get("ts") or ""), (message.get("text") or "").strip()
@@ -922,20 +927,17 @@ def read_channel_posts(run: Run, workspace: dict, config: dict | None, kind: str
             # A bare link says what the event is only in its unfurl.
             unfurls = [f"[{a['title']}" + (f": {a['text']}]" if a.get("text") else "]")
                        for a in message.get("attachments") or [] if isinstance(a, dict) and a.get("title")]
-            text = snippet(" ".join([body, *unfurls]), 600 if kind == "event-post" else 300)
+            text = snippet(" ".join([body, *unfurls]), 600)
             if not text:
                 continue
             posted = parse(ts)
             author = names.get(message.get("user")) or message.get("username") or message.get("user") or "a bot"
-            facts = {"workspace": workspace["id"], "channel": channel, "ts": ts, "posted_at": iso(posted), "from": author, "text": text}
-            if kind == "channel-post":
-                facts["replies"] = int(message.get("reply_count") or 0)
             run.updates.append({
-                "key": f"{prefix}:{channel}:{ts}", "kind": kind, "state": "observed",
+                "key": f"slack-post:{channel}:{ts}", "kind": "event-post", "state": "observed",
                 "title": f"Post by {author} in #{name} ({workspace['name']})",
                 "url": f"{config['url']}/archives/{channel}/p{ts.replace('.', '')}" if config["url"] else None,
-                "activity": iso(posted), "expires": iso(posted + timedelta(days=days)),
-                "facts": facts,
+                "activity": iso(posted), "expires": iso(posted + timedelta(days=EVENT_POST_DAYS)),
+                "facts": {"workspace": workspace["id"], "channel": channel, "ts": ts, "posted_at": iso(posted), "from": author, "text": text},
             })
     return notes
 
@@ -1248,91 +1250,51 @@ def acceptance(description) -> list[str]:
 
 
 def collect_jira(run: Run) -> None:
-    """The stories behind Eli's work, each with its status and acceptance criteria: those assigned
-    to him and in progress, those his open PRs and action items name, those a followed search
-    finds, and those in progress for someone he covers (follow.json)."""
-    fields = "key,summary,status,assignee,description"
+    """The stories Eli's open PRs and action items name in their titles, each with its status and
+    its acceptance criteria."""
     status = command(["acli", "jira", "auth", "status"], text=True)
     site = re.search(r"^\s*Site:\s*(\S+)\s*$", status, re.MULTILINE)
     if not site or not JIRA_SITE.match(site.group(1)):
         raise SourceError("acli jira auth status: no site")
-    stories: dict[str, dict] = {}
-    why: dict[str, list[str]] = {}
-
-    def search(label: str, jql: str) -> None:
-        for story in command(["acli", "jira", "workitem", "search", "--jql", jql, "--fields", fields, "--limit", JIRA_READ, "--json"]) or []:
-            key = str(story.get("key") or "")
-            if JIRA_KEY.fullmatch(key):
-                stories[key] = story
-                why.setdefault(key, []).append(label)
-
-    search(JIRA_MINE, 'assignee = currentUser() AND statusCategory = "In Progress"')
-    # A search follow.json names that Jira refuses is a gap of its own; Eli's stories still land.
-    followed = dict(run.follow["jira"])
-    for person in run.follow["covering"]:
-        if person["jira"]:
-            followed[f"covering for {person['name']} until {person['until']}"] = f'assignee = "{person["jira"]}" AND statusCategory = "In Progress"'
-    failed, notes = set(), []
-    for name, jql in followed.items():
-        try:
-            search(name, jql)
-        except SourceError as err:
-            failed.add(name)
-            notes.append(f"{name}: {err}")
-
-    # The stories Eli's open PRs and action items name, in the projects already seen: a token like
-    # UTF-8 has a key's shape and names no story.
-    before = run.open_previous("jira")
-    projects = {key.split("-")[0] for key in stories} | {key.removeprefix("jira:").split("-")[0] for key, item in run.previous.items() if item.get("kind") == "jira"}
     work = {u["key"]: u for u in run.updates if u.get("kind") in ("pr", "action") and u.get("state") == "open"}
     for kind, source in (("pr", "github"), ("action", "action items")):
         if run.sources.get(source, {}).get("state") not in ("ok", "incomplete"):  # not read this run: as last read
             work.update(run.open_previous(kind))
+    why: dict[str, list[str]] = {}
     for item in work.values():
         label = f"named by {item['key'].removeprefix('pr:')}" if item.get("kind") == "pr" else f"named by action item {item['key'].removeprefix('action:')}"
         for key in dict.fromkeys(JIRA_KEY.findall(item.get("title") or "")):
-            if key.split("-")[0] in projects and label not in why.setdefault(key, []):
-                why[key].append(label)
-    # Read one by one: the named stories no search returned, then those recorded open that nothing
-    # returned, least recently read first, to learn whether each is done.
-    def held(key: str) -> bool:
-        """A story follow.json brought in, when the file or the search that found it wasn't read
-        this run: it stays as last read."""
-        return any(label != JIRA_MINE and not label.startswith("named by ") and (not run.follow_whole or label in failed)
-                   for label in before[f"jira:{key}"].get("facts", {}).get("why") or [])
-
-    named = [key for key in why if key not in stories]
-    recorded = sorted((key for key in (k.removeprefix("jira:") for k in before) if key not in why and not held(key)),
+            why.setdefault(key, []).append(label)
+    # The named stories, then those recorded open that nothing names any more, least recently
+    # read first, to learn whether each is done.
+    before = run.open_previous("jira")
+    recorded = sorted((key for key in (k.removeprefix("jira:") for k in before) if key not in why),
                       key=lambda key: before[f"jira:{key}"].get("facts", {}).get("checked") or "")
-    views = (named + recorded)[:MAX_JIRA_VIEWS]
-    if len(views) < len(named) + len(recorded):
-        notes.append(f"{len(named) + len(recorded) - len(views)} stories weren't read this run; they stay as last read")
-    if notes:
-        run.sources["jira"] = {"state": "incomplete", "error": "; ".join(notes)[:600]}
+    views = (list(why) + recorded)[:MAX_JIRA_VIEWS]
+    if len(views) < len(why) + len(recorded):
+        run.sources["jira"] = {"state": "incomplete", "error": f"{len(why) + len(recorded) - len(views)} stories weren't read this run; they stay as last read"}
     for key in views:
         try:
-            stories[key] = command(["acli", "jira", "workitem", "view", key, "--fields", fields.removeprefix("key,"), "--json"])
+            story = command(["acli", "jira", "workitem", "view", key, "--fields", "summary,status,assignee,description", "--json"])
         except SourceError as err:
             if not JIRA_MISSING.search(str(err)):  # any other failure leaves the source unread
                 raise
+            # A title's token with a key's shape, such as UTF-8, names no story.
             if f"jira:{key}" in before:
                 run.updates.append({"key": f"jira:{key}", "state": "gone", "resolution": "no longer readable in Jira"})
-
-    for key, story in stories.items():
+            continue
         facts = story.get("fields") or {}
         state = facts.get("status") or {}
-        done = (state.get("statusCategory") or {}).get("key") == "done"
-        reasons = why.get(key) or []
         update = {
             "key": f"jira:{key}", "kind": "jira", "title": f"{key} {snippet(facts.get('summary'), 140)}", "url": f"https://{site.group(1)}/browse/{key}",
             "state": "open", "phase": state.get("name") or "status unknown",
-            "facts": {"status": state.get("name"), "assignee": (facts.get("assignee") or {}).get("displayName"), "why": reasons,
+            "facts": {"status": state.get("name"), "assignee": (facts.get("assignee") or {}).get("displayName"), "why": why.get(key) or [],
                       "criteria": acceptance(facts.get("description")), "checked": iso(run.now)},
         }
-        if done:
+        if (state.get("statusCategory") or {}).get("key") == "done":
             update.update(state="resolved", resolution=f"moved to {state.get('name') or 'done'}")
-        elif not reasons:
-            update.update(state="gone", resolution="no longer assigned to Eli, named by his open work or in a followed search")
+        elif key not in why:
+            update.update(state="gone", resolution="no longer named by Eli's open PRs or action items")
         if update["state"] == "open" or f"jira:{key}" in before:
             run.updates.append(update)
 
@@ -1340,7 +1302,6 @@ def collect_jira(run: Run) -> None:
 SOURCES = [
     ("action items", collect_action_items),
     ("github", collect_github),
-    ("covering", collect_covering),  # only while follow.json names someone Eli covers, or their PRs are still recorded
     ("slack", None),  # one source per signed-in workspace (slack_sources)
     ("mail", collect_mail),
     ("whatsapp", collect_whatsapp),  # only when its setting is on
@@ -1355,9 +1316,6 @@ def sources_for(run: Run) -> list:
     for name, collect in SOURCES:
         if name == "slack":
             sources += slack_sources(run)
-        elif name == "covering":
-            if run.follow["covering"] or run.open_previous("covering-pr"):
-                sources.append((name, collect))
         elif name not in ("whatsapp", "jira") or getattr(run, name):
             sources.append((name, collect))
     return sources
@@ -1554,14 +1512,17 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
     on_today = lambda moment: bool(moment) and moment.astimezone(EASTERN).date() == today
     new_today = lambda kind: sorted((i for i in items if i.get("kind") == kind and (on_today(parse(i.get("activity"))) or on_today(parse(i.get("first_seen"))))),
                                     key=lambda i: i.get("activity") or "")
-    section("What Eli wrote in Slack", [
-        f"- {eastern(parse(i.get('activity')))}, {i['facts'].get('where')}" + (f" ({i['url']})" if i.get("url") else "") + f": \"{i['facts']['text']}\""
-        for i in new_today("said")
-    ])
-    section("Posts in the Slack channels Eli follows", [
-        f"- {line_for(i)}, {eastern(parse(i.get('activity')))}"
-        + (f", {i['facts']['replies']} repl{'y' if i['facts']['replies'] == 1 else 'ies'}" if i["facts"].get("replies") else "") + f": \"{i['facts']['text']}\""
-        for i in new_today("channel-post")
+    chats: dict[tuple, list[dict]] = {}
+    for i in new_today("message"):
+        chats.setdefault((i["facts"].get("where") or "", i["facts"].get("channel")), []).append(i)
+    # Each conversation's messages in order, a thread's replies under the message they answer.
+    section("Slack conversations Eli is in: DMs, threads he wrote in, and the channels he watches", [
+        line for (where, _), found in sorted(chats.items()) for line in [
+            f"- **{where}**",
+            *(f"{'    ' if i['facts'].get('root') != i['facts']['ts'] else '  '}- {eastern(parse(i.get('activity')))}, {i['facts'].get('from')}"
+              + (f" ({i['url']})" if i.get("url") else "") + f": \"{i['facts']['text']}\""
+              for i in sorted(found, key=lambda i: (float(i["facts"].get("root") or i["facts"]["ts"]), float(i["facts"]["ts"])))),
+        ]
     ])
     schedule = sorted(by_kind("event"), key=lambda i: i["facts"].get("start") or "")
     section("Today's calendar", [f"- {i['phase']} **{i['title']}**" + (" (tentative)" if i["facts"].get("status") == "tentative" else "") for i in schedule]
@@ -1591,13 +1552,6 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
             *(f"  - acceptance: {line}" for line in i["facts"].get("criteria") or []),
         ]
     ])
-    covered = by_kind("covering-pr")
-    section("Covering for others", [
-        line for person in run.follow["covering"] for line in [
-            f"- **{person['name']}**, until {person['until']}",
-            *(f"  - {line_for(i)}: {i.get('phase')}" for i in sorted(covered, key=lambda i: i["key"]) if i["facts"].get("for") == person["name"]),
-        ]
-    ])
     section("Waiting on others", [
         f"- {line_for(i)}: waiting on {', '.join(i['facts'].get('waiting_on') or ['(nothing listed)'])}"
         + (f"; PRs: {', '.join(b['pr'].removeprefix('pr:') + ' ' + b['state'] for b in i['facts'].get('blockers') or [])}" if i["facts"].get("blockers") else "")
@@ -1611,7 +1565,7 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
     ])
     section("Changes today", [
         f"- {clock(parse(e['at']))} `{e['key']}` {e['change']}" + (f": {e['detail']}" if e.get("detail") else "") + f" ({e['title']})"
-        for e in reversed(todays) if e.get("kind") not in ("said", "channel-post")  # each is in its own section above
+        for e in reversed(todays) if e.get("kind") != "message"  # each is in its conversation above
     ])
     section("Corrections I couldn't read", [f"- {line}" for line in unread])
     section("follow.json entries I couldn't read", [f"- {line}" for line in follow_unread])
@@ -1656,8 +1610,8 @@ def main() -> int:
     jira = jira_on()
     if not jira:
         drop_jira(ledger)
-    follow, follow_unread = read_follow(follow_path, now)
-    run = Run(workbench, now, ledger, owners, whatsapp, slack_event_channels(), follow, jira, not follow_unread)
+    follow, follow_unread = read_follow(follow_path)
+    run = Run(workbench, now, ledger, owners, whatsapp, slack_event_channels(), follow, jira)
     if run.since > now + timedelta(minutes=1):
         print(f"covers_through {iso(run.since)} is ahead of now ({iso(now)})", file=sys.stderr)
         return 3
