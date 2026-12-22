@@ -39,7 +39,7 @@ MAX_PER_RUN = 3
 MAX_ATTEMPTS = 3  # retried every run until then, then backing off
 MAX_BACKOFF = timedelta(hours=24)
 PI_TIMEOUT = 15 * 60
-RESULTS_GRACE = timedelta(minutes=30)  # a transcript with no summary yet is processed alone after this
+RESULTS_GRACE = timedelta(minutes=30)  # a MacParakeet transcript with no summary yet is processed alone after this
 STALLED_AFTER = timedelta(hours=24)  # a recording with no transcript by then is reported, not waited on
 UNREADABLE_GRACE = timedelta(minutes=15)  # a manifest mid-write
 HORIZON = timedelta(days=30)  # a recording finished longer ago than this is no longer watched for revisions
@@ -58,6 +58,8 @@ HEX_DATE = "%A, %B %d, %Y, %I:%M %p"  # Monday, December 21, 2026, 1:30 PM, in t
 HEX_NAME = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2}) (?P<hm>\d{4}) ")
 HEX_PREFIX = "hex-"
 SAME_MEETING = 0.5  # recordings from both apps overlapping by half the shorter one are one meeting
+# ...and by at least this long: a clip that starts as the other app's recording wraps up is a meeting of its own.
+SAME_MEETING_MIN = timedelta(minutes=5)
 HEX_WAITS = timedelta(hours=1)  # how long a Hex export waits for MacParakeet's recording of the same meeting
 
 # What differs by recorder: how the transcript labels Eli and everyone else.
@@ -277,8 +279,13 @@ def hex_id(start: datetime) -> str:
     return HEX_PREFIX + start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
 
 
-def examine_hex(path: Path, now: datetime) -> dict:
-    """One Hex export's readiness and, when ready, what the model reads. Hex writes the export when the meeting ends."""
+def examine_hex(path: Path) -> dict:
+    """One Hex export's readiness and, when ready, what the model reads.
+
+    Hex writes the export when its recording stops, with its notes when it writes any (seconds later, a rewrite of the
+    same file), so an export with turns is ready at once. Notes that come later, such as a summary regenerated in
+    Hex, change the fingerprint and make a new revision.
+    """
     markdown = path.read_text(errors="replace")  # an OSError makes the whole Hex source a gap
     title = next((line[2:].strip() for line in markdown.splitlines() if line.startswith("# ")), "") or path.stem
     fields = {}
@@ -298,8 +305,6 @@ def examine_hex(path: Path, now: datetime) -> dict:
         return {**found, "state": "pending", "waiting_for": "transcript"}
     notes = HEX_NOTES.search(markdown)
     results = {"Notes.md": notes["notes"].strip() + "\n"} if notes and notes["notes"].strip() else {}
-    if not results and now - updated < RESULTS_GRACE:
-        return {**found, "state": "pending", "waiting_for": "results"}
     invitees = []
     for address in (fields.get("Attendees") or "").split(","):
         name = address.strip().split("@", 1)[0]  # names only, never addresses
@@ -359,7 +364,7 @@ def gather_hex(exports: Path, store: Path, horizon: datetime, watched_ids: set, 
         if (birth(path) < horizon - timedelta(days=1) and datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) < horizon
                 and hex_id(hex_start(path, {})) not in watched_ids):
             continue  # cheap skip of the archive; an unfinished recording is examined however old
-        meeting = examine_hex(path, now)
+        meeting = examine_hex(path)
         if meeting["created"] < horizon and meeting["id"] not in watched_ids:
             continue
         held = meetings.get(meeting["id"])
@@ -380,11 +385,14 @@ def gather_hex(exports: Path, store: Path, horizon: datetime, watched_ids: set, 
 
 
 def same_meeting(a: dict, b: dict) -> bool:
-    """Two recordings of one meeting: they overlap by at least half of the shorter one."""
+    """Two recordings of one meeting: they overlap by at least half of the shorter one, and by SAME_MEETING_MIN.
+
+    Hex records until it is stopped, so a short recording made as it wraps up can lie wholly inside it.
+    """
     (a0, a1), (b0, b1) = a["span"], b["span"]
     overlap = (min(a1, b1) - max(a0, b0)).total_seconds()
     shorter = min((a1 - a0).total_seconds(), (b1 - b0).total_seconds())
-    return overlap > 0 and overlap >= SAME_MEETING * shorter
+    return overlap >= SAME_MEETING_MIN.total_seconds() and overlap >= SAME_MEETING * shorter
 
 
 def calendar(snapshot) -> dict | None:

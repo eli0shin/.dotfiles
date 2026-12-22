@@ -1375,15 +1375,15 @@ class HexMeetingsTests(MeetingsHarness):
         self.assertIn("meetings: unchanged", self.refresh("2026-12-18T17:00:00Z").stdout)
         self.assertEqual((len(self.calls()), self.subjects()), (1, commits))
 
-    def test_hex_notes_are_awaited_then_a_late_note_or_new_title_revises_the_same_meeting(self):
-        self.export()
+    def test_a_hex_export_without_notes_is_processed_at_once_and_a_late_note_or_new_title_revises_it(self):
+        # Hex writes its notes, when it writes any, with the export; one without them is read from the transcript.
+        self.export(modified="2026-12-18T15:31:00Z")
         self.evidence_for(HEX_ID, [HEX_COMMITMENT])
-        self.refresh("2026-12-18T15:45:00Z")
-        self.assertEqual((self.ledger()[HEX_ID]["waiting_for"], self.calls()), ("results", []))
-        self.assertIn("1 awaiting results", self.status("meetings")["last_success"]["summary"])
-        self.refresh("2026-12-18T16:05:00Z")
-        self.assertEqual(len(self.calls()), 1)
+        self.refresh("2026-12-18T15:32:00Z")
+        self.assertEqual((self.ledger()[HEX_ID]["state"], len(self.calls())), ("processed", 1))
         self.assertIn("Results: none, transcript only", self.artifact(HEX_ID))
+        self.assertNotIn("awaiting", self.status("meetings")["last_success"]["summary"])
+        self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T15:32:00Z")
 
         # Hex writes its notes into the export later: a revision of the same artifact.
         self.export(notes=HEX_NOTES, modified="2026-12-18T16:20:00Z")
@@ -1436,9 +1436,9 @@ class HexMeetingsTests(MeetingsHarness):
     def test_a_hex_export_waits_for_macparakeet_and_joins_it(self):
         mid = "CAFE1111-0000"
         self.recording(mid, created="2026-12-18T15:00:00Z", status="recording", turns=None, results=None)
-        self.export(notes=HEX_NOTES)
+        self.export()  # no notes: it waits for MacParakeet's recording all the same
         self.refresh("2026-12-18T15:40:00Z")
-        self.assertEqual(self.ledger()[HEX_ID]["waiting_for"], "macparakeet")
+        self.assertEqual((self.ledger()[HEX_ID]["waiting_for"], self.calls()), ("macparakeet", []))
         self.assertIn("1 awaiting MacParakeet's recording of the same meeting", self.status("meetings")["last_success"]["summary"])
         self.assertEqual(self.status("meetings")["covers_through"], "2026-12-18T15:00:00Z")
         self.recording(mid, created="2026-12-18T15:30:30Z", updated="2026-12-18T15:45:00Z", duration_ms=1_830_000)
@@ -1517,6 +1517,30 @@ class HexMeetingsTests(MeetingsHarness):
         self.evidence_for(HEX_ID, [HEX_COMMITMENT])
         self.refresh("2027-01-21T12:00:00Z")
         self.assertEqual(self.ledger()[HEX_ID]["state"], "processed")
+
+    def test_a_clip_made_as_a_hex_recording_wraps_up_neither_holds_nor_joins_it(self):
+        # A 65-minute standup from 10:04 AM; Hex records until it is stopped, at 11:09:02. A 43-second MacParakeet clip
+        # of something else starts at 11:08:18, inside it, and ends at 11:09:01, as Hex writes its export.
+        standup, clip = "hex-2026-12-22T1504Z", "CAFE9999-0000"
+        self.recording(clip, created="2026-12-22T16:08:18Z", title="Player card flyout", status="recording", turns=None,
+                       results=None)
+        self.export(title="Widget standup", local="Tuesday, December 22, 2026, 10:04 AM", name="2026-12-22 1004",
+                    duration="65:02", modified="2026-12-22T16:09:02Z")
+        self.evidence_for(standup, [HEX_COMMITMENT])
+        self.evidence_for(clip, [DECISION])
+        # The clip is still recording, but it isn't the standup: the standup's evidence lands now.
+        self.refresh("2026-12-22T16:09:10Z")
+        self.assertEqual([c["meeting"] for c in self.calls()], [standup])
+        self.assertEqual(self.ledger()[standup]["state"], "processed")
+        self.assertEqual(self.ledger()[clip]["waiting_for"], "recording")
+        # The clip finishes and is processed on its own; neither recording joins the other.
+        self.recording(clip, created="2026-12-22T16:09:01Z", title="Player card flyout", updated="2026-12-22T16:09:20Z",
+                       duration_ms=42_801)
+        self.refresh("2026-12-22T16:13:00Z")
+        self.assertEqual([c["meeting"] for c in self.calls()], [standup, clip])
+        ledger = self.ledger()
+        self.assertEqual((ledger[standup]["state"], ledger[clip]["state"]), ("processed", "processed"))
+        self.assertNotIn("Also recorded", self.artifact(standup) + self.artifact(clip))
 
     def test_unrelated_meetings_from_both_apps_are_both_processed(self):
         self.recording("CAFE3333-0000", created="2026-12-18T14:30:00Z", duration_ms=1_800_000)  # 9:00 – 9:30 AM

@@ -74,7 +74,7 @@ When Eli corrects an item ("that ask is handled", "ignore that PR", "the failing
 
 ## Meeting evidence
 
-The `meetings` collector leaves one evidence file per meeting in `meetings/`, from MacParakeet and Hex recordings, and `meetings/ledger.json` says which recordings are still pending. A meeting both apps recorded has one evidence file, which names the other recording. Before you rely on a meeting's decisions, commitments or owners, read [its README](collectors/meetings/README.md) for what each status proves.
+The `meetings` collector leaves one evidence file per meeting in `meetings/`, from MacParakeet and Hex recordings, and `meetings/ledger.json` says which recordings are still pending. A Hex meeting's evidence lands on the first run after Hex writes its export, unless it waits (up to an hour) for MacParakeet's unfinished recording of the same meeting; a MacParakeet meeting's can wait 30 minutes for MacParakeet's summary. A meeting both apps recorded has one evidence file, which names the other recording. Before you rely on a meeting's decisions, commitments or owners, read [its README](collectors/meetings/README.md) for what each status proves.
 
 ## Left out
 
