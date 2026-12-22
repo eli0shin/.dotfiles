@@ -133,10 +133,17 @@ install() {
     fi
 }
 
-# The PATH a login session starts from. Cron gives its jobs only
-# /usr/bin:/bin, and the login shell adds no sbin dir, so `dot` would miss
-# system tools such as update-ca-certificates and skip their steps.
-readonly system_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Cron gives its jobs only /usr/bin:/bin, and the login shell adds no sbin
+# dir, so `dot` would miss system tools such as update-ca-certificates and
+# skip their steps. Appends the system dirs missing from PATH, keeping the
+# caller's own dirs and their order.
+with_system_path() {
+    local dir path=${PATH:-}
+    for dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+        [[ ":$path:" == *":$dir:"* ]] || path=${path:+$path:}$dir
+    done
+    echo "$path"
+}
 
 # Cron's run: one dated, appended section of update.log per run.
 run() {
@@ -148,7 +155,7 @@ run() {
     local status=0
     {
         echo "=== $(date -Is) dot update"
-        PATH="$system_path" DOTFILES_DIR="$dotfiles_dir" "$login_shell" -l -c "exec '$dotfiles_dir/dot' update" </dev/null \
+        PATH="$(with_system_path)" DOTFILES_DIR="$dotfiles_dir" "$login_shell" -l -c "exec '$dotfiles_dir/dot' update" </dev/null \
             || status=$?
         echo "=== $(date -Is) dot update exited $status"
     } >> "$log_file" 2>&1
