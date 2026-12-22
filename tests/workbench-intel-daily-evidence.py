@@ -362,6 +362,32 @@ class DailyEvidenceTests(Harness):
         self.assertIn("**Mail from Kim, Lee: Hello**", self.section("Mentions and mail with no reply from Eli seen"))
         self.assertIn("Kim, Lee: Hello", self.status(NAME)["latest_change"]["summary"])
 
+    def test_a_notice_names_only_who_just_wrote_in_an_open_thread_even_when_it_synced_late(self):
+        hello = lambda ident, minute, who: {"id": ident, "date_iso": f"2026-12-18T15:{minute}:00Z", "from": f"{who} <{who}@example.com>", "subject": "Hello", "mailbox": "All Mail"}
+        summary = lambda: self.status(NAME)["latest_change"]["summary"]
+        self.fixtures["mail"].append(hello("934", 22, "Lee"))
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"].append(hello("935", 35, "Kim"))
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(summary(), "1 change; new mail from Kim: Hello")
+        self.fixtures["mail"].append(hello("936", 25, "Ana"))  # written before Kim's, received after
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertEqual(summary(), "1 change; new mail from Ana: Hello")
+        self.assertIn("**Mail from Kim, Ana, Lee: Hello**", self.section("Mentions and mail with no reply from Eli seen"))
+        self.assertIn("unchanged", self.refresh("2026-12-18T17:00:00Z").stdout)
+
+    def test_a_thread_recorded_before_senders_were_kept_is_not_announced_again(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        path = self.workbench / NAME / "ledger.json"
+        ledger = json.loads(path.read_text())
+        for item in ledger["items"].values():
+            if item["kind"] == "mail":
+                for fact in ("wrote", "arrived", "subject"):
+                    item["facts"].pop(fact)
+        path.write_text(json.dumps(ledger, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        self.git("commit", "-qam", "an earlier ledger")
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
+
     def test_new_mail_is_named_in_the_runs_summary(self):
         long = "Action required: " + "the documents you uploaded are incomplete, " * 4 + "due Friday"
         self.refresh("2026-12-18T15:30:00Z")

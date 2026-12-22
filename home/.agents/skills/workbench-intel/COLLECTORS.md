@@ -73,7 +73,7 @@ A run never edits Eli's Workbench checkout. It works in a private git worktree, 
   - The collector keeps an unread source's earlier items as they were, and reads from that source's own `through` (not the run's coverage) once it can, so the missed part is read again and nothing is lost.
   - A run in which no source was read fails instead; it doesn't land a result made only of gaps.
 
-Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_change`, `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
+Consumers read `workbench-intel status --json`, not `status.json` directly. Its `collectors[]` entries carry `state`, `covers_through`, `last_success`, `last_attempt`, `latest_change`, `recent_changes` (the last 1,000 changed runs, oldest first, each with `commit`, `finished`, `summary` and `artifacts`), `consecutive_failures`, `gaps` (from the last success), and `running` or `pending` when set. Coverage comes only from landed results.
 
 ## An unattended Pi collector
 

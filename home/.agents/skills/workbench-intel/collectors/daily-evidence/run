@@ -1026,7 +1026,7 @@ def collect_mail(run: Run) -> None:
     asks: dict[str, dict] = {}
     writers: dict[str, dict[str, datetime]] = {}  # each thread's senders, with when each last wrote
     for message in received:
-        moment, sender, subject = parse(message.get("date_iso")), message.get("from") or "", message.get("subject") or ""
+        moment, sender, subject = parse(message.get("date_iso")), message.get("from") or "", " ".join((message.get("subject") or "").split())
         if not moment or moment < since - OVERLAP or INVITE.match(subject):
             continue
         ident, wanted = message.get("id"), WANTED_AUTOMATED.search(sender)
@@ -1042,7 +1042,7 @@ def collect_mail(run: Run) -> None:
             if expires > run.now:
                 run.updates.append({
                     "key": "mail-notice:" + hashlib.sha1(str(ident).encode()).hexdigest()[:12], "kind": "mail-notice", "state": "observed",
-                    "title": f"Mail from {name}: {" ".join(subject.split())}", "url": f"apple mail export {ident}",
+                    "title": f"Mail from {name}: {subject}", "url": f"apple mail export {ident}",
                     "activity": iso(moment), "expires": iso(expires), "facts": {"id": ident, "from": name},
                 })
             continue
@@ -1051,9 +1051,8 @@ def collect_mail(run: Run) -> None:
         key = mail_key(thread)
         writers.setdefault(key, {})[name] = max(moment, writers.get(key, {}).get(name, moment))
         if key not in asks or moment > parse(asks[key]["activity"]):
-            # The phase names the newest message, so another one in an open thread is a change.
-            asks[key] = {"key": key, "kind": "mail", "title": " ".join(subject.split()), "url": f"apple mail export {ident}",
-                         "phase": f"{name}, {eastern(moment)}", "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name}}
+            asks[key] = {"key": key, "kind": "mail", "title": subject, "url": f"apple mail export {ident}",
+                         "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name, "subject": subject}}
     for key, item in known.items():
         if key not in asks:
             asks[key] = {"key": key, "activity": item.get("activity"), "facts": {"thread": item.get("facts", {}).get("thread", "")}}
@@ -1065,6 +1064,16 @@ def collect_mail(run: Run) -> None:
             names = sorted(writers[key], key=writers[key].get, reverse=True)
             waiting = [n for n in names if not reply or writers[key][n] > reply] or names[:1]
             ask["title"] = f"Mail from {', '.join(waiting)}: {ask['title']}"
+            # Whose mail this run is the first to see. That can be older than the newest, when it synced
+            # late. An item from before `wrote` was kept had seen everything up to its activity.
+            before = run.previous.get(key) or {}
+            wrote, seen = (before.get("facts") or {}).get("wrote"), parse(before.get("activity"))
+            last = lambda n: parse((wrote or {}).get(n)) if wrote is not None else seen
+            arrived = [n for n in waiting if not last(n) or writers[key][n].replace(microsecond=0) > last(n)]
+            ask["facts"]["wrote"] = {**(wrote or {}), **{n: iso(at) for n, at in writers[key].items()}}
+            if arrived:  # the phase moves with each arrival, so mail in a thread already open is a change
+                ask["facts"]["arrived"] = arrived
+                ask["phase"] = "; ".join(f"{n}, {eastern(writers[key][n])}" for n in arrived)
         if reply and moment and reply > moment:
             ask.update({"state": "replied", "resolution": f"Eli replied by mail {eastern(reply)}"})
         else:
@@ -1599,12 +1608,15 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
 # --- the run ----------------------------------------------------------------
 
 
-def new_mail(events: list[dict]) -> str:
+def new_mail(events: list[dict], items: dict) -> str:
     """All of the run's new mail by sender and subject, people's first: the summary is what the Chief of
     Staff is told of a run, so a message left out of it is one the Chief isn't told of."""
     arrived = [e for kind in ("mail", "mail-notice") for e in events
                if e["kind"] == kind and e["change"] in ("new", "reopened", "changed")]
-    return "; new mail from " + "; ".join(e["title"].removeprefix("Mail from ") for e in arrived) if arrived else ""
+    # A thread's title names everyone waiting on Eli; its news is only who just wrote.
+    facts = [(items.get(e["key"]) or {}).get("facts") or {} for e in arrived]
+    named = [f"{', '.join(f['arrived'])}: {f['subject']}" if f.get("arrived") else e["title"].removeprefix("Mail from ") for e, f in zip(arrived, facts)]
+    return "; new mail from " + "; ".join(named) if named else ""
 
 
 def write_result(result: dict) -> None:
@@ -1697,7 +1709,7 @@ def main() -> int:
     gaps = [{"source": name, "state": s["state"], "error": s["error"], "since": s.get("since"), "through": s.get("through")}
             for name, s in run.sources.items() if s.get("state") != "ok"]
     if events:
-        summary = f"{len(events)} change{'s' if len(events) != 1 else ''}" + new_mail(events)
+        summary = f"{len(events)} change{'s' if len(events) != 1 else ''}" + new_mail(events, ledger["items"])
     else:
         summary = f"No changes, {eastern(run.since)} – {eastern(now)}"
     rel = lambda p: str(p.relative_to(workbench))
