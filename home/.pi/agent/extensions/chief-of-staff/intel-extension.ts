@@ -19,7 +19,6 @@ import { join } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { openAssignments } from "./assignments.ts";
 import {
   NOTICE_MARKER,
   applyRound,
@@ -31,7 +30,6 @@ import {
   renderBriefing,
   renderNotice,
   writeIntelState,
-  type IntelNotice,
   type IntelSources,
   type IntelState,
 } from "./intel.ts";
@@ -173,24 +171,6 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
     return state;
   }
 
-  // Open assignments acting on an earlier revision of a meeting in the
-  // notice: correlation for the Chief, not a choice.
-  async function relatedAssignments(state: IntelState, notice: IntelNotice): Promise<string[]> {
-    const meetings = state.journal.filter((change) => notice.seqs.includes(change.seq) && change.kind === "meeting");
-    if (meetings.length === 0) return [];
-    const open = await openAssignments(root()).catch(() => []);
-    const lines: string[] = [];
-    for (const change of meetings) {
-      const prefix = `${change.key.toLowerCase()}@`;
-      const current = change.evidence.toLowerCase();
-      for (const assignment of open) {
-        const earlier = (assignment.evidence ?? []).filter((key) => key.startsWith(prefix) && key !== current && !key.startsWith(`${current}#`));
-        if (earlier.length > 0) lines.push(`${assignment.id} "${assignment.title}" (${assignment.status}) acts on ${earlier.join(", ")}`);
-      }
-    }
-    return lines;
-  }
-
   // Sends the notice due, as Chief mail is sent: steering a running turn,
   // starting one when idle.
   async function deliver(ctx: ExtensionContext, state: IntelState, seen: Set<string>): Promise<void> {
@@ -201,7 +181,7 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
     const last = sent.get(notice.id) ?? notice.sentAt;
     if (last !== undefined && now() - last < RESEND_MS) return;
     const count = notice.seqs.length;
-    const content = renderNotice(state, notice, { related: await relatedAssignments(state, notice) });
+    const content = renderNotice(state, notice);
     try {
       pi.sendMessage(
         { customType: INTEL_MESSAGE_TYPE, content, display: true, details: { label: `intel-notice · ${count} change${count === 1 ? "" : "s"}`, notice: notice.id } },

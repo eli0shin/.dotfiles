@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import { createAssignment } from "../chief-of-staff/assignments.ts";
 import {
   applyRound,
   confirmNotices,
@@ -575,36 +574,6 @@ test("read_briefing moves only the Chief's receipt, and takes a time", async () 
     await chief.tick();
     await settleQueue();
     assert.equal(chief.sent.length, 1);
-  } finally {
-    await chief.shutdown();
-    chief.release();
-  }
-});
-
-test("a revised meeting gets new evidence keys, and its notice names open work on the earlier revision", async () => {
-  const wb = workbench();
-  const root = mkdtempSync(join(tempRoot, "state-"));
-  const clock = { now: minutes(0) };
-  const chief = piSession("chief-intel-revision", wb, root, clock);
-  try {
-    meeting(wb);
-    await chief.start();
-    await chief.tick();
-    await createAssignment(root, {
-      kind: "errand", title: "Draft the rollout note", task: "Draft it.",
-      evidence: ["meeting:rec-1@r1#C1"], reports: true, launched: true,
-      owner: { key: "machine-here/errand-1", machineId: "machine-here", sessionId: "errand-1", local: true },
-    });
-    meeting(wb, 2, [
-      { id: "C1", kind: "commitment", statement: "Pat reviews the widget copy.", owner: "Others 1", owner_status: "verified" },
-      { id: "C2", kind: "commitment", statement: "Eli drafts the rollout note.", owner: "Eli", owner_status: "verified" },
-    ]);
-    clock.now = minutes(10);
-    await chief.tick();
-    await settleQueue();
-    const content = chief.sent.at(-1)!.message.content as string;
-    assert.match(content, /Meeting "Synthetic sync" \(2026-12-18T14:00:00Z\): evidence, revision 2\. · meetings\/2026-12-18-1400-abcd1234\.md · evidence `meeting:rec-1@r2`/);
-    assert.match(content, /Open assignments acting on an earlier revision of these meetings[\s\S]*- a1 "Draft the rollout note" \(prepared\) acts on meeting:rec-1@r1#c1/);
   } finally {
     await chief.shutdown();
     chief.release();

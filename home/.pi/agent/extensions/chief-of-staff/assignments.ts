@@ -20,12 +20,9 @@ export type AssignmentKind = (typeof ASSIGNMENT_KINDS)[number];
 
 // prepared: written, nothing sent or started yet. dispatched: sent or
 // started, not yet in the owner's conversation. working: the owner has it.
-// help: the owner asked the Chief for something. reported: a result came
-// back for the Chief to check. review: a result is ready for the user's
-// hands-on review, and stays open until the user has acted on it. failed:
-// the launch or a run failed. stopped: the owner stopped, or never got it,
-// without returning a result.
-export const OPEN_STATUSES = ["prepared", "dispatched", "working", "help", "reported", "review", "failed", "stopped"] as const;
+// help: the owner asked the Chief for something. failed: the launch or a
+// run failed. stopped: the owner's Pi exited, or never got it.
+export const OPEN_STATUSES = ["prepared", "dispatched", "working", "help", "failed", "stopped"] as const;
 export const CLOSED_STATUSES = ["done", "cancelled"] as const;
 export type OpenStatus = (typeof OPEN_STATUSES)[number];
 export type AssignmentStatus = OpenStatus | (typeof CLOSED_STATUSES)[number];
@@ -81,28 +78,22 @@ export type Assignment = {
   title: string;
   task: string;
   destination?: string;
-  handsOn: boolean;
   // Who directs it now, when the user has ever taken it over (direction.ts).
-  // Apart from handsOn, which holds a result for the user's review.
   direction?: AssignmentDirection;
   quotes: Quote[];
   map?: string;
-  // The background evidence it acts on, such as a meeting's
-  // meeting:<recording>@r<revision>#C2, recorded so the other assignments on
-  // the same evidence can be named.
-  evidence?: string[];
   owner: AssignmentOwner;
   place: AssignmentPlace;
   // The owner's own Pi reports each settled or failed run and its exit
   // (errands and ordinary sessions). An orchestrator writes only on purpose,
-  // but for a usage-limit pause, which every owner's Pi reports.
+  // but for a usage-limit pause, which every owner's Pi reports. As it was
+  // at dispatch: the owner's Pi goes by its role at each run.
   reports: boolean;
   // Started by the Chief, so it can be started again in the same session.
   launched: boolean;
   status: AssignmentStatus;
   createdAt: number;
   updatedAt: number;
-  launchedAt?: number;
   // The Chief's messages carrying it, the assignment first, and those not
   // yet delivered or cancelled.
   messages: string[];
@@ -117,7 +108,6 @@ export type AssignmentBrief = {
   kind: AssignmentKind;
   title: string;
   destination?: string;
-  handsOn: boolean;
   reports: boolean;
   // The Chief's view of who directs it.
   direction?: AssignmentDirection;
@@ -127,25 +117,10 @@ const MAX_EVENTS = 200;
 const MAX_TITLE = 200;
 const MAX_FIELD = 4_000;
 const MAX_TASK = 12_000;
-const MAX_EVIDENCE = 12;
 const ASSIGNMENT_ID = /^a[1-9]\d{0,8}$/;
 
 export function isAssignmentId(value: unknown): value is string {
   return typeof value === "string" && ASSIGNMENT_ID.test(value);
-}
-
-// Evidence keys compare without case or surrounding space.
-export function evidenceKey(key: string): string {
-  return key.trim().toLowerCase();
-}
-
-// Assignments already acting on any of these evidence keys, open ones first.
-export function sameEvidence(assignments: Assignment[], keys: string[] | undefined): Assignment[] {
-  const wanted = new Set((keys ?? []).map(evidenceKey).filter(Boolean));
-  if (wanted.size === 0) return [];
-  return assignments
-    .filter((assignment) => (assignment.evidence ?? []).some((key) => wanted.has(evidenceKey(key))))
-    .sort((a, b) => Number(isOpen(b.status)) - Number(isOpen(a.status)) || b.createdAt - a.createdAt);
 }
 
 export function isOpen(status: AssignmentStatus): status is OpenStatus {
@@ -165,7 +140,7 @@ export function isAssignmentBrief(value: unknown): value is AssignmentBrief {
     (ASSIGNMENT_KINDS as readonly unknown[]).includes(value.kind) &&
     typeof value.title === "string" &&
     (value.destination === undefined || typeof value.destination === "string") &&
-    typeof value.handsOn === "boolean" && typeof value.reports === "boolean" &&
+    typeof value.reports === "boolean" &&
     (value.direction === undefined || isAssignmentDirection(value.direction));
 }
 
@@ -176,6 +151,13 @@ function isAssignment(value: unknown): value is Assignment {
     isObject(value.owner) && typeof value.owner.key === "string" &&
     typeof value.status === "string" && Array.isArray(value.events) &&
     Array.isArray(value.messages) && Array.isArray(value.pending);
+}
+
+// Assignments written before 2026-12-21 can hold two statuses that said a
+// result was back; to every reader their owner still has them.
+function stored(value: unknown): Assignment | undefined {
+  if (!isAssignment(value)) return undefined;
+  return ["reported", "review"].includes(value.status) ? { ...value, status: "working" } : value;
 }
 
 export function assignmentsDirectory(root: string): string {
@@ -234,10 +216,8 @@ export type AssignmentDraft = {
   title: string;
   task: string;
   destination?: string;
-  handsOn?: boolean;
   quotes?: Quote[];
   map?: string;
-  evidence?: string[];
   owner: AssignmentOwner;
   place?: AssignmentPlace;
   reports: boolean;
@@ -252,9 +232,7 @@ export function checkDraft(draft: AssignmentDraft): AssignmentDraft {
   if (!task) throw new Error("The assignment needs its task: what the session is to do");
   const destination = clean(draft.destination, MAX_FIELD, "destination") || undefined;
   const map = clean(draft.map, MAX_TITLE, "map") || undefined;
-  const evidence = [...new Set((draft.evidence ?? []).map((key) => evidenceKey(clean(key, MAX_TITLE, "evidence key"))).filter(Boolean))];
-  if (evidence.length > MAX_EVIDENCE) throw new Error(`At most ${MAX_EVIDENCE} evidence keys fit in one assignment`);
-  return { ...draft, title, task, destination, map, evidence };
+  return { ...draft, title, task, destination, map };
 }
 
 // Writes a new assignment, prepared, with the next free id. check sees the
@@ -282,10 +260,8 @@ export async function createAssignment(
       title: draft.title,
       task: draft.task,
       ...(draft.destination ? { destination: draft.destination } : {}),
-      handsOn: draft.handsOn ?? false,
       quotes: draft.quotes ?? [],
       ...(draft.map ? { map: draft.map } : {}),
-      ...(draft.evidence && draft.evidence.length > 0 ? { evidence: draft.evidence } : {}),
       owner: draft.owner,
       place: draft.place ?? {},
       reports: draft.reports,
@@ -308,8 +284,8 @@ export async function createAssignment(
 export async function readAssignment(root: string, id: string): Promise<Assignment | undefined> {
   if (!isAssignmentId(id)) return undefined;
   for (const open of [true, false]) {
-    const value = await readJson(pathOf(root, id, open));
-    if (isAssignment(value)) return value;
+    const value = stored(await readJson(pathOf(root, id, open)));
+    if (value) return value;
   }
   return undefined;
 }
@@ -340,8 +316,8 @@ async function readFolder(root: string, open: boolean): Promise<Assignment[]> {
   }
   const items: Assignment[] = [];
   for (const name of names) {
-    const value = await readJson(join(assignmentsDirectory(root), open ? "open" : "closed", name));
-    if (isAssignment(value) && `${value.id}.json` === name && isOpen(value.status) === open) items.push(value);
+    const value = stored(await readJson(join(assignmentsDirectory(root), open ? "open" : "closed", name)));
+    if (value && `${value.id}.json` === name && isOpen(value.status) === open) items.push(value);
   }
   return items.sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
 }
@@ -393,7 +369,6 @@ export function brief(assignment: Assignment): AssignmentBrief {
     kind: assignment.kind,
     title: assignment.title,
     ...(assignment.destination ? { destination: assignment.destination } : {}),
-    handsOn: assignment.handsOn,
     reports: assignment.reports,
     ...(assignment.direction ? { direction: { ...assignment.direction } } : {}),
   };
@@ -403,7 +378,7 @@ const UNFINISHED: readonly AssignmentStatus[] = ["prepared", "dispatched", "work
 
 export type Applied = { changed: boolean; previous: AssignmentStatus };
 
-// A message from the owner, applied once (keyed by its ID). A result
+// A message from the owner, applied once (keyed by its ID). A reply
 // reopens an assignment recorded as stopped or failed: the report was late,
 // not lost. A resolved assignment keeps its resolution and records it.
 export function applyOwnerMessage(assignment: Assignment, record: MailRecord, now = Date.now()): Applied {
@@ -426,8 +401,7 @@ export function applyOwnerMessage(assignment: Assignment, record: MailRecord, no
   }
   if (record.report === "failed") {
     addEvent(assignment, "failed", line, { at: now, messageId: record.id });
-    // A result already back stands, and a hands-on review stays pending.
-    if (assignment.status !== "reported" && assignment.status !== "review") setStatus(assignment, "failed", now);
+    setStatus(assignment, "failed", now);
     return { changed: true, previous };
   }
   if (!record.report && record.expectsReply) {
@@ -441,9 +415,9 @@ export function applyOwnerMessage(assignment: Assignment, record: MailRecord, no
     addEvent(assignment, "report", line, { at: now, messageId: record.id });
     return { changed: true, previous };
   }
-  const late = previous === "stopped" || previous === "failed" ? `it had been recorded ${previous}; it is open again with this result` : undefined;
+  const late = previous === "stopped" || previous === "failed" ? `it had been recorded ${previous}; it is open again` : undefined;
   addEvent(assignment, late ? "late" : "report", line, { at: now, messageId: record.id, ...(late ? { late } : {}) });
-  setStatus(assignment, assignment.handsOn ? "review" : "reported", now);
+  setStatus(assignment, "working", now);
   return { changed: true, previous };
 }
 
@@ -468,8 +442,7 @@ export function applyDirectionMessage(assignment: Assignment, record: MailRecord
     assignment.direction = { director: "chief-of-staff", since: record.createdAt, by: "session", ...(handsOnSince ? { handsOnSince } : {}) };
   }
   addEvent(assignment, "handed-back", `Handed back with its handoff: ${record.text.trim().split("\n").find((line) => line.trim() && !line.startsWith("The user handed"))?.slice(0, 200) ?? ""}`, { at: now, messageId: record.id });
-  // The handoff is a result for the Chief to check, or for the user's review.
-  if (isOpen(assignment.status)) setStatus(assignment, assignment.handsOn ? "review" : "reported", now);
+  if (isOpen(assignment.status)) setStatus(assignment, "working", now);
   return true;
 }
 
@@ -485,13 +458,7 @@ export function applyDelivery(assignment: Assignment, record: MailRecord, now = 
     addEvent(assignment, late ? "late" : "delivered",
       `${first ? "The assignment" : "A follow-up"} reached the owner's conversation${late ? ` after it was recorded ${assignment.status}` : ""}.`,
       { at: now, messageId: record.id });
-    // A follow-up, such as a change the user asked for during a hands-on
-    // review, puts the owner back to work; its next result is reviewed again.
-    // A receipt that arrives after a result written later (IDs sort by
-    // time) leaves the result standing.
-    const result = [...assignment.events].reverse().find((event) => (event.kind === "report" || event.kind === "late") && event.messageId);
-    const superseded = (assignment.status === "reported" || assignment.status === "review") && result?.messageId && result.messageId > record.id;
-    if (isOpen(assignment.status) && !superseded) setStatus(assignment, "working", now);
+    if (isOpen(assignment.status)) setStatus(assignment, "working", now);
     return false;
   }
   if (record.cancelledAt) {
@@ -503,20 +470,6 @@ export function applyDelivery(assignment: Assignment, record: MailRecord, now = 
     return isOpen(assignment.status);
   }
   return false;
-}
-
-// The owner's Pi is not running and the assignment has no result. Returns
-// true when that changed its status. The Chief gets a notice when a launch
-// was never confirmed, or a reporting owner stopped; an orchestrator that
-// stopped shows in the assignment's state.
-export function applyAbsence(assignment: Assignment, why: string, now = Date.now()): boolean {
-  if (!UNFINISHED.includes(assignment.status)) return false;
-  const never = assignment.status === "prepared";
-  addEvent(assignment, "stopped", never
-    ? `Its launch was never confirmed: ${why}.`
-    : `Its session stopped without returning a result: ${why}.`, { at: now, notice: never || assignment.reports });
-  setStatus(assignment, never ? "failed" : "stopped", now);
-  return true;
 }
 
 export function resolveAssignment(assignment: Assignment, outcome: "done" | "cancelled", note: string, now = Date.now()): void {
@@ -547,10 +500,8 @@ const STATUS_WORDS: Record<AssignmentStatus, string> = {
   dispatched: "sent, not yet in the owner's conversation",
   working: "the owner has it",
   help: "the owner asked you for something",
-  reported: "a result came back for you to check",
-  review: "ready for the user's hands-on review; open until they have acted on it",
   failed: "failed",
-  stopped: "stopped without returning a result",
+  stopped: "its session stopped, or never got it",
   done: "done",
   cancelled: "cancelled",
 };
@@ -563,9 +514,6 @@ export function kindWords(kind: AssignmentKind): string {
   return kind === "errand" ? "errand" : kind === "orchestrator" ? "new orchestrator" : "routed to a session";
 }
 
-// Prepare-only work stays prepared until the user has reviewed it.
-export const HANDS_ON = "Hands-on review: the user reviews the result in person before it is final. Prepare it and stop there; the final step (submit, send, merge, publish) waits for the user's approval.";
-
 // The message that hands the assignment to its owner.
 export function assignmentText(assignment: Assignment, peerTool: string): string {
   const lines = [`Assignment ${assignment.id}: ${assignment.title}`, "", assignment.task];
@@ -574,7 +522,6 @@ export function assignmentText(assignment: Assignment, peerTool: string): string
     ...(assignment.destination ? [`Deliver it to: ${assignment.destination}`] : []),
   ];
   if (pointers.length > 0) lines.push("", ...pointers);
-  if (assignment.handsOn) lines.push("", HANDS_ON);
   lines.push("", assignment.reports
     ? "Reporting: when you finish, or cannot go on, end your turn with the result or what blocks you; the reply that ends each of your turns reaches the Chief of Staff on its own."
     : `Reporting: send the Chief of Staff the result or a blocker with ${peerTool}. Your turns, their errors and your exit are not sent to it; a usage-limit pause is.`);
@@ -590,8 +537,6 @@ export function describeAssignment(assignment: Assignment, options: { where?: st
   if (options.where) lines.push(`  where: ${options.where}`);
   if (assignment.destination) lines.push(`  destination: ${assignment.destination}`);
   if (assignment.map) lines.push(`  map: ${assignment.map}`);
-  if ((assignment.evidence ?? []).length > 0) lines.push(`  evidence: ${assignment.evidence!.join(", ")}`);
-  if (assignment.handsOn) lines.push("  hands-on review by the user before it is final");
   const direction = assignment.direction;
   if (direction?.director === "user") {
     lines.push(`  the user directs it, since ${time(direction.since)} (they took it over in ${direction.by === "session" ? "its session" : "your conversation"}); it comes back to you with a handoff`);

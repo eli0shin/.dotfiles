@@ -27,7 +27,6 @@ import { handsOnLabelPublisher, type HandsOnLabel } from "../hands-on/label.ts";
 import {
   addEvent,
   allAssignments,
-  applyAbsence,
   applyDelivery,
   applyDirectionMessage,
   applyOwnerMessage,
@@ -36,14 +35,12 @@ import {
   createAssignment,
   describeAssignment,
   discardAssignment,
-  HANDS_ON,
   isOpen,
   kindWords,
   noticeKey,
   openAssignments,
   pendingNotices,
   readAssignment,
-  sameEvidence,
   resolveAssignment,
   statusWords,
   writeAssignment,
@@ -132,10 +129,6 @@ const TICK_MS = 5_000;
 // has queued mail for it.
 const REMOTE_INTERVAL_MS = 30_000;
 const MAX_OPEN_LISTED = 20;
-// How often the Chief checks that the owners of unfinished assignments still
-// run, and how long a new session has to show up in the roster.
-const LIVENESS_INTERVAL_MS = 30_000;
-const LAUNCH_GRACE_MS = 90_000;
 const ERRAND_SPACE = "Chief of Staff errands";
 const MAX_REPORT_TEXT = MAX_MAIL_TEXT - 500;
 
@@ -167,7 +160,6 @@ export function assignmentGuidance(assignments: AssignmentBrief[], directions: R
   const items = assignments.map((item) => {
     const lines = [`### Assignment ${item.id}: ${item.title}`];
     if (item.destination) lines.push(`Deliver it to: ${item.destination}`);
-    if (item.handsOn) lines.push(HANDS_ON);
     const direction = directions[item.id];
     if (direction?.director === "user") {
       lines.push(`Direction: the user took this assignment over at ${directionTime(direction.since)}, ${direction.by === "session" ? "in this conversation" : "in the Chief's conversation"}, and directs it here; they decide. The Chief's messages about it wait and your runs on it are not reported. When the user hands it back ("report to the Chief of Staff again"), call ${DIRECTION_TOOL} with user_directs false and your handoff. A question, a pause or time passing does not hand it back.`);
@@ -233,8 +225,6 @@ export type MailDependencies = {
   remoteIntervalMs?: number;
   launcher?: Launcher;
   focus?: Focus;
-  livenessIntervalMs?: number;
-  launchGraceMs?: number;
   newSessionId?: () => string;
   home?: () => string;
 };
@@ -319,9 +309,6 @@ function assignmentLines(record: MailRecord, context: AssignmentContext): string
     lines.push("Direction: the user handed it back to you in that session. This message is its handoff: what changed while the user directed it, and where it stands.");
   } else if (assignment.direction?.director === "user") {
     lines.push(`Direction: the user directs it in that session, since ${time(assignment.direction.since)}.`);
-  }
-  if (assignment.status === "review") {
-    lines.push(`Hands-on: the user reviews it before it is final. It stays open until they have acted on it; ${GO_TOOL} gives the place to send them, and ${RESOLVE_TOOL} records the outcome.`);
   }
   return lines;
 }
@@ -419,8 +406,8 @@ export function placeOf(assignment: Assignment, link: PeerLink | undefined): str
   return parts.join(" · ");
 }
 
-// A harness notice about an assignment that no message carries: a launch
-// never confirmed, a session that stopped, an assignment that never arrived.
+// A harness notice about an assignment that no message carries: one that
+// never arrived.
 export function noticeBlock(assignment: Assignment, event: AssignmentEvent, where: string): string {
   const next = assignment.status === "stopped" || assignment.status === "failed"
     ? assignment.launched
@@ -502,8 +489,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   const remoteInterval = dependencies.remoteIntervalMs ?? REMOTE_INTERVAL_MS;
   const launcher = dependencies.launcher ?? hcLauncher();
   const focus = dependencies.focus ?? hordeFocus();
-  const livenessInterval = dependencies.livenessIntervalMs ?? LIVENESS_INTERVAL_MS;
-  const launchGrace = dependencies.launchGraceMs ?? LAUNCH_GRACE_MS;
   const newSessionId = dependencies.newSessionId ?? randomUUID;
   const homeOf = dependencies.home ?? homedir;
   const token = randomUUID();
@@ -541,10 +526,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // carried it on after a retry or a queued message: a report is about what
   // the run wrote after it.
   let runStart = 0;
-  // The Chief's liveness check: when it last ran, and the owners it found
-  // missing once (a second miss in a row stops the assignment).
-  let lastLiveness = 0;
-  const absent = new Map<string, number>();
 
   let queue: Promise<unknown> = Promise.resolve();
   const serialized = <T>(work: () => Promise<T>): Promise<T> => {
@@ -933,84 +914,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }
   }
 
-  // Whether the owners of unfinished assignments still run. A machine whose
-  // sessions are unknown says nothing; a session must be missing twice in a
-  // row, and a new one gets time to start.
-  async function checkLiveness(): Promise<void> {
-    const root = rootOf();
-    const now = Date.now();
-    if (now - lastLiveness < livenessInterval) return;
-    const unfinished = (assignment: Assignment) => ["prepared", "dispatched", "working", "help"].includes(assignment.status);
-    if (!(await serialized(() => openAssignments(root))).some(unfinished)) {
-      absent.clear();
-      return;
-    }
-    lastLiveness = now;
-    let listing: Roster;
-    try {
-      listing = await roster();
-    } catch (error) {
-      lastError = `pi-roster: ${message(error)}`;
-      return;
-    }
-    await serialized(async () => {
-      let rolesChanged = false;
-      for (const assignment of await openAssignments(root)) {
-        if (!unfinished(assignment)) {
-          absent.delete(assignment.id);
-          continue;
-        }
-        const machine = listing.machines.find((candidate) => candidate.id === assignment.owner.machineId);
-        if (!machine?.sessions_known) {
-          absent.delete(assignment.id);
-          continue;
-        }
-        const copies = listing.sessions.filter((session) => session.session.key === assignment.owner.key);
-        const live = copies[0];
-        if (live) {
-          absent.delete(assignment.id);
-          let changed = false;
-          if (assignment.place.terminal !== live.terminal) {
-            assignment.place = { ...assignment.place, terminal: live.terminal };
-            changed = true;
-          }
-          // It reports while its session is not an orchestrator, as at
-          // dispatch: one made an orchestrator since writes only on purpose,
-          // and one that stopped orchestrating reports again. A role the
-          // roster can't read says neither.
-          const known = copies.filter((session) => session.role !== "unknown");
-          const reports = known.length === 0
-            ? assignment.reports
-            : assignment.kind !== "orchestrator" && !known.some((session) => session.role === "orchestrator");
-          if (assignment.reports !== reports) {
-            assignment.reports = reports;
-            changed = true;
-            rolesChanged = true;
-          }
-          if (changed) await writeAssignment(root, assignment);
-          continue;
-        }
-        const since = assignment.launchedAt ?? assignment.createdAt;
-        if ((assignment.status === "prepared" || assignment.status === "dispatched") && now - since < launchGrace) continue;
-        if (!absent.has(assignment.id)) {
-          absent.set(assignment.id, now);
-          continue;
-        }
-        absent.delete(assignment.id);
-        const where = machine.local ? "this machine" : `machine ${machine.name ?? machine.id}`;
-        if (applyAbsence(assignment, `no Pi runs session ${assignment.owner.sessionId} on ${where}`, now)) {
-          await writeAssignment(root, assignment);
-        }
-      }
-      // The session's own briefs follow.
-      if (rolesChanged) {
-        const state = await readChiefMailState(root);
-        await refreshBriefs(root, state);
-        await writeChiefMailState(root, state);
-      }
-    });
-  }
-
   async function deliverToPeer(ctx: ExtensionContext): Promise<void> {
     if (!peerLink || !sessionId) return;
     const root = rootOf();
@@ -1093,7 +996,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (result.problems.length > 0) lastError = result.problems.join("; ");
         if (disposed || side !== "chief") return;
         await serialized(trackDeliveries);
-        await checkLiveness();
         if (disposed || side !== "chief" || chiefRole(sessionId) !== "held") return;
         await serialized(() => deliverToChief(ctx));
       } else if (side === "peer") {
@@ -1516,9 +1418,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (isOpen(current.status)) current.status = "failed";
       } else {
         current.place = { ...current.place, terminal: result.terminal, spaceId: result.spaceId, tabId: result.tabId, space: spec.space };
-        current.launchedAt = Date.now();
-        // Until a message it carries is in the new session's conversation,
-        // the session has time to start before it counts as missing.
         if (isOpen(current.status)) current.status = current.pending.length > 0 ? "dispatched" : "working";
         addEvent(current, resumed ? "resumed" : "launched",
           `Started in Horde space "${spec.space}" on ${spec.machine.local ? "this machine" : `machine ${spec.machine.name}`}, terminal ${result.terminal}${result.warning ? `; ${result.warning}` : ""}.`);
@@ -1527,7 +1426,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       return current;
     });
     if (failure) throw new Error(`Recorded ${assignment.id}, but its session did not start: ${failure}. ${RESUME_TOOL} tries again; ${RESOLVE_TOOL} cancels it.`);
-    absent.delete(assignment.id);
     void tick();
     return updated;
   }
@@ -1536,9 +1434,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     title: string;
     task: string;
     destination?: string;
-    hands_on?: boolean;
     quotes?: Quote[];
-    evidence?: string[];
   };
 
   function draftOf(params: DelegateParams, rest: Pick<AssignmentDraft, "kind" | "owner" | "place" | "reports" | "launched" | "map">): AssignmentDraft {
@@ -1546,23 +1442,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       title: params.title,
       task: params.task,
       destination: params.destination,
-      handsOn: params.hands_on === true,
       quotes: params.quotes,
-      evidence: params.evidence,
       ...rest,
     };
   }
 
   async function localDirectory(path: string): Promise<void> {
     if (!(await stat(path).catch(() => undefined))?.isDirectory()) throw new Error(`${path} is not a folder on this machine`);
-  }
-
-  // Other assignments on the same evidence, for the Chief to weigh: they
-  // never stop a dispatch.
-  async function evidenceNote(assignment: Assignment): Promise<string> {
-    const others = sameEvidence(await allAssignments(rootOf()), assignment.evidence).filter((other) => other.id !== assignment.id);
-    if (others.length === 0) return "";
-    return ` Other assignments on the same evidence: ${others.map((other) => `${other.id} ("${other.title}", ${other.status}${other.resolution ? `: ${other.resolution.note}` : ""}) on ${(other.evidence ?? []).join(", ")}`).join("; ")}.`;
   }
 
   function ownedNote(others: Assignment[]): string {
@@ -1585,7 +1471,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do the questions it asks the user, its failures and its stopping.${started.handsOn ? " Its result waits for the user's hands-on review." : ""} ${GO_TOOL} gives the user the way there.${await evidenceNote(started)}`;
+    return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do the questions it asks the user, its failures and its stopping. ${GO_TOOL} gives the user the way there.`;
   }
 
   // An effort usually starts with no map: its orchestrator writes one with
@@ -1613,16 +1499,14 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       title,
       task: task || `Orchestrate the project map ${map} from ${cwd}.`,
       destination: params.destination,
-      hands_on: params.hands_on,
       quotes: params.quotes,
-      evidence: params.evidence,
     }, { kind: "orchestrator", owner, ...(map ? { map } : {}), place: { cwd, space }, reports: false, launched: true }),
     { role: "orchestrator", title, cwd, ...(machine.name ? { machineName: machine.name } : {}) });
     const started = await launchOwner(assignment, {
       sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
-    return `Recorded and started orchestrator ${started.id}${map ? ` for map ${map}` : ""}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns ${map ? "its" : "the effort's map, which it writes with the user, and its"} tickets, workers, PRs and reviews, asks the user its own questions, and writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.${await evidenceNote(started)}`;
+    return `Recorded and started orchestrator ${started.id}${map ? ` for map ${map}` : ""}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns ${map ? "its" : "the effort's map, which it writes with the user, and its"} tickets, workers, PRs and reviews, asks the user its own questions, and writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${LIST_TOOL}.`;
   }
 
   async function assignSession(params: DelegateParams & { session: string; map?: string }): Promise<string> {
@@ -1644,7 +1528,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       launched: false,
     }), labelOf(session));
     const link = (await serialized(() => readChiefMailState(root))).links[key];
-    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${ASSIGNMENTS_TOOL} and ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}${await evidenceNote(assignment)}`;
+    return `Recorded ${assignment.id} and queued it for ${link ? describePeer(link) : key}.${ownedNote(others)} ${orchestrator ? `An orchestrator writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${LIST_TOOL}.` : "The reply each of its runs ends with comes back to you, as do its questions, failures and its stopping."}`;
   }
 
   async function listAssignments(all: boolean): Promise<string> {
@@ -1676,7 +1560,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       await writeAssignment(root, assignment);
       await refreshBriefs(root, state);
       await writeChiefMailState(root, state);
-      absent.delete(assignment.id);
       return `${assignment.id} ("${assignment.title}") is ${params.outcome}. Its session keeps running and stays linked; it stops reporting on ${assignment.id}.`;
     });
   }
@@ -1754,8 +1637,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       lines.push(`Session: not running now${listing ? "" : " as far as known (pi-roster failed)"}; last at ${placeOf(assignment, undefined)}.${assignment.launched && isOpen(assignment.status) ? ` ${RESUME_TOOL} starts it again.` : ""}`);
     }
     lines.push(`Destination: ${assignment.destination ?? "none given; the result is in its session"}`);
-    if (assignment.status === "review") lines.push("Why: its result waits for the user's hands-on review there.");
-    else if (assignment.status === "help") lines.push("Why: it asked for something; the user may want to answer it there.");
+    if (assignment.status === "help") lines.push("Why: it asked for something; the user may want to answer it there.");
     if (!params.focus) {
       lines.push("Horde's focus was left alone.");
       return lines.join("\n");
@@ -1832,7 +1714,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
 
   // A usage limit stops the whole session, so like its exit it is told for
   // every assignment it owns, whoever directs it. An orchestrator's is told
-  // too: it can't write while it is paused, and the roster doesn't show it.
+  // too: it can't write while it is paused.
   async function reportPause(pause: QuotaWait): Promise<void> {
     if (!sessionId) return;
     const root = rootOf();
@@ -1904,13 +1786,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     await queueToChief(root, sessionId, { text: clipped, assignment: current.id, report: failed ? "failed" : "settled" });
   }
 
-  // Whether this session reports an assignment on its own now: one recorded
-  // as reporting, while this session is not an orchestrator. A session made
-  // an orchestrator after the work reached it writes only on purpose too.
+  // Whether this session reports an assignment on its own now: while it is
+  // not an orchestrator, whatever it was at dispatch, except on work an
+  // orchestrator was started for.
   // PR Watch may shut down first and clear the role; its last value stands.
   function reportsNow(item: AssignmentBrief): boolean {
     const orchestrator = prWatchHolds(sessionId) === undefined ? wasOrchestrator : coordinationRole(sessionId) === "orchestrator";
-    return item.reports && !orchestrator;
+    return item.kind !== "orchestrator" && !orchestrator;
   }
 
   // The role PR Watch last showed while it held this session, kept as it
@@ -1922,8 +1804,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   }
 
   // Its Pi is exiting while it owns assignments that report: the Chief hears
-  // so, rather than finding out from the roster later. An orchestrator's
-  // exit is left to the roster and the assignment's state.
+  // so. An orchestrator's exit is not reported.
   async function reportStop(reason: string): Promise<void> {
     if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
     const root = rootOf();
@@ -1944,9 +1825,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     title: Type.String({ description: "A few words naming the work, shown on its tab." }),
     task: Type.String({ description: "The work as the user asked for it, and the sources it rests on. How it gets done is the owner's: an orchestrator already has its process, and its reviews, PRs and merges follow it." }),
     destination: Type.Optional(Type.String({ description: "Where the result lands: a file, form, ticket, document or URL." })),
-    hands_on: Type.Optional(Type.Boolean({ description: "True when the user reviews the result in person before it is final, such as a form to check before it is submitted. It then stays open after its result arrives until you resolve it with the user." })),
     quotes: Type.Optional(Type.Array(QuoteSchema, { maxItems: MAX_QUOTES, description: "The user's decisions for this work, in their words, with where they said them." })),
-    evidence: Type.Optional(Type.Array(Type.String(), { description: "The evidence keys this acts on, as an <intel-notice> or read_briefing gives them: meeting:<recording>@r<revision> (with #<item id> for an item in that meeting's file), material:<collector>:<artifact>, collector:<name> or question:<store>/<id>. They are recorded with the assignment, and list_assignments and this tool's result name other assignments on the same evidence." })),
   };
 
   function textResult(text: string) {
@@ -1979,9 +1858,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       task: Type.Optional(delegateParameters.task),
       map: Type.Optional(Type.String({ description: "The effort's map ticket, as the repository's Tickets project names it, only when the effort already has one. A new effort has none: its orchestrator writes it." })),
       destination: delegateParameters.destination,
-      hands_on: delegateParameters.hands_on,
       quotes: delegateParameters.quotes,
-      evidence: delegateParameters.evidence,
       machine: Type.Optional(Type.String({ description: "The machine to run it on, by its name in list_sessions; this machine when left out." })),
     }),
     executionMode: "sequential",
@@ -2023,7 +1900,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   pi.registerTool({
     name: RESOLVE_TOOL,
     label: "Resolve assignment",
-    description: "Record that an assignment is done (its result accepted) or cancelled (called off). A delivered or answered message never resolves one. One waiting on the user's hands-on review is resolved only once the user has acted on it.",
+    description: "Record that an assignment is done (its result accepted) or cancelled (called off). A delivered or answered message never resolves one.",
     parameters: Type.Object({
       assignment: Type.String({ description: "The assignment's id, such as a3." }),
       outcome: Type.Unsafe<"done" | "cancelled">(StringEnum(["done", "cancelled"] as const, { description: "done: the result is accepted. cancelled: the work is called off." })),
@@ -2167,7 +2044,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   pi.registerTool({
     name: SET_DIRECTION_TOOL,
     label: "Assignment direction",
-    description: `Record who directs an assignment, when the user says so to you. user_directs true when the user takes it over themselves in its session ("I'll go hands-on with the form"): from then your messages about it wait, its runs are not reported, and you neither resolve nor unlink it. user_directs false when they hand it back to you ("take it back"): its session sends one handoff. A question about it is not taking it over; time passing never hands it back. Apart from hands_on, which holds a result for the user's review.`,
+    description: `Record who directs an assignment, when the user says so to you. user_directs true when the user takes it over themselves in its session ("I'll go hands-on with the form"): from then your messages about it wait, its runs are not reported, and you neither resolve nor unlink it. user_directs false when they hand it back to you ("take it back"): its session sends one handoff. A question about it is not taking it over; time passing never hands it back.`,
     parameters: Type.Object({
       assignment: Type.String({ description: "The assignment's id, such as a3." }),
       user_directs: Type.Boolean({ description: "true: the user directs it from now. false: they hand it back to you." }),

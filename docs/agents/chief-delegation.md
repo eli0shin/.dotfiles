@@ -18,9 +18,9 @@ Work the Workbench Chief of Staff hands to a session, with a return path that do
 
 ## Recorded before it is sent
 
-Each tool writes, under the Chief's lock and in this order: the assignment, `prepared` (`<chief root>/assignments/open/a<n>.json`); the link; the message carrying it, with the assignment ID; the assignment again, naming that message. Only then does the courier move the message, or the launcher start a session. The message is checked as it will be sent (its rendered length, its quotes) before the assignment is written, so an assignment that could never be sent leaves nothing behind. If a later step fails anyway, the half-written assignment is removed with nothing sent. An assignment holds its kind, title, task, the destination, `handsOn`, the user's quoted decisions, an optional map, the owner (`<machine core id>/<Pi session id>`, the mail link's key), where it runs, and its events. Resolved assignments move to `closed/`. The store belongs to the role, so a replacement Chief continues with it.
+Each tool writes, under the Chief's lock and in this order: the assignment, `prepared` (`<chief root>/assignments/open/a<n>.json`); the link; the message carrying it, with the assignment ID; the assignment again, naming that message. Only then does the courier move the message, or the launcher start a session. The message is checked as it will be sent (its rendered length, its quotes) before the assignment is written, so an assignment that could never be sent leaves nothing behind. If a later step fails anyway, the half-written assignment is removed with nothing sent. An assignment holds its kind, title, task, the destination, the user's quoted decisions, an optional map, the owner (`<machine core id>/<Pi session id>`, the mail link's key), where it runs, and its events. Resolved assignments move to `closed/`. The store belongs to the role, so a replacement Chief continues with it.
 
-An assignment carries no limits, authorizations or promised result. It says what the user asked for, in the task and their quoted words. The owner runs it under its own role, its own process and the user's standing instructions, which every session already loads: an orchestrator reviews and merges as it always does, and asks the user its own questions with `ask_user`. `hands_on` is the one hold: the final step (submit, send, merge, publish) waits for the user. The owner's `chief_of_staff_assignment` system prompt section says this on every turn while the assignment is open.
+An assignment carries no limits, authorizations or promised result. It says what the user asked for, in the task and their quoted words. The owner runs it under its own role, its own process and the user's standing instructions, which every session already loads: an orchestrator reviews and merges as it always does, and asks the user its own questions with `ask_user`. The owner's `chief_of_staff_assignment` system prompt section says this on every turn while the assignment is open.
 
 ## Starting a session
 
@@ -36,12 +36,10 @@ A launch that fails leaves the assignment `failed`, with its link and message in
 |---|---|
 | `prepared` | Recorded; nothing sent or started yet. |
 | `dispatched` | Sent or started; not yet in the owner's conversation. |
-| `working` | A message carrying it reached the owner's transcript. A follow-up reaching it (an answer, a change the user asked for) also sets this. |
+| `working` | The owner has it: a message carrying it reached the owner's transcript, or the owner wrote back. A reply doesn't say whether the work is finished; the Chief reads it and resolves the assignment. |
 | `help` | The owner asked the Chief something (a message with `expects_reply`). |
-| `reported` | A result came back for the Chief to check. |
-| `review` | A result for a `hands_on` assignment: open until the user has acted on it. A failed run after it does not undo it. |
 | `failed` | The launch, or a run, failed. |
-| `stopped` | The owner stopped, or never received it, without a result. |
+| `stopped` | The owner's Pi exited, or never received it. |
 | `done` / `cancelled` | Only `resolve_assignment` sets these, with a note saying what settled it. |
 
 Message states (`docs/agents/chief-mail.md`) stay separate: a delivered or answered message never resolves an assignment.
@@ -54,20 +52,21 @@ What arrives, and how:
 - **A failed run** (an assignment that reports, by the same rule): the run's error, as `report: "failed"`. A run of failures on one assignment, such as a provider retrying, is reported once, until a run works again (`failing/` beside `reported/`).
 - **A usage-limit pause** (every assignment, an orchestrator's and one the user directs included): when a run stops at a Claude usage limit and `usage-limit-resume` has scheduled its resume, the owner's Pi sends when it resumes, as `report: "paused"`, once per pause and for each assignment the session owns. The assignment keeps its status and records the event. The resume itself is not announced; the resumed run reports as any other. A limit with no resume scheduled is a failed run. A Chief whose Pi loaded its code before this kind existed drops the message as unreadable, so `/reload` the Chief before its sessions.
 - **Its Pi exiting** (an assignment that reports, except on `/reload`): `report: "stopped"`, sent by the copy holding the session's mail before it lets go.
-- **An orchestrator** sends nothing on its own but a usage-limit pause: not its settled runs (including those handling its workers' reports), not a failed run, not its exit. It writes to the Chief only with `message_chief_of_staff`, and a handoff the user asked for still comes back. Whether it still runs shows in `list_assignments` and `list_sessions`. A session given an assignment as an ordinary session and made an orchestrator afterwards counts as one from then: its own Pi checks its role at each run and at exit, and the Chief's roster check records the change on the assignment. One that stops orchestrating reports again. A role the roster can't read leaves the recorded one, and the session's own Pi keeps the role PR Watch last showed when PR Watch shuts down before it.
+- **An orchestrator** sends nothing on its own but a usage-limit pause: not its settled runs (including those handling its workers' reports), not a failed run, not its exit. It writes to the Chief only with `message_chief_of_staff`, and a handoff the user asked for still comes back. Whether it still runs shows in `list_sessions`. A session given an assignment as an ordinary session and made an orchestrator afterwards counts as one from then: its own Pi checks its role at each run and at exit, and keeps the role PR Watch last showed when PR Watch shuts down before it. One that stops orchestrating reports again, also on work it got as an orchestrator. A session `start_orchestrator` started never does.
 - **A question or result the model writes**: `message_chief_of_staff`. It names the assignment itself when given one, else the one the latest Chief message named, else the newest the session owns.
-- **A stop no message reports**: every 30 seconds, while an assignment is `prepared`, `dispatched`, `working` or `help`, the Chief's holder reads `pi-roster`. An owner missing from a machine whose sessions are known, on two checks in a row, is `stopped` (or `failed` when its launch was never confirmed). New and resumed sessions get 90 seconds to appear. A machine whose sessions are unknown proves nothing. A launch never confirmed, and an assignment that reports, get a notice; an orchestrator that stopped is recorded in its assignment's state only.
-- **An assignment that never arrived**: its message cancelled (the link ended first) makes it `stopped`.
+- **An assignment that never arrived**: its message cancelled (the link ended first) makes it `stopped`, with a notice.
 
-Each message from the owner is applied to its assignment once, keyed by message ID, before it reaches the Chief's conversation. Its `<session-message>` block then carries the assignment's ID, its status now, whether the report was automatic, and whether it was late. A result after `stopped` or `failed` reopens the assignment as `reported` (or `review`). One after resolution is recorded and leaves the resolution standing. Stops that no message carries, other than an orchestrator's, reach the Chief as `<assignment-notice>` blocks, in the same custom message type and delivery path as mail. Each notice has a `<!-- chief-assignment:a<n>/e<m> -->` marker and is sent until that marker is in the Chief's transcript on disk, so a Chief that was gone hears it on taking over, exactly once. After compaction, the hidden `chief-mail-open` message lists the open assignments.
+Nothing checks whether an owner still runs. A session that dies without sending its exit report goes unreported; `list_sessions` and `go_to_assignment` show that it isn't running.
 
-## Hands-on
+Each message from the owner is applied to its assignment once, keyed by message ID, before it reaches the Chief's conversation. Its `<session-message>` block then carries the assignment's ID, its status now, whether the report was automatic, and whether it was late. A reply after `stopped` or `failed` reopens the assignment as `working`. One after resolution is recorded and leaves the resolution standing. An assignment that never arrived reaches the Chief as an `<assignment-notice>` block, in the same custom message type and delivery path as mail. The notice has a `<!-- chief-assignment:a<n>/e<m> -->` marker and is sent until that marker is in the Chief's transcript on disk, so a Chief that was gone hears it on taking over, exactly once. After compaction, the hidden `chief-mail-open` message lists the open assignments.
+
+## Going there
 
 `go_to_assignment` says where the owner runs now (Horde workspace › tab, machine, terminal and folder, from the roster), its destination, and why the user would go there. With `focus: true`, and only when the user asks, it runs `horde do agent.focus --terminal <terminal>` for a session on this machine. It never peeks or moves focus otherwise. A remote session gets the place in words: Horde focus is verified for local terminals only.
 
 ## The user taking one over
 
-The user can take an assignment over in its session and hand it back with one handoff. `set_assignment_direction` (the Chief) and `assignment_direction` (the owner) record what the user says in each conversation, apart from `hands_on`. While the user directs it, the Chief's messages about it wait, its runs aren't reported, and it is neither resolved nor unlinked. See docs/agents/hands-on.md.
+The user can take an assignment over in its session and hand it back with one handoff. `set_assignment_direction` (the Chief) and `assignment_direction` (the owner) record what the user says in each conversation. While the user directs it, the Chief's messages about it wait, its runs aren't reported, and it is neither resolved nor unlinked. See docs/agents/hands-on.md.
 
 ## Reading it elsewhere
 
@@ -75,4 +74,4 @@ The user can take an assignment over in its session and hand it back with one ha
 
 ## Compatibility
 
-The envelope's `assignment` and `report` fields and the link update's `assignments` list are optional. A machine still running the earlier `pi-mail` passes them through untouched. It writes no `assignments.json`, so its sessions send no automatic reports until it is stowed again. The Chief still finds them stopped through the roster.
+The envelope's `assignment` and `report` fields and the link update's `assignments` list are optional. A machine still running the earlier `pi-mail` passes them through untouched. It writes no `assignments.json`, so its sessions send no automatic reports until it is stowed again. A session or `pi-mail` on code from before 2026-12-21 drops assignments sent without `handsOn`, and so stops reporting on them: `/reload` the sessions that own open assignments before the Chief.

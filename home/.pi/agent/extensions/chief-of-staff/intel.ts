@@ -28,7 +28,7 @@ export type Fact = {
   line: string;
   // Where to read more: a Workbench path or a command.
   source?: string;
-  // The key to name it by, such as in an assignment's evidence.
+  // The key to name it by.
   evidence: string;
   // Said when the fact goes away.
   cleared?: string;
@@ -378,7 +378,7 @@ function bounded(changes: IntelChange[], maxLines: number, maxChars: number): { 
   return { lines, shown };
 }
 
-export function renderNotice(state: IntelState, notice: IntelNotice, extra: { related?: string[] } = {}, options: NoticeOptions = {}): string {
+export function renderNotice(state: IntelState, notice: IntelNotice, options: NoticeOptions = {}): string {
   const changes = state.journal.filter((change) => notice.seqs.includes(change.seq));
   const previous = state.notices.filter((other) => other.createdAt < notice.createdAt).at(-1)?.createdAt;
   const { lines, shown } = bounded(changes, options.maxLines ?? 14, options.maxChars ?? MAX_BLOCK);
@@ -391,9 +391,6 @@ export function renderNotice(state: IntelState, notice: IntelNotice, extra: { re
     ...lines,
   ];
   if (changes.length > shown.length) parts.push(`- … ${changes.length - shown.length} more; read_briefing lists them.`);
-  if ((extra.related ?? []).length > 0) {
-    parts.push("", "Open assignments acting on an earlier revision of these meetings (item ids are renumbered in each revision):", ...extra.related!.map((line) => `- ${line}`));
-  }
   parts.push(`<!-- chief-intel:${notice.id} -->`, `</${NOTICE_TAG}>`);
   return parts.join("\n");
 }

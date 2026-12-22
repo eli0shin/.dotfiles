@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
-import { allAssignments, applyDelivery, assignmentText, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
+import { allAssignments, assignmentText, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
 import { exchange, queueToSession, readChiefMailState, sessionMailDirectory, writeChiefMailState, type ExchangeRequest } from "../chief-of-staff/mail.ts";
 import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
@@ -136,8 +136,6 @@ function piSession(sessionId: string, options: {
     roster: options.roster ?? (async () => liveRoster().listing),
     transport: () => options.transport ?? transportFor(options.root),
     remoteIntervalMs: 0,
-    livenessIntervalMs: 0,
-    launchGraceMs: 0,
     launcher: options.launcher ?? (async () => {
       throw new Error("this test starts nothing");
     }),
@@ -239,7 +237,7 @@ function lastText(session: { sent: Array<{ message: any }> }): string {
   return session.sent.at(-1)?.message.content as string;
 }
 
-test("an errand that prepares a form reports itself and stays pending until the user reviews it hands-on", async () => {
+test("an errand reports itself and stays open until the Chief resolves it", async () => {
   const root = machineRoot("form");
   const { listing, roster } = liveRoster([rosterSession({ terminal: "t1", sessionId: "chief-form", this: true })]);
   const { launches, launcher } = fakeLauncher(root);
@@ -257,7 +255,6 @@ test("an errand that prepares a form reports itself and stays pending until the 
       title: "Laptop request form",
       task: "Fill in the synthetic equipment request form with the details in the task folder.",
       destination: "the equipment portal's draft requests",
-      hands_on: true,
       cwd: workFolder,
       quotes: [{ text: "fill it in but don't submit until I look", source: "Workbench conversation, Dec 18" }],
     });
@@ -288,10 +285,9 @@ test("an errand that prepares a form reports itself and stays pending until the 
     assert.match(assignment, /Assignment: a1/);
     // The assignment is the task, the user's words and where it lands: no limits, authorizations or promised result.
     assert.doesNotMatch(assignment, /Limits|Authorized by the user|Expected result|Ask before/);
-    assert.match(assignment, /Hands-on review: .*the final step \(submit, send, merge, publish\) waits for the user's approval\./);
     assert.match(assignment, /> fill it in but don't submit until I look/);
     const sections = await errand.sections();
-    assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form[\s\S]*Hands-on review: /);
+    assert.match(sections.chief_of_staff_assignment ?? "", /Assignment a1: Laptop request form/);
     assert.doesNotMatch(sections.chief_of_staff_assignment ?? "", /Limits:|ask the Chief|Ask before/);
     assert.match(sections.chief_of_staff_assignment ?? "", /A decision that is the user's goes to the user/);
     await errand.tick();
@@ -303,17 +299,14 @@ test("an errand that prepares a form reports itself and stays pending until the 
     await chief.tick();
     const report = lastText(chief);
     assert.match(report, /^<session-message>/);
-    assert.match(report, /Assignment: a1 · errand · "Laptop request form" · now review/);
+    assert.match(report, /Assignment: a1 · errand · "Laptop request form" · now working/);
     assert.match(report, /Report: automatic\./);
-    assert.match(report, /Hands-on: the user reviews it before it is final\. It stays open until they have acted on it/);
     assert.match(report, /Cost centre left blank\./);
 
-    // Delivered into the Chief's conversation: still pending the user's review.
+    // Delivered into the Chief's conversation: still open.
     await chief.tick();
     await chief.tick();
-    const pending = await readAssignment(root, "a1");
-    assert.equal(pending?.status, "review");
-    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · errand · "Laptop request form" · review: ready for the user's hands-on review/);
+    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · errand · "Laptop request form" · working: the owner has it/);
 
     // The same run settling again, or another settle with no new reply, reports nothing more.
     await errand.emit("agent_settled", { aborted: false });
@@ -324,7 +317,6 @@ test("an errand that prepares a form reports itself and stays pending until the 
     const where = await chief.call(GO_TOOL, { assignment: "a1" });
     assert.match(where, /Horde Chief of Staff errands › Laptop request form · this machine · terminal t41/);
     assert.match(where, /Destination: the equipment portal's draft requests/);
-    assert.match(where, /Why: its result waits for the user's hands-on review there\./);
     assert.deepEqual(focused, []);
     assert.match(await chief.call(GO_TOOL, { assignment: "a1", focus: true }), /Moved Horde's focus to its pane/);
     assert.deepEqual(focused, ["t41"]);
@@ -347,9 +339,9 @@ test("an errand that prepares a form reports itself and stays pending until the 
   }
 });
 
-test("a closed target is refused before anything is recorded, and one that closes before reading is reported once", async () => {
+test("a closed target is refused before anything is recorded, and one whose link ends before it is read is reported once", async () => {
   const root = machineRoot("closed");
-  const { listing, roster } = liveRoster([rosterSession({ terminal: "t2", sessionId: "research-peer", title: "Vendor research" })]);
+  const { roster } = liveRoster([rosterSession({ terminal: "t2", sessionId: "research-peer", title: "Vendor research" })]);
   const chief = chiefSession("chief-closed", root, { roster });
   try {
     await chief.start();
@@ -361,14 +353,14 @@ test("a closed target is refused before anything is recorded, and one that close
     assert.match(await chief.call(ASSIGN_TOOL, {
       session: "research-peer", title: "Compare vendors", task: "Compare the two synthetic vendors.",
     }), /^Recorded a1 and queued it for independent session machine-here\/research-peer/);
-    // It closes before its Pi reads the assignment.
-    listing.sessions = [];
+    // Its link ends before its Pi reads the assignment.
+    await chief.call(UNLINK_TOOL, { session: "research-peer" });
     await chief.tick();
     await chief.tick();
     const notices = chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content));
     assert.equal(notices.length, 1);
     assert.match(notices[0]!.message.content, /a1 · routed to a session · "Compare vendors" · stopped/);
-    assert.match(notices[0]!.message.content, /Its session stopped without returning a result: no Pi runs session research-peer on this machine/);
+    assert.match(notices[0]!.message.content, /The assignment never reached the owner: /);
     assert.match(notices[0]!.message.content, /Route it again with assign_session or start_errand, or cancel it/);
     await chief.tick();
     await chief.tick();
@@ -382,7 +374,7 @@ test("a closed target is refused before anything is recorded, and one that close
 
 test("a report that arrives after the assignment was recorded stopped reopens it, and one after it was resolved is kept apart", async () => {
   const root = machineRoot("late");
-  const { listing, roster } = liveRoster([rosterSession({ terminal: "t3", sessionId: "slow-peer" })]);
+  const { roster } = liveRoster([rosterSession({ terminal: "t3", sessionId: "slow-peer" })]);
   const chief = chiefSession("chief-late", root, { roster });
   const peer = peerSession("slow-peer", root);
   try {
@@ -394,21 +386,19 @@ test("a report that arrives after the assignment was recorded stopped reopens it
     await chief.tick();
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
 
-    // The roster loses it for two checks in a row: recorded stopped.
-    const saved = listing.sessions;
-    listing.sessions = [];
-    await chief.tick();
+    // Its Pi exits: recorded stopped.
+    await peer.shutdown();
     await chief.tick();
     assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
 
-    // It was running all along, and its result arrives late.
-    listing.sessions = saved;
+    // The user resumes the session, and its result arrives late.
+    await peer.start();
     await peer.run("Summary: three synthetic themes, one open question.");
     await chief.tick();
     const late = lastText(chief);
-    assert.match(late, /Assignment: a1 · routed to a session · "Draft summary" · now reported/);
-    assert.match(late, /Late: this arrived after it had been recorded stopped; it is open again with this result\./);
-    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
+    assert.match(late, /Assignment: a1 · routed to a session · "Draft summary" · now working/);
+    assert.match(late, /Late: this arrived after it had been recorded stopped; it is open again\./);
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
 
     await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "cancelled", note: "The user no longer needs it." });
     // A message it wrote before it heard: kept, and the assignment stays resolved.
@@ -474,7 +464,7 @@ test("routing more work to an owner reuses its link, and each assignment is trac
     // Its reply is about the assignment the latest message named.
     await peer.run("Second task done.");
     await chief.tick();
-    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Second task" · now reported/);
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Second task" · now working/);
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
     // Asking about the first one by name.
     await peer.call(PEER_TOOL, { message: "For the first task: which folder?", expects_reply: true, assignment: "a1" });
@@ -500,59 +490,54 @@ test("routing more work to an owner reuses its link, and each assignment is trac
   }
 });
 
-test("an errand that stops without a report is found by the next Chief, and resumed in the same session once", async () => {
+test("an errand that exits while no Chief runs is reported to the next one, and resumed in the same session once", async () => {
   const root = machineRoot("stopped");
   const { listing, roster } = liveRoster();
   const { launches, launcher } = fakeLauncher(root);
   const workFolder = mkdtempSync(join(tempRoot, "stopped-folder-"));
-  const first = chiefSession("chief-one", root, { roster, launcher, newSessionId: () => "errand-crash" });
+  const first = chiefSession("chief-one", root, { roster, launcher, newSessionId: () => "errand-exit" });
   await first.start();
   await first.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", cwd: workFolder });
-  listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-crash" }));
-  const errand = peerSession("errand-crash", root);
+  listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-exit" }));
+  const errand = peerSession("errand-exit", root);
   await first.tick();
   await errand.start();
   await errand.tick();
   await first.tick();
   assert.equal((await readAssignment(root, "a1"))?.status, "working");
-  // The Chief goes away; then the errand's Pi dies without a word.
+  // The Chief goes away; then the errand's Pi exits.
   await first.shutdown();
   setChiefRole("chief-one", undefined);
+  await errand.shutdown("quit");
   listing.sessions = [];
 
   const next = chiefSession("chief-two", root, { roster, launcher, newSessionId: () => "never-used" });
   try {
     await next.start();
     await next.tick();
-    const notice = next.sent.find((item) => /<assignment-notice>/.test(item.message.content));
-    assert.ok(notice, "the replacement Chief hears of it");
-    assert.match(notice!.message.content, /a1 · errand · "Gather links" · stopped/);
-    assert.match(notice!.message.content, /resume_assignment starts its session again/);
+    assert.match(lastText(next), /Assignment: a1 · errand · "Gather links" · now stopped[\s\S]*Report: automatic\. Its Pi exited\./);
+    assert.match(await next.call(GO_TOOL, { assignment: "a1" }), /not running now[\s\S]*resume_assignment starts it again/);
 
     // Resumed in the same conversation, with a follow-up recorded first.
     assert.match(await next.call(RESUME_TOOL, { assignment: "a1" }), /Started a1's session again, in the same conversation/);
     assert.equal(launches.length, 2);
-    assert.equal(launches[1]!.sessionId, "errand-crash");
+    assert.equal(launches[1]!.sessionId, "errand-exit");
     assert.equal(launches[1]!.cwd, workFolder);
     assert.equal(launches[1]!.messageQueued, true);
     const resumed = await readAssignment(root, "a1");
     assert.equal(resumed?.status, "dispatched");
     assert.equal(resumed?.messages.length, 2);
-    listing.sessions.push(rosterSession({ terminal: "t42", sessionId: "errand-crash" }));
+    listing.sessions.push(rosterSession({ terminal: "t42", sessionId: "errand-exit" }));
     await assert.rejects(next.call(RESUME_TOOL, { assignment: "a1" }), /Its session is running \(terminal t42\); nothing to start/);
     assert.equal(launches.length, 2);
     await next.tick();
-    await errand.tick();
+    await errand.start();
     assert.match(lastText(errand), /Your session was started again after it stopped/);
-
-    // A clean exit is reported by the session itself.
-    await errand.shutdown("quit");
-    await next.tick();
-    assert.match(lastText(next), /Report: automatic\. Its Pi exited\./);
+    await errand.shutdown();
   } finally {
     await next.shutdown();
     setChiefRole("chief-two", undefined);
-    setPrWatchHolds("errand-crash", undefined);
+    setPrWatchHolds("errand-exit", undefined);
   }
 });
 
@@ -670,9 +655,9 @@ test("a map starts one orchestrator, which receives it only once it is an orches
   }
 });
 
-test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator, whose failures and exit stay in its assignment's state", async () => {
+test("only messages sent on purpose reach the Chief from a linked session or a managed orchestrator, whose failures and exit send nothing", async () => {
   const root = machineRoot("explicit");
-  const { listing, roster } = liveRoster([
+  const { roster } = liveRoster([
     rosterSession({ terminal: "t51", sessionId: "linked-only" }),
     rosterSession({ terminal: "t52", sessionId: "orch-managed", role: "orchestrator", orchestration: "orch-syn", title: "Synthetic map" }),
   ]);
@@ -730,13 +715,6 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
     await chief.tick();
     assert.equal(fromSessions().length, 2, "only the two messages sent on purpose");
     assert.doesNotMatch(fromSessions().join("\n"), /Report: automatic|provider returned 529|Reviewed the synthetic PR|Merged the synthetic PR|Synthetic answer to the user|Noted the synthetic CI/);
-
-    // Its stopping shows in the assignment's state, from the roster, without a notice.
-    listing.sessions = listing.sessions.filter((session) => session.session.id !== "orch-managed");
-    await chief.tick();
-    await chief.tick();
-    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
-    assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Run the synthetic map" · stopped/);
     assert.equal(chief.sent.filter((item) => /<assignment-notice>/.test(item.message.content as string)).length, 0);
   } finally {
     await chief.shutdown();
@@ -749,7 +727,7 @@ test("only messages sent on purpose reach the Chief from a linked session or a m
 
 test("an assigned session made an orchestrator afterwards writes to the Chief only on purpose, whatever the assignment recorded at dispatch", async () => {
   const root = machineRoot("promoted");
-  const { listing, roster } = liveRoster([rosterSession({ terminal: "t61", sessionId: "promo-peer", title: "Synthetic effort" })]);
+  const { roster } = liveRoster([rosterSession({ terminal: "t61", sessionId: "promo-peer", title: "Synthetic effort" })]);
   const chief = chiefSession("chief-promoted", root, { roster });
   const peer = peerSession("promo-peer", root);
   const blocks = () => chief.sent.flatMap((item) => (item.message.content as string).match(/<(session-message|assignment-notice)>[\s\S]*?<\/\1>/g) ?? []);
@@ -773,7 +751,6 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
 
     // The session becomes an orchestrator through the usual role change.
     setCoordinationRole("promo-peer", "orchestrator");
-    listing.sessions[0]!.role = "orchestrator";
     assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /your turns, their errors and your exit are not sent/);
     await chief.call(MESSAGE_TOOL, { session: "promo-peer", message: "Thanks; carry on.", assignment: "a1" });
     await chief.tick();
@@ -782,7 +759,6 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
     await chief.tick();
     await chief.tick();
     assert.equal((await readAssignment(root, "a1"))?.status, "working");
-    assert.equal((await readAssignment(root, "a1"))?.reports, false, "the roster showed it an orchestrator");
 
     // Its workers' traffic, a failed run and its exit send nothing.
     await peer.emit("agent_start");
@@ -803,11 +779,8 @@ test("an assigned session made an orchestrator afterwards writes to the Chief on
     // PR Watch may shut down first; its exit still sends nothing.
     prWatchShutsDown("promo-peer");
     await peer.shutdown();
-    listing.sessions = [];
     await chief.tick();
-    await chief.tick();
-    assert.equal((await readAssignment(root, "a1"))?.status, "stopped");
-    assert.equal(blocks().length, before + 1, "its exit is in the assignment's state, not a report or a notice");
+    assert.equal(blocks().length, before + 1, "its exit is neither a report nor a notice");
     assert.doesNotMatch(blocks().join("\n"), /Reviewing the synthetic PR|provider returned 529/);
   } finally {
     await chief.shutdown();
@@ -848,7 +821,7 @@ async function changeRoleThenExit(name: string, change: (sessionId: string) => v
     }
     await chief.tick();
     await chief.tick();
-    assert.equal((await readAssignment(root, "a1"))?.reports, true, "no roster check saw the change");
+    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the assignment keeps what it recorded at dispatch");
     return chief.sent.map((item) => item.message.content as string).join("\n");
   } finally {
     await chief.shutdown();
@@ -875,7 +848,7 @@ test("a session that stops orchestrating and exits at once sends its exit report
 
 test("an assigned session that stops orchestrating reports its runs again", async () => {
   const root = machineRoot("demoted");
-  const { listing, roster } = liveRoster([rosterSession({ terminal: "t62", sessionId: "demo-peer", role: "orchestrator", orchestration: "orch-demo" })]);
+  const { roster } = liveRoster([rosterSession({ terminal: "t62", sessionId: "demo-peer", role: "orchestrator", orchestration: "orch-demo" })]);
   const chief = chiefSession("chief-demoted", root, { roster });
   const peer = peerSession("demo-peer", root);
   setCoordinationRole("demo-peer", "orchestrator");
@@ -895,14 +868,11 @@ test("an assigned session that stops orchestrating reports its runs again", asyn
     await peer.run("Orchestrating it.");
     await chief.tick();
     assert.equal(reports(), 0);
-    assert.equal((await readAssignment(root, "a1"))?.reports, false);
 
     // The usual role change back to an ordinary session.
     setCoordinationRole("demo-peer", undefined);
-    listing.sessions[0]!.role = "independent";
     await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Check it yourself now.", assignment: "a1" });
     await deliver();
-    assert.equal((await readAssignment(root, "a1"))?.reports, true, "the roster showed it an ordinary session again");
     await peer.tick();
     assert.match((await peer.sections()).chief_of_staff_assignment ?? "", /Reporting: the reply that ends each of your turns reaches the Chief on its own/);
     await peer.run("It needs a map.");
@@ -910,16 +880,11 @@ test("an assigned session that stops orchestrating reports its runs again", asyn
     assert.equal(reports(), 1);
     assert.match(lastText(chief), /Report: automatic[\s\S]*It needs a map\./);
 
-    // A role the roster can't read leaves the recorded one: promoted again, then read as unknown.
+    // Promoted again, it is quiet again.
     setCoordinationRole("demo-peer", "orchestrator");
-    listing.sessions[0]!.role = "orchestrator";
-    await chief.call(MESSAGE_TOOL, { session: "demo-peer", message: "Orchestrate it after all.", assignment: "a1" });
-    await deliver();
-    assert.equal((await readAssignment(root, "a1"))?.reports, false);
-    listing.sessions[0]!.role = "unknown";
+    await peer.run("Orchestrating it after all.");
     await chief.tick();
-    await chief.tick();
-    assert.equal((await readAssignment(root, "a1"))?.reports, false, "unknown is not evidence it stopped orchestrating");
+    assert.equal(reports(), 1);
   } finally {
     await chief.shutdown();
     await peer.shutdown();
@@ -983,7 +948,7 @@ test("a session's own reports are its Pi's alone, and an old Chief's exchange le
   const root = machineRoot("exchange");
   const directory = sessionMailDirectory(root, "plain-peer");
   mkdirSync(directory, { recursive: true });
-  writeFileSync(join(directory, "assignments.json"), JSON.stringify({ version: 1, assignments: [{ id: "a1", kind: "session", title: "t", limits: [], handsOn: false, reports: true }] }));
+  writeFileSync(join(directory, "assignments.json"), JSON.stringify({ version: 1, assignments: [{ id: "a1", kind: "session", title: "t", limits: [], reports: true }] }));
   // A Chief from before assignments sends no list: what is there stays.
   await exchange(root, { version: 1, links: [{ sessionId: "plain-peer", linkId: "link-1", state: "linked", since: 1 }], deliver: [], awaiting: [], acknowledge: [], receipts: [] });
   assert.equal(JSON.parse(readFileSync(join(directory, "assignments.json"), "utf8")).assignments.length, 1);
@@ -992,6 +957,21 @@ test("a session's own reports are its Pi's alone, and an old Chief's exchange le
   assert.deepEqual(JSON.parse(readFileSync(join(directory, "assignments.json"), "utf8")).assignments, []);
   assert.equal(existsSync(join(directory, "reported")), false);
   assert.deepEqual(readdirSync(directory).sort(), ["assignments.json", "link.json"]);
+});
+
+test("an assignment stored with a status from before 2026-12-21 is still open, and can be resolved", async () => {
+  const root = machineRoot("old-status");
+  const owner = { key: `${HERE}/old-peer`, machineId: HERE, sessionId: "old-peer", local: true };
+  for (const status of ["reported", "review"]) {
+    const written = await createAssignment(root, { kind: "errand", title: status, task: "t", owner, reports: true, launched: true });
+    writeFileSync(join(root, "assignments", "open", `${written.id}.json`), JSON.stringify({ ...written, status, handsOn: true, evidence: ["meeting:synthetic@r1"] }));
+  }
+  assert.deepEqual((await openAssignments(root)).map((item) => [item.id, item.status]), [["a1", "working"], ["a2", "working"]]);
+  const read = (await readAssignment(root, "a1"))!;
+  assert.equal(read.status, "working");
+  resolveAssignment(read, "done", "Accepted.");
+  await writeAssignment(root, read);
+  assert.deepEqual((await openAssignments(root)).map((item) => item.id), ["a2"]);
 });
 
 test("pi-mail assignments prints every assignment, open ones first, for agent status", async () => {
@@ -1034,7 +1014,8 @@ test("every stop of an assigned session is reported, whoever started the run, an
     await chief.tick();
     assert.equal(reports(), 2);
     assert.match(chief.sent.map((item) => item.message.content).join("\n"), /It's the synthetic forecast API\./);
-    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
+    // The failed run was the later one.
+    assert.equal((await readAssignment(root, "a1"))?.status, "failed");
 
     // A deliberate message arrives as itself, beside the run's own stop.
     await peer.emit("agent_start");
@@ -1044,7 +1025,7 @@ test("every stop of an assigned session is reported, whoever started the run, an
     await peer.emit("agent_settled", { aborted: false });
     await chief.tick();
     assert.equal(reports(), 3);
-    assert.match(chief.sent.map((item) => item.message.content).join("\n"), /Assignment: a1 · routed to a session · "Side check" · now reported[\s\S]*The synthetic config is fine\./);
+    assert.match(chief.sent.map((item) => item.message.content).join("\n"), /Assignment: a1 · routed to a session · "Side check" · now working[\s\S]*The synthetic config is fine\./);
 
     // Repeated failures report once until a run works.
     await peer.run("", { stopReason: "error", errorMessage: "provider returned 529" });
@@ -1334,10 +1315,10 @@ test("each turn of a run goes by its own assignment, direction and end, not by w
   }
 });
 
-test("a run that ends after asking for help stays waiting on the answer, and a late receipt leaves a result standing", async () => {
+test("a run that ends after asking for help stays waiting on the answer", async () => {
   const root = machineRoot("help-settle");
   const owner = { key: `${HERE}/form-peer`, machineId: HERE, sessionId: "form-peer", local: true };
-  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", owner, handsOn: true, reports: true, launched: true });
+  const assignment = await createAssignment(root, { kind: "errand", title: "Form", task: "t", owner, reports: true, launched: true });
   const base = { version: 1 as const, linkId: "l", from: "session" as const, quotes: [], createdAt: 1, direction: "from-session" as const, peer: owner.key, assignment: assignment.id };
   const sentId = `${"1".padStart(20, "0")}-${"a".repeat(32)}`;
   assignment.messages.push(sentId);
@@ -1346,32 +1327,16 @@ test("a run that ends after asking for help stays waiting on the answer, and a l
   applyOwnerMessage(assignment, { ...base, id: `${"3".padStart(20, "0")}-${"c".repeat(32)}`, text: "Asked the Chief; waiting.", expectsReply: false, report: "settled" });
   assert.equal(assignment.status, "help");
   assert.equal(assignment.events.at(-1)?.kind, "report");
-
-  // The result comes back before the receipt for the assignment does.
-  const other = await createAssignment(root, { kind: "errand", title: "Form 2", task: "t", owner, handsOn: true, reports: true, launched: true });
-  other.messages.push(sentId);
-  other.pending.push(sentId);
-  applyOwnerMessage(other, { ...base, assignment: other.id, id: `${"3".padStart(20, "0")}-${"d".repeat(32)}`, text: "Filled in; not submitted.", expectsReply: false, report: "settled" });
-  assert.equal(other.status, "review");
-  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: sentId, text: "the assignment", expectsReply: false, deliveredAt: 5 });
-  assert.equal(other.status, "review", "still waiting on the user's review");
-  assert.equal(other.pending.length, 0);
-  // A follow-up sent after the result puts it back to work.
-  const followUp = `${"4".padStart(20, "0")}-${"e".repeat(32)}`;
-  other.messages.push(followUp);
-  other.pending.push(followUp);
-  applyDelivery(other, { ...base, from: "chief-of-staff", direction: "to-session", id: followUp, text: "change the date", expectsReply: false, deliveredAt: 6 });
-  assert.equal(other.status, "working");
 });
 
-test("an errand that asks for help mid-run and ends its turn is shown waiting on the Chief, not ready for review", async () => {
+test("an errand that asks for help mid-run and ends its turn is shown waiting on the Chief", async () => {
   const root = machineRoot("help-run");
   const { roster } = liveRoster([rosterSession({ terminal: "t8", sessionId: "asking-peer" })]);
   const chief = chiefSession("chief-help", root, { roster });
   const peer = peerSession("asking-peer", root);
   try {
     await chief.start();
-    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form.", hands_on: true });
+    await chief.call(ASSIGN_TOOL, { session: "asking-peer", title: "Form", task: "Fill the synthetic form." });
     await chief.tick();
     await peer.start();
     await peer.tick();
@@ -1514,7 +1479,6 @@ test("the user takes one assignment over in its session: the Chief's mail about 
     assert.match(notice.message.content, /Assignment: a1[\s\S]*Direction: the user took it over in that session at /);
     assert.deepEqual(notice.options, { triggerTurn: true }, "delivered as it comes, like any other message; the Chief decides what it means");
     assert.equal((await readAssignment(root, "a1"))?.direction?.director, "user");
-    assert.equal((await readAssignment(root, "a1"))?.handsOn, false, "apart from a hands-on review");
     assert.match(await chief.call(ASSIGNMENTS_TOOL), /a1 · routed to a session · "Equipment form"[\s\S]*the user directs it, since .*its session/);
 
     // Nothing competes with the user for a1; a2 is untouched.
@@ -1527,7 +1491,7 @@ test("the user takes one assignment over in its session: the Chief's mail about 
     assert.match(lastText(peer), /Assignment: a2[\s\S]*Travel dates are in the folder\./);
     await peer.run("Travel form saved as a draft.");
     await chief.tick();
-    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Travel form" · now reported/);
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Travel form" · now working/);
 
     // A message about a1 that was already on its way waits on the session's machine.
     const state = await readChiefMailState(root);
@@ -1551,7 +1515,7 @@ test("the user takes one assignment over in its session: the Chief's mail about 
     await chief.tick();
     const handoff = chief.sent.filter((item) => /Direction: the user handed it back to you/.test(item.message.content));
     assert.equal(handoff.length, 1);
-    assert.match(handoff[0]!.message.content, /Assignment: a1 · routed to a session · "Equipment form" · now reported[\s\S]*Handoff:\nFilled every field with the user/);
+    assert.match(handoff[0]!.message.content, /Assignment: a1 · routed to a session · "Equipment form" · now working[\s\S]*Handoff:\nFilled every field with the user/);
     assert.doesNotMatch(chief.sent.map((item) => item.message.content).join("\n"), /Handed back\./, "the run that handed back is not reported as well");
     assert.equal((await readAssignment(root, "a1"))?.direction?.director, "chief-of-staff");
     // The message that waited arrives now, and the Chief may write about a1 again.
@@ -1623,7 +1587,7 @@ test("the user takes an assignment over and hands it back in the Chief's convers
     const handoffs = chief.sent.filter((item) => /Handoff:\nIntro and changes drafted/.test(item.message.content));
     assert.equal(handoffs.length, 1);
     assert.equal((await readAssignment(root, "a1"))?.direction?.handoffOwed, undefined);
-    assert.equal((await readAssignment(root, "a1"))?.status, "reported");
+    assert.equal((await readAssignment(root, "a1"))?.status, "working");
     await restarted.run("Anything else?");
     await chief.tick();
     assert.equal(chief.sent.filter((item) => /Handoff:/.test(item.message.content)).length, 1, "one handoff");
@@ -1666,7 +1630,7 @@ test("a handoff still owed on one assignment never takes a report about another"
     assert.match(lastText(peer), /Assignment: a2/);
     await peer.run("Vendor list has both vendors.");
     await chief.tick();
-    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Vendor list" · now reported[\s\S]*Report: automatic[\s\S]*Vendor list has both vendors\./);
+    assert.match(lastText(chief), /Assignment: a2 · routed to a session · "Vendor list" · now working[\s\S]*Report: automatic[\s\S]*Vendor list has both vendors\./);
     assert.equal(chief.sent.filter((item) => /Handoff:/.test(item.message.content)).length, 0);
     assert.equal((await readAssignment(root, "a1"))?.direction?.handoffOwed, true, "a1 still owes its own handoff");
   } finally {
@@ -1674,34 +1638,6 @@ test("a handoff still owed on one assignment never takes a report about another"
     await peer.shutdown();
     setChiefRole("chief-hands-on-3", undefined);
     setPrWatchHolds("two-peer", undefined);
-  }
-});
-
-test("assignments record the evidence they act on, and each dispatch names the others on it; none is refused", async () => {
-  const root = machineRoot("evidence");
-  const { roster } = liveRoster();
-  const { launches, launcher } = fakeLauncher(root);
-  const ids = ["errand-evidence-1", "errand-evidence-2", "errand-evidence-3"];
-  const chief = chiefSession("chief-evidence", root, { roster, launcher, newSessionId: () => ids.shift() ?? "spare" });
-  try {
-    await chief.start();
-    const evidence = ["meeting:2026-12-18-synthetic@r1#C1"];
-    const first = await chief.call(ERRAND_TOOL, { title: "Prep the outline", task: "Draft the synthetic outline.", evidence });
-    assert.match(first, /Recorded and started errand a1/);
-    assert.doesNotMatch(first, /Other assignments on the same evidence/);
-    assert.deepEqual((await readAssignment(root, "a1"))?.evidence, ["meeting:2026-12-18-synthetic@r1#c1"]);
-    // The Chief chose to dispatch again: it goes through, with the earlier one in view.
-    const second = await chief.call(ERRAND_TOOL, { title: "Prep it again", task: "Draft it.", evidence: [" Meeting:2026-12-18-synthetic@R1#c1 "] });
-    assert.match(second, /Recorded and started errand a2/);
-    assert.match(second, /Other assignments on the same evidence: a1 \("Prep the outline", dispatched\) on meeting:2026-12-18-synthetic@r1#c1\./);
-    await chief.call(RESOLVE_TOOL, { assignment: "a1", outcome: "done", note: "Outline accepted." });
-    assert.match(await chief.call(ERRAND_TOOL, { title: "Again", task: "Draft it.", evidence }),
-      /errand a3.*Other assignments on the same evidence: a2 \("Prep it again", dispatched\) on [^;]+; a1 \("Prep the outline", done: Outline accepted\.\)/s);
-    assert.match(await chief.call(ASSIGNMENTS_TOOL), /evidence: meeting:2026-12-18-synthetic@r1#c1/);
-    assert.equal(launches.length, 3);
-  } finally {
-    await chief.shutdown();
-    setChiefRole("chief-evidence", undefined);
   }
 });
 
@@ -1750,7 +1686,7 @@ test("an errand follows the talk-to-the-user contract: a turn it yields reaches 
     await errand.run("Renamed 42 photos by date.");
     await chief.tick();
     assert.equal(reports().length, 1);
-    assert.match(lastText(chief), /Assignment: a1 · errand · "Rename the photos" · now reported[\s\S]*Renamed 42 photos by date\./);
+    assert.match(lastText(chief), /Assignment: a1 · errand · "Rename the photos" · now working[\s\S]*Renamed 42 photos by date\./);
     await errand.run("", { stopReason: "error", errorMessage: "Provider overloaded." });
     await chief.tick();
     assert.equal(reports().length, 2);

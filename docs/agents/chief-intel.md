@@ -1,6 +1,6 @@
 # Chief of Staff intel
 
-What the Workbench Chief of Staff hears from the background collectors, and how it ends a turn silently (map 002, D2, D3, D4, D6, D8, D9; ticket 015). Code: `home/.pi/agent/extensions/chief-of-staff/` (`intel.ts` facts, journal, notices and the briefing text; `intel-extension.ts` Pi glue; `quiet.ts` the idle report). Tests: `node --test test/chief-intel.test.ts` in `home/.pi/agent/extensions`, with a synthetic Workbench, injected sources, a fake clock and a captured terminal; evidence on assignments is in `test/chief-delegation.test.ts`.
+What the Workbench Chief of Staff hears from the background collectors, and how it ends a turn silently (map 002, D2, D3, D4, D6, D8, D9; ticket 015). Code: `home/.pi/agent/extensions/chief-of-staff/` (`intel.ts` facts, journal, notices and the briefing text; `intel-extension.ts` Pi glue; `quiet.ts` the idle report). Tests: `node --test test/chief-intel.test.ts` in `home/.pi/agent/extensions`, with a synthetic Workbench, injected sources, a fake clock and a captured terminal.
 
 ## No programmed judgment (D9)
 
@@ -30,7 +30,7 @@ A processed meeting whose revisit failed or stalled is stale evidence that still
 
 ## Notices
 
-Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 changes and 60,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. Its only framing is what it is (background evidence, not the user speaking; read what you choose) and any gap or unread source. When a meeting in it was revised, it lists the open assignments whose evidence names an earlier revision of that meeting.
+Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 changes and 60,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. Its only framing is what it is (background evidence, not the user speaking; read what you choose) and any gap or unread source.
 
 - **Delivery** is Chief mail's: steered into a running turn, the user's included, or starting a turn when idle.
 - **Receipts:** a notice is resent each minute until its marker is in the transcript and the session file is on disk. One steered into a running turn waits for that run to settle first, since Pi writes a steer only after the turn's tool calls. A successor whose transcript lacks it gets it. Each change is in one notice.
@@ -42,10 +42,6 @@ Each round that finds changes sends one `chief-intel` custom message wrapped in 
 ## Ending a turn silently
 
 The Chief's holder has PR Watch's `yield_turn`; its standby copy doesn't. A turn whose last assistant message called `yield_turn`, not aborted, writes `ESC ]7501;state=idle:app=pi ESC \` once Pi's own `done` report is out, unless another run has started. It writes only in TUI mode, in a herdr-core terminal (`HC_TERMINAL_ID`) or with `PI_PROGRAM_STATUS=1`, and never with `PI_PROGRAM_STATUS=0`. Every other turn keeps Pi's report. Messages are read only to see that call; none is changed.
-
-## Evidence on assignments
-
-`start_errand`, `assign_session` and `start_orchestrator` take `evidence` keys (compared without case) and record them on the assignment. The result names every other assignment on the same evidence, with its status and resolution, and `list_assignments` shows each one's evidence. Nothing is refused for it.
 
 ## Upstream fields read
 
