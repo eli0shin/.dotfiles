@@ -133,6 +133,11 @@ install() {
     fi
 }
 
+# The PATH a login session starts from. Cron gives its jobs only
+# /usr/bin:/bin, and the login shell adds no sbin dir, so `dot` would miss
+# system tools such as update-ca-certificates and skip their steps.
+readonly system_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 # Cron's run: one dated, appended section of update.log per run.
 run() {
     mkdir -p "$log_dir"
@@ -143,7 +148,7 @@ run() {
     local status=0
     {
         echo "=== $(date -Is) dot update"
-        DOTFILES_DIR="$dotfiles_dir" "$login_shell" -l -c "exec '$dotfiles_dir/dot' update" </dev/null \
+        PATH="$system_path" DOTFILES_DIR="$dotfiles_dir" "$login_shell" -l -c "exec '$dotfiles_dir/dot' update" </dev/null \
             || status=$?
         echo "=== $(date -Is) dot update exited $status"
     } >> "$log_file" 2>&1
