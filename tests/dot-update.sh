@@ -63,7 +63,7 @@ echo "\$2:x:1000:1000::/home/\$2:$stub/login-shell"
 STUB
 cat > "$stub/login-shell" <<STUB
 #!/usr/bin/env bash
-printf 'login-shell %s DOTFILES_DIR=%s\n' "\$*" "\$DOTFILES_DIR" >> "$calls"
+printf 'login-shell %s DOTFILES_DIR=%s PATH=%s\n' "\$*" "\$DOTFILES_DIR" "\$PATH" >> "$calls"
 echo "dot update output"
 exit "\$(cat "$root/dot-status" 2>/dev/null || echo 0)"
 STUB
@@ -142,10 +142,12 @@ without_systemd >/dev/null
 [[ "$(cat "$root/crontab")" == "$entry" ]] || fail "first crontab is not just the entry: $(cat "$root/crontab")"
 
 # run: dot update through the login shell, logged with its exit status.
+# Cron gives its jobs PATH=/usr/bin:/bin; dot also gets the missing system
+# dirs, where tools such as update-ca-certificates live, after the caller's own.
 : > "$calls"
-without_systemd run
-grep -qxF "login-shell -l -c exec '$repo/dot' update DOTFILES_DIR=$repo" "$calls" \
-    || fail "run did not call dot update through the login shell: $(cat "$calls")"
+DOT_UPDATE_LOG_DIR="$logs" PATH="$stub:/opt/caller-tools/bin:/usr/bin:/bin" /bin/bash "$script" run
+grep -qxF "login-shell -l -c exec '$repo/dot' update DOTFILES_DIR=$repo PATH=$stub:/opt/caller-tools/bin:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin" "$calls" \
+    || fail "run did not keep the caller's PATH and add the system dirs: $(cat "$calls")"
 log="$logs/update.log"
 grep -q 'dot update output' "$log" || fail "run did not log dot's output"
 grep -qE '^=== .* dot update exited 0$' "$log" || fail "run did not log its exit status"
