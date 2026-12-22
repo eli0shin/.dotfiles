@@ -537,6 +537,7 @@ class DailyEvidenceTests(Harness):
         # Nothing is watched until Eli names it: DMs, his own messages and their threads only.
         searches = [c[3] for c in self.calls() if c[1:3] == ["search", "messages"]]
         self.assertEqual(searches, ["<@U0ELI0001> after:2026-12-10", "is:dm after:2026-12-10", "from:<@U0ELI0001> after:2026-12-10"])
+        self.assertTrue(all("--sort-dir=asc" in c for c in self.calls() if c[1:3] == ["search", "messages"]))
         asked = self.item("slack-msg:D0SAM0001:1797603600.000350")
         self.assertEqual((asked["kind"], asked["state"], asked["title"], asked["expires"], asked["facts"]["text"]),
                          ("message", "observed", "sam in a DM with Sam Rivera (Example)", "2026-12-25T14:20:00Z", "thanks, by when?"))
@@ -567,6 +568,18 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.item("slack-msg:C0GEARS01:1797602000.000700")["title"], "jo in #gears (Example)")
         self.assertIsNone(self.item("slack-msg:C0SYNTH01:1797601000.000800"))
         self.assertIn("in:#gears after:2026-12-10", [c[3] for c in self.calls() if c[1:3] == ["search", "messages"]])
+        # His reply there to a thread older than the week brings the whole thread, read once.
+        old_thread = "?thread_ts=1796000000.000100&cid=C0GEARS01"
+        self.fixtures["said"].insert(0, message("1797612000.000950", gears, "I'm gonna pick this up", link=old_thread))
+        self.fixtures["threads"]["C0GEARS01:1796000000.000100"] = [
+            {"ts": "1796000000.000100", "user": "U0JO00001", "text": "the gear cache needs an owner"},
+            {"ts": "1797612000.000950", "user": "U0ELI0001", "text": "I'm gonna pick this up"}]
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(self.item("slack-msg:C0GEARS01:1796000000.000100")["facts"]["text"], "the gear cache needs an owner")
+        self.assertEqual(self.item("slack-msg:C0GEARS01:1796000000.000100")["expires"], "2026-12-25T16:40:00Z")  # with his message
+        self.refresh("2026-12-18T17:30:00Z")
+        self.assertEqual(len([c for c in self.calls() if "--thread-ts=1796000000.000100" in c]), 1)
+        self.assertGreater(len([c for c in self.calls() if "--thread-ts=1797603000.000100" in c]), 3)  # one outside is read every run
         unread = self.section("follow.json entries I couldn't read")
         self.assertIn("slack_channels `T0EXAMPLE`: `Not A Name` isn't a channel name", unread)
         self.assertIn("slack_channels `nowhere`", unread)
@@ -588,7 +601,20 @@ class DailyEvidenceTests(Harness):
 
         self.fixtures["said_pages"] = 9
         self.refresh("2026-12-25T16:30:00Z")
-        self.assertIn("Eli's own messages: more than 5 pages of messages since 2026-12-24; only the newest were read", self.section("Gaps", "2026-12-25"))
+        self.assertIn("Eli's own messages: more than 5 pages of messages; those after Dec 25 10:45 AM are read next run", self.section("Gaps", "2026-12-25"))
+        self.assertEqual(self.ledger()["slack_reads"]["T0EXAMPLE"]["from:<@U0ELI0001>"], "2026-12-25T15:45:00Z")
+
+    def test_items_of_kinds_the_collector_no_longer_records_leave_the_ledger(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        ledger = self.ledger()
+        ledger["items"]["slack-said:C0SYNTH01:1797605000.000100"] = {"key": "slack-said:C0SYNTH01:1797605000.000100", "kind": "said", "state": "observed", "facts": {}}
+        ledger["events"].append({"at": "2026-12-18T15:30:00Z", "key": "slack-channel:C0DATA001:1.2", "kind": "channel-post", "title": "x", "change": "new", "detail": None})
+        write(self.workbench / NAME / "ledger.json", json.dumps(ledger))
+        self.git("commit", "-qam", "an earlier collector's ledger")
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertFalse([i for i in self.ledger()["items"].values() if i["kind"] in ("said", "channel-post")])
+        self.assertFalse([e for e in self.ledger()["events"] if e["kind"] in ("said", "channel-post")])
+        self.assertNotIn("slack-channel", self.digest())
 
     def test_the_jira_stories_elis_open_work_names_carry_their_status_and_acceptance_criteria(self):
         text = lambda words, **mark: {"type": "text", "text": words, **({"marks": [{"type": "strong"}]} if mark else {})}

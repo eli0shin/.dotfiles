@@ -318,6 +318,14 @@ def read_follow(path: Path) -> tuple[dict, list[str]]:
     return follow, unread
 
 
+def drop_retired(ledger: dict) -> None:
+    """Items of kinds an earlier collector recorded and this one doesn't leave the ledger with their changes."""
+    retired = ("said", "channel-post", "covering-pr")
+    ledger["items"] = {k: i for k, i in (ledger.get("items") or {}).items() if i.get("kind") not in retired}
+    ledger["events"] = [e for e in ledger.get("events") or [] if e.get("kind") not in retired]
+    (ledger.get("sources") or {}).pop("covering", None)
+
+
 def drop_jira(ledger: dict) -> None:
     """With Jira off, its items, changes and coverage leave the ledger, so it appears nowhere."""
     ledger["items"] = {k: i for k, i in (ledger.get("items") or {}).items() if i.get("kind") != "jira"}
@@ -837,16 +845,19 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
                       "where": where, "from": author, "text": text},
         })
 
-    def search(query: str, what: str, floor: datetime) -> None:
+    def search(query: str, what: str, floor: datetime) -> datetime:
+        """Records the query's messages from floor on, and returns where the next read starts."""
         after = (floor - timedelta(days=1)).astimezone(EASTERN).date().isoformat()
+        last = floor
         for page in range(1, MAX_SEARCH_PAGES + 1):
-            # Newest first, so a cut-off search leaves out only the oldest.
+            # Oldest first, so a cut-off search leaves only newer messages for the next run.
             found = command(["slackcli", "search", "messages", f"{query} after:{after}", profile, "--limit=100", f"--page={page}",
-                             "--sort=timestamp", "--sort-dir=desc", "--json"], none_found=NO_MESSAGES)
+                             "--sort=timestamp", "--sort-dir=asc", "--json"], none_found=NO_MESSAGES)
             for match in found.get("matches") or []:
                 ts, channel, link = str(match.get("ts") or ""), match.get("channel") or {}, match.get("permalink") or ""
                 if not SLACK_TS.match(ts) or parse(ts) < floor or not SLACK_ID.match(channel.get("id") or ""):
                     continue
+                last = max(last, parse(ts))
                 mine = match.get("user") == me
                 if channel.get("is_im"):
                     where = f"a DM with {slack_name(run, workspace, channel.get('user') or channel.get('name') or '')}"
@@ -860,13 +871,16 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
                 base = PERMALINK_BASE.match(link)
                 if base:
                     run.ledger.setdefault("slack_urls", {})[workspace["id"]] = base.group(1)
-                # A thread he wrote in that no search reads whole is read on its own, below.
-                if mine and not (channel.get("is_im") or channel.get("is_mpim")) and channel.get("name") not in watched:
+                # The thread he wrote in is read whole, below. In a DM or a watched channel the
+                # searches bring its later replies, so it is read once, for what came before.
+                covered = bool(channel.get("is_im") or channel.get("is_mpim") or channel.get("name") in watched)
+                if mine and (root != ts or not covered):
                     known = threads.setdefault(f"{channel['id']}:{root}", {"where": where})
-                    known["mine"] = max(ts, known.get("mine") or ts, key=float)
+                    known.update(mine=max(ts, known.get("mine") or ts, key=float), once=covered)
             if page >= int(found.get("pages") or 1):
-                return
-        notes.append(f"{what}: more than {MAX_SEARCH_PAGES} pages of messages since {after}; only the newest were read")
+                return run.now
+        notes.append(f"{what}: more than {MAX_SEARCH_PAGES} pages of messages; those after {eastern(last)} are read next run")
+        return last
 
     # Each search reads from where it was last read, and the week back the first time: when the
     # collector first reads conversations, and when Eli starts watching a channel.
@@ -876,16 +890,16 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
     reads[workspace["id"]] = {}
     for query, what in searches.items():
         last = parse(before.get(query))
-        search(query, what, min(recent, max(last - OVERLAP, week)) if last else week)
-        reads[workspace["id"]][query] = iso(run.now)
+        reads[workspace["id"]][query] = iso(search(query, what, min(recent, max(last - OVERLAP, week)) if last else week))
 
     # The threads Eli wrote in elsewhere, while his last message there is within MESSAGE_DAYS:
     # least recently read first.
     for key in [k for k, t in threads.items() if parse(t.get("mine")) < run.now - timedelta(days=MESSAGE_DAYS)]:
         del threads[key]
-    due = sorted(threads.items(), key=lambda kv: kv[1].get("read") or "")[:MAX_THREAD_READS]
-    if len(due) < len(threads):
-        notes.append(f"read {len(due)} of the {len(threads)} threads Eli wrote in; the rest are read next run")
+    owed = sorted(((k, t) for k, t in threads.items() if not (t.get("once") and t.get("read"))), key=lambda kv: kv[1].get("read") or "")
+    due = owed[:MAX_THREAD_READS]
+    if len(due) < len(owed):
+        notes.append(f"read {len(due)} of the {len(owed)} threads Eli wrote in that were due; the rest are read next run")
     base = (run.ledger.get("slack_urls") or {}).get(workspace["id"])
     for key, thread in due:
         channel, root = key.split(":")
@@ -1607,6 +1621,7 @@ def main() -> int:
     whatsapp = whatsapp_on()
     if not whatsapp:
         drop_whatsapp(ledger)
+    drop_retired(ledger)
     jira = jira_on()
     if not jira:
         drop_jira(ledger)
