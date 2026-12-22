@@ -4898,14 +4898,22 @@ export default function prWatch(pi: ExtensionAPI): void {
   // line. A terminating tool gives them a way to end it: Pi skips the model
   // call that would follow. Orchestrators, the Chief of Staff and errands
   // (sessions the Chief started with start_errand) have it.
+  // Pi skips that call only when every tool in the message terminates, so a
+  // yield beside another tool is refused. Told "Yielded." and then asked for a
+  // response anyway, Opus 5.6 wrote the harness notification it expected next.
   pi.registerTool({
     name: "yield_turn",
     label: "Yield",
     description: "End this turn without a reply to the user, once you have acted on harness input and it has nothing for the user. Call it alone, as the turn's last call; Pi then skips the response that would follow it.",
     parameters: Type.Object({}),
     executionMode: "sequential",
-    async execute() {
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
       if (!yieldsTurns()) throw new Error("This session is not an orchestrator, an errand or the Chief of Staff");
+      const reply = [...ctx.sessionManager.getBranch()].reverse().find((entry) => entry.type === "message" && entry.message.role === "assistant");
+      if (reply?.type === "message" && reply.message.role === "assistant" &&
+        reply.message.content.some((block) => block.type === "toolCall" && block.name !== "yield_turn")) {
+        throw new Error("The turn has not ended, because yield_turn was not the only tool call in that message. Read the results of the other calls and act on them. When nothing is left to do, call yield_turn again, alone, and write no text.");
+      }
       return { content: [{ type: "text", text: "Yielded." }], details: undefined, terminate: true };
     },
   });

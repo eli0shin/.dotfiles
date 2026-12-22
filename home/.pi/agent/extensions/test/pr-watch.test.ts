@@ -2874,6 +2874,26 @@ test("yield_turn ends an orchestrator turn with no follow-up response, and only 
   });
 });
 
+test("yield_turn beside another tool is refused, since Pi would ask for a response anyway", async () => {
+  await withOrchestrator(async (parent) => {
+    const replyCalling = (...names: string[]) => parent.setBranchEntries([
+      { type: "message", message: { role: "assistant", content: names.map((name) => ({ type: "toolCall", id: name, name, arguments: {} })) } },
+      // The other tool's result and what it saved land before the yield runs.
+      { type: "message", message: { role: "toolResult", toolName: names[0], content: [] } },
+      { type: "custom", customType: "code-review-state", data: {} },
+    ]);
+    replyCalling("continue_code_review", "yield_turn");
+    await assert.rejects(parent.callTool("yield_turn"), /The turn has not ended.*call yield_turn again, alone/);
+    replyCalling("yield_turn", "bash");
+    await assert.rejects(parent.callTool("yield_turn"), /The turn has not ended/);
+    // Called from a script, it can't end the turn either.
+    replyCalling("codemode");
+    await assert.rejects(parent.callTool("yield_turn"), /The turn has not ended/);
+    replyCalling("yield_turn");
+    assert.equal((await parent.callTool("yield_turn")).terminate, true);
+  });
+});
+
 test("the Chief of Staff's holder has yield_turn, and its standby copy does not", async () => {
   const harness = createHarness({ sessionId: "chief-yield" });
   setChiefRole("chief-yield", "held");
