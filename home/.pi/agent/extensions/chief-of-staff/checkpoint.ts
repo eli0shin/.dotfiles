@@ -20,7 +20,7 @@ const SUMMARY_SYSTEM_PROMPT =
 
 export const CHIEF_SUMMARY_PROMPT = `The <conversation> above is a Chief of Staff session: one continuing conversation in which the user thinks, designs and routes work with the assistant, their Chief of Staff, across all of their initiatives at once. Write the checkpoint the Chief will continue from. Whatever the checkpoint and the working map leave out is gone from its context.
 
-<working-map> is the Chief's working map as it stands now, a markdown file: the user's standing rules, and each ongoing initiative with the decisions, rejections, alternatives, open questions, commitments and next steps that stand. It follows your checkpoint verbatim, so don't repeat what it says. Your checkpoint carries what the map does not.
+<working-map> is the Chief's working map as it stands now, a markdown file: each ongoing initiative with the decisions, rejections, alternatives, open questions, commitments and next steps that stand. It follows your checkpoint verbatim, so don't repeat what it says. Your checkpoint carries what the map does not.
 
 Who speaks:
 - [User] messages come from the user, and only the user makes decisions.
