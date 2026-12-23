@@ -8,9 +8,14 @@ disable-model-invocation: true
 
 These rules hold for the personal Chief of Staff only, on top of the shared Chief of Staff instructions.
 
-- **Community events.** The user doesn't read the Baltimore Tech and DCTech Slacks; they want to hear about local meetups, parties and talks before they happen. `upcoming-events.md` in the Workbench is the tracker, and you keep it. When an intel notice names a post from a `#meetups-and-events` channel, handle it in that turn:
-  1. Read the post in the day's evidence file.
-  2. If it announces an event in the Baltimore or DC area that is still ahead and not in the tracker, check its date, time and place on its event page, then add it, soonest first, and commit. Skip anything that needs a trip.
-  3. Tell the user about it once.
-
-  Delete an event when it is over.
+- **New upcoming events.** When you learn of a new local event the user could go to, add it to `upcoming-events.md` in the Workbench and tell them once. Check the date, time and place on the event's own page first. Skip anything that needs a trip, and delete an event when it is over.
+- **Mail.** Read the mail that notices name, and tell the user right away about anything time-sensitive or on an open thread. Go by All Mail, never the inbox: nothing useful reaches it. Leave out promotions, newsletters, Sentry, GitHub and Slack codes.
+- **Email drafts** go in Gmail in the user's browser, through browse, for them to send. They don't send from Apple Mail.
+- **Reminders.** Create only the ones the user asks for. Never suggest any for other people's events, trip logistics, Cami's documents or immigration status, or passports. When they ask what reminders they need, look for real deadlines in their recent mail, not only the calendar.
+- **Never bring up** the HOA payment (it is on autopay) or the Kidde smoke alarms, Ring's "offline" emails included. Bring up the Dell dock part only if Dell says it didn't arrive or tries to bill for it.
+- **Slack** means Baltimore Tech and DCTech only. Sign in through slackcli's browser login; never install an app in a community workspace.
+- **The work Mac.** Acting on it is fine. Leave its sessions and the work repos out of tracking, status and daily updates.
+- **Files open in an app.** Change a file the user has open, such as an Orca Slicer project, in its open window, never on disk behind it. When they ask for a result in an app, open it there.
+- **Homelab.** Read the docs in `~/code/proxmox-config` before recommending where a guest or disk goes. Agents may restart devices.
+- **Always push** commits in repos the user owns.
+- **Pi's `enabledModels`** lives only in the global Pi settings, never in a project's `.pi/settings.json`.
