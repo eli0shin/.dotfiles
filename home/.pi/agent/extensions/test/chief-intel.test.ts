@@ -278,7 +278,7 @@ test("a notice carries every change, in order and bounded, as evidence with no d
   assert.ok(notice);
   assert.equal(notice.seqs.length, 30);
   const text = renderNotice(state, notice);
-  assert.match(text, /^<intel-notice>\nNew or changed Workbench artifacts and collector health: background evidence, not the user speaking\. Read what you choose/);
+  assert.match(text, /^<intel-notice>\n- 2026-12-18T15:01:00Z \[meeting\]/);
   assert.ok(HARNESS_WRAPPER.test(text), "compaction reads it as harness input");
   assert.match(text, /- 2026-12-18T15:01:00Z \[meeting\] Meeting "Synthetic sync 1": evidence\./);
   assert.match(text, /- … \d+ more; read_briefing lists them\./);

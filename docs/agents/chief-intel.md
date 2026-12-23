@@ -30,7 +30,7 @@ A processed meeting whose revisit failed or stalled is stale evidence that still
 
 ## Notices
 
-Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 changes and 60,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. Its only framing is what it is (background evidence, not the user speaking; read what you choose) and any gap or unread source.
+Each round that finds changes sends one `chief-intel` custom message wrapped in `<intel-notice>`, which `HARNESS_WRAPPER` reads as harness input. It carries every change no notice has carried yet, in the order found (at most 14 changes and 60,000 characters, then `… N more; read_briefing lists them`), and ends with `<!-- chief-intel:<id> -->`. It has no introduction: any gap or unread source, then the changes.
 
 - **Delivery** is Chief mail's: steered into a running turn, the user's included, or starting a turn when idle.
 - **Receipts:** a notice is resent each minute until its marker is in the transcript and the session file is on disk. One steered into a running turn waits for that run to settle first, since Pi writes a steer only after the turn's tool calls. A successor whose transcript lacks it gets it. Each change is in one notice.

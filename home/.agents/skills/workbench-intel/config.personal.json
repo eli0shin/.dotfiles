@@ -8,6 +8,16 @@
   "collectors": {
     "daily-evidence": {
       "whatsapp": true,
+      "mail_left_out": [
+        "contactcloud@google.com",
+        "drivestats@backblaze.com",
+        "hello@snacks.robinhood.com",
+        "no-reply@e.udemymail.com",
+        "noreply@news.paypal.com",
+        "support@concealedcarry.com",
+        "us@fullstack.io",
+        "yo@dev.to"
+      ],
       "slack_event_channels": {
         "T041V0SMM": {
           "url": "https://baltimoretech.slack.com",
