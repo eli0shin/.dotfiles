@@ -87,6 +87,14 @@ elif tool == "apple":
         out = fx["events"]
     elif args[:2] == ["reminders", "show-all"]:
         out = fx["completed"] if "--only-completed" in args else fx["reminders"]
+    elif args[:2] == ["whatsapp", "status"]:
+        out = {"usable": True, "last_message": max(m["date"] for c in fx["chats"] for m in c["messages"] or [c])}
+    elif args[:2] == ["whatsapp", "chats"]:
+        out = [{"id": c["id"], "jid": f"{c['id']}@s.whatsapp.net", "type": "chat", "title": c["title"], "archived": False,
+                "date": c.get("date") or max(m["date"] for m in c["messages"]), "message_count": len(c["messages"])} for c in fx["chats"]]
+    elif args[:2] == ["whatsapp", "export"]:
+        found = sorted((m for c in fx["chats"] if str(c["id"]) == args[2] for m in c["messages"]), key=lambda m: m["date"])
+        out = {"messages": found[-int(opt("--limit")):]}
 elif tool == "acli":
     if args[:3] == ["jira", "auth", "status"]:
         sys.stdout.write(fx.get("jira_status", "✓ Authenticated\n  Site: example.atlassian.net\n  Authentication Type: oauth\n")); sys.exit(0)
@@ -161,6 +169,7 @@ READS = [
     ("slackcli", "auth", "list"), ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
     ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "view"),
     ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
+    ("apple", "whatsapp", "status"), ("apple", "whatsapp", "chats"), ("apple", "whatsapp", "export"),
 ]
 
 
@@ -311,6 +320,40 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:00:00Z")
         replied = [i for i in self.ledger()["items"].values() if i["kind"] == "mail" and i["state"] == "replied"]
         self.assertEqual([i["resolution"] for i in replied], ["Eli replied by mail Dec 18 10:45 AM"])
+
+    def test_elis_mail_is_a_change_even_when_answered_since_or_sent_after_an_earlier_reply(self):
+        budget = lambda ident, at, who, mailbox="All Mail": {"id": ident, "date_iso": f"2026-12-18T{at}:00Z", "from": who, "subject": "Re: Budget numbers for Friday", "mailbox": mailbox}
+        summary = lambda: self.status(NAME)["latest_change"]["summary"]
+        told = lambda at: f"replied mail: Mail from Sam Rivera: Re: Budget numbers for Friday (Eli replied by mail Dec 18 {at} AM)"
+        eli, sam = "Eli <eli@example.com>", "Sam Rivera <sam@example.com>"
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"] += [budget("960", "15:40", eli), budget("961", "15:41", sam)]
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(summary(), f"2 changes; {told('10:40')}; new mail from Sam Rivera: Re: Budget numbers for Friday")
+        self.assertIn("Eli last wrote there Dec 18 10:40 AM", self.section("Mentions and mail with no reply from Eli seen"))
+        for ident, at, now in [("962", "16:10", "2026-12-18T16:15:00Z"), ("963", "16:20", "2026-12-18T16:25:00Z")]:
+            self.fixtures["mail"].append(budget(ident, at, eli))
+            self.refresh(now)
+            self.assertEqual(summary(), f"1 change; {told(at.replace('16', '11'))}")
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
+
+    def test_a_later_mail_of_elis_is_a_change_after_theirs_has_left_the_window(self):
+        reply = lambda ident, at: {"id": ident, "date_iso": at, "from": "Eli <eli@example.com>", "subject": "Re: Budget numbers for Friday", "mailbox": "All Mail"}
+        self.fixtures["mail"].append(reply("980", "2026-12-18T15:20:00Z"))
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"] = [reply("981", "2026-12-27T15:00:00Z")]
+        self.fixtures["newest"][0]["date_iso"] = "2026-12-27T15:00:00Z"
+        self.refresh("2026-12-27T15:10:00Z")
+        self.assertIn("replied mail: Mail from Sam Rivera: Budget numbers for Friday (Eli replied by mail Dec 27 10:00 AM)",
+                      self.status(NAME)["latest_change"]["summary"])
+
+    def test_mail_answered_before_the_collector_saw_it_is_a_change(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mail"] += [
+            {"id": "970", "date_iso": "2026-12-18T15:40:00Z", "from": "Robin <robin@example.com>", "subject": "Lift?", "mailbox": "All Mail"},
+            {"id": "971", "date_iso": "2026-12-18T15:42:00Z", "from": "Eli <eli@example.com>", "subject": "Re: Lift?", "mailbox": "All Mail"}]
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual(self.status(NAME)["latest_change"]["summary"], "1 change; replied mail: Mail from Robin: Lift? (Eli replied by mail Dec 18 10:42 AM)")
 
     def test_mail_sent_from_an_address_no_account_lists_is_a_reply_when_filed_as_sent(self):
         self.fixtures["mail"].append({"id": "951", "date_iso": "2026-12-18T15:20:00Z", "from": "alias@example.net",
@@ -463,6 +506,109 @@ class DailyEvidenceTests(Harness):
                       [(e["change"], e["detail"]) for e in self.ledger()["events"] if e["key"] == f"slack:{TRACKED_THREAD}"])
         self.assertEqual(sum(e["key"] == f"slack:{THREAD}" for e in self.ledger()["events"]), 1)
         self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
+
+    def test_another_mention_in_a_thread_already_open_is_a_change(self):
+        self.refresh("2026-12-18T15:30:00Z")
+        self.fixtures["mentions"] = [{**FIXTURES["mentions"][0], "ts": "1797608400.000400", "text": "<@U0ELI0001> bump",
+                                      "permalink": "https://example.slack.com/archives/C0SYNTH01/p1797608400000400?thread_ts=1797606000.000100"}]
+        self.refresh("2026-12-18T16:00:00Z")
+        self.assertEqual([(e["key"], e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:00:00Z"],
+                         [(f"slack:{THREAD}", "new messages", 'alex, Dec 18 10:40 AM: "<@U0ELI0001> bump"')])
+        self.assertIn("unchanged", self.refresh("2026-12-18T16:30:00Z").stdout)
+
+    # --- WhatsApp ---------------------------------------------------------
+
+    def chat(self, *messages, ident=7, title="Kim"):
+        """A chat of (minute past 15:00Z, who, text) messages, numbered as they arrive; more are added with say()."""
+        self.settings(whatsapp=True)
+        self.fixtures.setdefault("chats", []).append({"id": ident, "title": title, "messages": []})
+        self.say(*messages, ident=ident)
+
+    def say(self, *messages, ident=7):
+        said = next(c["messages"] for c in self.fixtures["chats"] if c["id"] == ident)
+        for minute, who, text in messages:
+            said.append({"id": len(said) + 1, "date": f"2026-12-18T15:{minute:02}:00+00:00", "from_me": who == "Eli",
+                         "kind": "text" if text else "image", "text": text})
+
+    def chat_changes(self, now, title="Kim"):
+        return [(e["change"], e["detail"]) for e in self.ledger()["events"] if e["at"] == now and e["title"] == f"WhatsApp from {title}"]
+
+    ASKS = "Mentions, mail and WhatsApp with no reply from Eli seen"
+
+    def test_elis_whatsapp_reply_answered_before_the_next_run_is_a_change_naming_both(self):
+        self.chat((3, "Kim", "Can we meet tonight?"))
+        self.refresh("2026-12-18T15:13:00Z")
+        self.assertEqual(self.chat_changes("2026-12-18T15:13:00Z"), [("new", 'Kim, Dec 18 10:03 AM: "Can we meet tonight?"')])
+        self.say((36, "Eli", "Yes, 7pm?"), (36, "Kim", "Yess"))
+        self.refresh("2026-12-18T15:46:00Z")
+        both = 'Eli, Dec 18 10:36 AM: "Yes, 7pm?"; Kim, Dec 18 10:36 AM: "Yess"'
+        self.assertEqual(self.chat_changes("2026-12-18T15:46:00Z"), [("new messages", both)])
+        self.assertEqual(self.status(NAME)["latest_change"]["summary"], f"1 change; new messages in chat: WhatsApp from Kim ({both})")
+        self.assertIn('"Yess"; Eli last wrote there Dec 18 10:36 AM', self.section(self.ASKS))
+        self.assertIn("unchanged", self.refresh("2026-12-18T15:56:00Z").stdout)
+
+    def test_every_new_whatsapp_message_is_told_once_whatever_the_chats_state(self):
+        self.chat((3, "Kim", "Hi"))
+        self.refresh("2026-12-18T15:05:00Z")
+        for now, message, change in [
+            ("2026-12-18T15:11:00Z", (10, "Kim", None), ("new messages", "Kim, Dec 18 10:10 AM: [image]")),
+            ("2026-12-18T15:21:00Z", (20, "Eli", "Hello"), ("replied", 'Eli, Dec 18 10:20 AM: "Hello"')),
+            ("2026-12-18T15:31:00Z", (30, "Eli", "You there?"), ("new messages", 'Eli, Dec 18 10:30 AM: "You there?"')),
+            ("2026-12-18T15:41:00Z", (40, "Kim", "Yes"), ("reopened", 'Kim, Dec 18 10:40 AM: "Yes"')),
+        ]:
+            self.say(message)
+            self.refresh(now)
+            self.assertEqual(self.chat_changes(now), [change])
+        self.assertIn("unchanged", self.refresh("2026-12-18T15:50:00Z").stdout)
+
+    def test_a_whatsapp_chat_eli_starts_is_a_change_and_asks_nothing_of_him(self):
+        self.chat((3, "Eli", "Hey, it's Eli"))
+        self.refresh("2026-12-18T15:13:00Z")
+        self.assertEqual(self.chat_changes("2026-12-18T15:13:00Z"), [("replied", 'Eli, Dec 18 10:03 AM: "Hey, it\'s Eli"')])
+        self.assertNotIn("Kim", self.section(self.ASKS))
+        self.assertIn("Eli wrote on WhatsApp Dec 18 10:03 AM", self.section("Closed today"))
+        self.assertIn("unchanged", self.refresh("2026-12-18T15:23:00Z").stdout)
+
+    def test_a_whatsapp_message_synced_late_is_told_and_old_history_is_not(self):
+        self.chat((20, "Kim", "Dinner?"))
+        self.refresh("2026-12-18T15:30:00Z")
+        self.say((10, "Eli", "On my way"))  # written before Kim's, received after
+        self.fixtures["chats"][0]["messages"].append({"id": 3, "date": "2026-11-02T12:00:00+00:00", "from_me": False, "kind": "text", "text": "Old times"})
+        self.refresh("2026-12-18T15:40:00Z")
+        self.assertEqual(self.chat_changes("2026-12-18T15:40:00Z"), [("new messages", 'Eli, Dec 18 10:10 AM: "On my way"')])
+
+    def test_deleting_messages_from_an_answered_chat_changes_nothing(self):
+        self.chat((3, "Eli", "Hey"))  # he starts it, then clears it
+        self.chat((4, "Kim", "Hi"), (5, "Eli", "Hello"), ident=8, title="Ana")  # answered, then his reply is deleted
+        self.refresh("2026-12-18T15:13:00Z")
+        for chat in self.fixtures["chats"]:  # the chat keeps the date of its last message
+            chat["date"] = chat["messages"].pop()["date"]
+        self.assertIn("unchanged", self.refresh("2026-12-18T15:23:00Z").stdout)
+        self.assertNotIn("WhatsApp from", self.section(self.ASKS))
+
+    def test_a_chat_that_resumes_after_a_week_does_not_tell_its_old_messages_again(self):
+        self.chat((3, "Kim", "Dinner?"), (5, "Eli", "Yes, 7pm"))
+        self.refresh("2026-12-18T15:13:00Z")
+        chat = self.fixtures["chats"][0]
+        other = {"id": 9, "title": "Ana", "messages": [{"id": 1, "date": "2026-12-26T14:00:00+00:00", "from_me": True, "kind": "text", "text": "Hi"}]}
+        self.fixtures["chats"].append(other)
+        self.refresh("2026-12-26T15:00:00Z")
+        chat["messages"].append({"id": 3, "date": "2026-12-26T15:05:00+00:00", "from_me": False, "kind": "text", "text": "Hi again"})
+        self.refresh("2026-12-26T15:10:00Z")
+        self.assertEqual(self.chat_changes("2026-12-26T15:10:00Z"), [("reopened", 'Kim, Dec 26 10:05 AM: "Hi again"')])
+
+    def test_a_chat_read_by_an_earlier_collector_tells_only_what_came_after(self):
+        self.chat((3, "Kim", "Hi"), (4, "Eli", "Hello"), (5, "Kim", "Free today?"))
+        self.refresh("2026-12-18T15:13:00Z")
+        path = self.workbench / NAME / "ledger.json"
+        ledger = json.loads(path.read_text())
+        ledger["whatsapp_read"] = {key: cursor["date"] for key, cursor in ledger["whatsapp_read"].items()}
+        path.write_text(json.dumps(ledger, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        self.git("commit", "-qam", "an earlier ledger")
+        self.assertIn("unchanged", self.refresh("2026-12-18T15:20:00Z").stdout)
+        self.say((25, "Eli", "Yes"))
+        self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual(self.chat_changes("2026-12-18T15:30:00Z"), [("replied", 'Eli, Dec 18 10:25 AM: "Yes"')])
 
     # --- more than one workspace ------------------------------------------
 

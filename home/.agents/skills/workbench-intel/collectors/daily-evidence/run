@@ -45,7 +45,7 @@ WHATSAPP_STALE = timedelta(days=1)
 MAX_THREADS = 40  # Slack threads read per run
 RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
 MAX_CHATS = 40  # WhatsApp chats read per run
-WHATSAPP_READ = "50"  # of each chat's newest messages; the last message alone decides replied or open
+WHATSAPP_READ = 50  # of each chat's newest messages; the last one decides replied or open, and each new one is told
 EVENT_POST_DAYS = 30  # event channels are read this far back every run, and a post stays in the ledger this long
 EVENT_POST_READ = "200"  # top-level posts per event channel per run
 MESSAGE_DAYS = 7  # a Slack message of a conversation Eli is in stays this long
@@ -195,7 +195,7 @@ class Run:
         self.ledger = ledger
         self.left_out = left_out  # repo owners whose PRs and deploys are neither read nor recorded
         self.whatsapp = whatsapp  # whether WhatsApp is a source, from the collector's settings
-        self.whatsapp_reads: dict[str, str] = {}  # chat key -> the chat's last-message date as this run read it
+        self.whatsapp_reads: dict[str, dict] = {}  # chat key -> what this run read: the chat's last-message date, message count and newest row
         self.event_channels = event_channels or {}  # workspace ID -> its event channels, from the collector's settings
         self.follow = follow or {"slack_channels": {}}  # workspace ID -> the channels Eli chose to watch, from the Workbench's follow.json
         self.jira = jira  # whether Jira is a source, from the collector's settings
@@ -814,6 +814,8 @@ def collect_slack(run: Run, workspace: dict) -> None:
         if replies:
             update["state"] = "replied"
             update["resolution"] = f"Eli replied {eastern(parse(replies[0]['ts']))}"
+        elif previous and latest > float(previous.get("mention_ts") or 0):
+            update["news"] = f'{ask["from"]}, {eastern(mentioned_at)}: "{ask["text"]}"'
         run.updates.append(update)
 
 
@@ -1008,7 +1010,6 @@ def collect_mail(run: Run) -> None:
     if not newest_at or run.now - newest_at > MAIL_STALE:
         raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: Mail.app isn't syncing",
                           state="stale", since=iso(newest_at))
-    known = run.open_previous("mail")
     since = run.now - FIRST_WINDOW
     days = str(math.ceil((FIRST_WINDOW + OVERLAP) / timedelta(days=1)))
     own = {address.lower() for account in command(["apple", "mail", "accounts", "--json"]) for address in account.get("addresses") or []}
@@ -1064,8 +1065,9 @@ def collect_mail(run: Run) -> None:
         if key not in asks or moment > parse(asks[key]["activity"]):
             asks[key] = {"key": key, "kind": "mail", "title": subject, "url": f"apple mail export {ident}",
                          "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name, "subject": subject}}
-    for key, item in known.items():
-        if key not in asks:
+    # Threads whose mail to him is older than the window: the open ones, and those he wrote in again.
+    for key, item in run.previous.items():
+        if item.get("kind") == "mail" and key not in asks and (item.get("state") == "open" or item.get("facts", {}).get("thread") in answered):
             asks[key] = {"key": key, "activity": item.get("activity"), "facts": {"thread": item.get("facts", {}).get("thread", "")}}
     for key, ask in asks.items():
         reply = answered.get(ask["facts"]["thread"])
@@ -1085,6 +1087,14 @@ def collect_mail(run: Run) -> None:
             if arrived:  # the phase moves with each arrival, so mail in a thread already open is a change
                 ask["facts"]["arrived"] = arrived
                 ask["phase"] = "; ".join(f"{n}, {eastern(writers[key][n])}" for n in arrived)
+        # His latest mail in the thread. His reply is a change even when they have answered it since. An
+        # item from before `eli_wrote` was kept takes it as it is now.
+        before = run.previous.get(key)
+        facts = (before or {}).get("facts") or {}
+        told = parse(facts.get("eli_wrote"))
+        ask["facts"]["eli_wrote"] = iso(max(filter(None, [reply, told]), default=None))
+        if reply and (not before or "eli_wrote" in facts) and (not told or reply.replace(microsecond=0) > told):
+            ask["replied"] = f"Eli replied by mail {eastern(reply)}"
         if reply and moment and reply > moment:
             ask.update({"state": "replied", "resolution": f"Eli replied by mail {eastern(reply)}"})
         else:
@@ -1101,8 +1111,9 @@ def whatsapp_key(jid: str) -> str:
 
 def collect_whatsapp(run: Run) -> None:
     """One-to-one chats, read from WhatsApp Desktop's store: a chat whose last message isn't Eli's
-    is open, like a DM; his message after it is a reply. A group message isn't addressed to him,
-    and the store can't tell when he is mentioned, so groups aren't read."""
+    is open, like a DM; his message after it is a reply. Every message not read before, his or theirs,
+    is told in the run's one change to that chat, whether or not the chat's state moved. A group
+    message isn't addressed to him, and the store can't tell when he is mentioned, so groups aren't read."""
     store = command(["apple", "whatsapp", "status", "--json"])
     if not store.get("usable"):
         raise SourceError(f"apple whatsapp status: {store.get('status') or 'not usable'}")
@@ -1114,17 +1125,19 @@ def collect_whatsapp(run: Run) -> None:
     # the time it was sent, so new chats are looked for over at least a day, however recent the last
     # read. The cursor keeps that from re-reading a chat whose last message hasn't changed.
     floor = min(run.window("whatsapp"), run.now - WHATSAPP_STALE) - OVERLAP
-    read_at = run.ledger.get("whatsapp_read") or {}
+    # Until each is next read, a cursor an earlier collector left is the date alone.
+    read_at = {key: c if isinstance(c, dict) else {"date": c} for key, c in (run.ledger.get("whatsapp_read") or {}).items()}
     chats = {c["jid"]: c for c in command(["apple", "whatsapp", "chats", "--limit", "0", "--json"])
              if c.get("type") == "chat" and WHATSAPP_JID.match(str(c.get("jid") or "")) and isinstance(c.get("id"), int)}
     known = run.open_previous("whatsapp")
     by_key = {whatsapp_key(jid): chat for jid, chat in chats.items()}
 
     def changed(key: str, chat: dict) -> bool:
-        """A chat whose last message (its `date`) is newer than what was read: within the lookback, or
-        after an open item's last activity however old, such as Eli's reply synced late from his phone."""
-        last = parse(chat.get("date"))
-        if not last or chat.get("archived") or iso(last) == read_at.get(key):
+        """A chat with messages since it was read (its last message's `date`, or its count, for one that
+        synced late from before that): within the lookback, or after an open item's last activity however
+        old, such as Eli's reply synced late from his phone."""
+        last, cursor = parse(chat.get("date")), read_at.get(key) or {}
+        if not last or chat.get("archived") or (iso(last) == cursor.get("date") and chat.get("message_count") == cursor.get("count", chat.get("message_count"))):
             return False
         activity = parse((known.get(key) or {}).get("activity"))
         return last > floor or bool(activity and last > activity)
@@ -1138,29 +1151,50 @@ def collect_whatsapp(run: Run) -> None:
                                    "error": f"read {len(read)} of {len(fresh)} chats with new messages; the rest, from {eastern(start)}, are read next run"}
     pending = {key for key, _ in fresh[len(read):]}
     for key, chat in read:
-        found = command(["apple", "whatsapp", "export", str(chat["id"]), "--limit", WHATSAPP_READ, "--json"])
-        run.whatsapp_reads[key] = iso(parse(chat["date"]))
+        found = command(["apple", "whatsapp", "export", str(chat["id"]), "--limit", str(WHATSAPP_READ), "--json"])
         messages = [m for m in found.get("messages") or [] if parse(m.get("date"))]
-        previous = run.previous.get(key, {})
-        incoming = [m for m in messages if not m.get("from_me")]
-        last_in = max(incoming, key=lambda m: parse(m["date"])) if incoming else None
-        if not previous and (not last_in or parse(last_in["date"]) <= floor):
-            continue  # nothing asked of Eli in the window
-        activity = max(filter(None, [parse(last_in["date"]) if last_in else None, parse(previous.get("activity"))]), default=None)
-        if not activity:
+        previous, cursor = run.previous.get(key, {}), read_at.get(key) or {}
+        rows = [m["id"] for m in messages if isinstance(m.get("id"), int)]
+        run.whatsapp_reads[key] = {"date": iso(parse(chat["date"])), "count": chat.get("message_count"),
+                                   "row": max(rows + [cursor.get("row") or 0])}
+        before = parse(previous.get("activity"))
+
+        def unread(message: dict) -> bool:
+            """Not read before. The store numbers its rows as messages arrive, so one that synced late has
+            a new row and an old date; old history the phone sends over has too, and is no news."""
+            at = parse(message["date"])
+            if not (at > floor or (before and at > before)):
+                return False
+            if cursor.get("row"):
+                return message.get("id", 0) > cursor["row"]
+            return not cursor or at > parse(cursor["date"])
+
+        news = [m for m in messages if unread(m)]
+        if not news:  # nothing said since; a message deleted since moves no state
+            if previous:
+                run.updates.append({"key": key, "facts": {"checked": iso(run.now)}})
             continue
+        incoming = [parse(m["date"]) for m in messages if not m.get("from_me")]
+        mine = [parse(m["date"]) for m in messages if m.get("from_me")]
+        activity = max(filter(None, [*incoming, before]), default=None)  # none in a chat only Eli has written in
         name = chat.get("title") or chat.get("handle") or "a WhatsApp chat"
         update = {
             "key": key, "kind": "whatsapp", "title": f"WhatsApp from {name}", "url": f"apple whatsapp export {chat['id']}",
             "activity": iso(activity), "state": "open",
             "facts": {"jid": chat["jid"], "chat_id": chat["id"], "from": name, "checked": iso(run.now)},
         }
-        if last_in and parse(last_in["date"]) >= activity:
+        if incoming and max(incoming) >= activity:
+            last_in = max((m for m in messages if not m.get("from_me")), key=lambda m: parse(m["date"]))
             update["facts"]["text"] = snippet(last_in.get("text"))
-        replies = sorted(d for m in messages if m.get("from_me") and (d := parse(m["date"])) > activity)
+        if mine:
+            update["facts"]["eli_wrote"] = iso(max(mine))
+        said = [f'{"Eli" if m.get("from_me") else name}, {eastern(parse(m["date"]))}: '
+                + (f'"{snippet(m["text"], 400)}"' if m.get("text") else f"[{m.get('kind') or 'no text'}]") for m in news]
+        update["news"] = (f"the newest {WHATSAPP_READ}: " if len(news) == WHATSAPP_READ else "") + "; ".join(said)
+        replies = sorted(at for at in mine if not activity or at > activity)
         if replies:
             update["state"] = "replied"
-            update["resolution"] = f"Eli replied on WhatsApp {eastern(replies[0])}"
+            update["resolution"] = f"Eli {'replied' if activity else 'wrote'} on WhatsApp {eastern(replies[0])}"
         run.updates.append(update)
     # The chat list re-reads every other open chat: a last message no newer than what was read means
     # nothing changed. One left for the next run by the cap stays as last read.
@@ -1412,10 +1446,17 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
     Sources write an item's evidence (state, resolution); Eli's
     corrections apply on top of it every run and are never saved into it, so
     dropping a correction brings the evidence back.
+
+    Two fields of an update are told in its change and not kept in the item:
+    `news`, what was said since the last read, is the detail of the item's one
+    change, and a change of its own when the state didn't move; `replied`, a
+    reply of Eli's not told before, is a change even when the item is open
+    again, or was never recorded open.
     """
     base = copy.deepcopy(run.previous)
     items = copy.deepcopy(run.previous)
     now = iso(run.now)
+    told: dict[str, dict] = {}
     for update in run.updates:
         key = update["key"]
         item = items.get(key) or {"key": key, "first_seen": now, "facts": {}}
@@ -1423,7 +1464,9 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         for field, value in update.items():
             if field == "key":
                 continue
-            if field == "facts":
+            if field in ("news", "replied"):
+                told.setdefault(key, {})[field] = value
+            elif field == "facts":
                 item.setdefault("facts", {}).update(value)
             elif field in ("state", "resolution"):
                 evidence[field] = value
@@ -1447,17 +1490,22 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
             continue
         before = base.get(key)
         changes = []
+        news, replied = (told.get(key, {}).get(field) for field in ("news", "replied"))
         if before is None:
             if item["state"] in ("open", "observed"):
                 tracked = f"already tracked by action item {item['tracked_by']}" if item.get("tracked_by") else None
-                changes.append(("new", tracked or item.get("phase")))
+                changes.append(("new", tracked or news or item.get("phase")))
+            elif news:
+                changes.append((item["state"], news))
             elif item.get("kind") == "pr":
                 changes.append((item["state"], item.get("resolution")))
         else:
             if before.get("state") != item["state"]:
                 reopened = item["state"] == "open"
                 detail = (item.get("correction") or {}).get("superseded") if reopened else item.get("resolution")
-                changes.append(("reopened" if reopened else item["state"], detail))
+                changes.append(("reopened" if reopened else item["state"], news or detail))
+            elif news:
+                changes.append(("new messages", news))
             elif before.get("phase") and item.get("phase") and before["phase"] != item["phase"]:
                 changes.append(("changed", f"{before['phase']} → {item['phase']}"))
             if item.get("tracked_by") and not before.get("tracked_by"):
@@ -1467,7 +1515,9 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
             for blocker in item.get("facts", {}).get("blockers") or []:
                 if was.get(blocker["pr"]) != blocker["state"]:
                     changes.append(("blocker", f"{blocker['pr'].removeprefix('pr:')} {blocker['state'] or 'state unknown'}"))
-        # New activity on an open item is no event of its own, but it is news of the day it is seen.
+        if replied and "replied" not in [change for change, _ in changes]:
+            changes.insert(0, ("replied", replied))
+        # An item with new activity is listed in the file of the day it is seen.
         newer = before and (parse(item.get("activity")) or run.now) > (parse(before.get("activity")) or run.now)
         if before and (changes or newer):
             item["updated"] = now
@@ -1548,6 +1598,7 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
     section("Mentions, mail and WhatsApp with no reply from Eli seen" if run.whatsapp else "Mentions and mail with no reply from Eli seen", [
         f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" + (f': "{i["facts"]["text"]}"' if i.get("facts", {}).get("text") else "")
         + (f" ({i['correction']['superseded']})" if (i.get("correction") or {}).get("superseded") else "")
+        + (f"; Eli last wrote there {eastern(parse(i['facts']['eli_wrote']))}" if i.get("facts", {}).get("eli_wrote") else "")
         + last_read(i, run.now, "replies")
         for i in asks
     ])
@@ -1635,7 +1686,7 @@ def new_items(events: list[dict], items: dict) -> str:
             messages[where] = messages.get(where, 0) + 1
         elif not is_new_mail(e):
             detail = snippet(facts.get("text"), 240) if e["kind"] == "event-post" else e.get("detail")
-            named.append(f"{e['change']} {KIND_NAMES.get(e['kind'], e['kind'])}: {e['title']}" + (f" ({detail})" if detail else ""))
+            named.append(f"{e['change']}{' in' if e['change'] == 'new messages' else ''} {KIND_NAMES.get(e['kind'], e['kind'])}: {e['title']}" + (f" ({detail})" if detail else ""))
     named += [f"{count} new message{'s' if count != 1 else ''} in {where}" for where, count in messages.items()]
     return "".join(f"; {line}" for line in named)
 
@@ -1729,9 +1780,10 @@ def main() -> int:
         backlog = {**ledger.get("deployment_backlog", {}), **run.deploy_backlogs}
         ledger["deployment_backlog"] = {repo: b for repo, b in backlog.items() if b}
     if run.whatsapp and run.sources["whatsapp"]["state"] in ("ok", "incomplete"):
-        # Only chats still inside any later lookback need their cursor.
+        # Only chats still inside any later lookback, or with an item, need their cursor.
         reads = {**ledger.get("whatsapp_read", {}), **run.whatsapp_reads}
-        ledger["whatsapp_read"] = {k: d for k, d in sorted(reads.items()) if (parse(d) or now) > now - FIRST_WINDOW}
+        ledger["whatsapp_read"] = {k: d for k, d in sorted(reads.items())
+                                   if k in ledger["items"] or (parse(d["date"] if isinstance(d, dict) else d) or now) > now - FIRST_WINDOW}
 
     digest = out / f"{now.astimezone(EASTERN).date().isoformat()}.md"
     covers_from = iso(run.since)
