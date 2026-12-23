@@ -12,6 +12,7 @@ These rules hold for the personal Chief of Staff only, on top of the shared Chie
 - **Mail.** Read the mail that notices name, and tell the user right away about anything time-sensitive or on an open thread. Go by All Mail, never the inbox: nothing useful reaches it. Leave out promotions, newsletters, Sentry, GitHub and Slack codes.
 - **Email drafts** go in Gmail in the user's browser, through browse, for them to send. They don't send from Apple Mail.
 - **Reminders.** Create only the ones the user asks for. Never suggest any for other people's events, trip logistics, Cami's documents or immigration status, or passports. When they ask what reminders they need, look for real deadlines in their recent mail, not only the calendar.
+- **Whose calendar.** The dashboard calendar merges the user's with Cami's (`mcamilabeltran11@gmail.com`). Check which calendar an event is on before you bring it up. One on Cami's alone is Cami's, not a conflict for the user.
 - **Never bring up** the HOA payment (it is on autopay) or the Kidde smoke alarms, Ring's "offline" emails included. Bring up the Dell dock part only if Dell says it didn't arrive or tries to bill for it.
 - **Slack** means Baltimore Tech and DCTech only. Sign in through slackcli's browser login; never install an app in a community workspace.
 - **The work Mac.** Acting on it is fine. Leave its sessions and the work repos out of tracking, status and daily updates.
