@@ -126,10 +126,11 @@ local function run()
   vim.api.nvim_win_set_cursor(0, { 5, 0 })
   pause(100)
   vim.cmd 'redraw'
-  local places = {}
+  local places, raw = {}, nil
   vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace 'frames', {
     on_end = function()
       places[#places + 1] = row_of 'Below the table.' or 0
+      raw = raw or row_of '| Tue' or row_of '| Thu'
     end,
   })
   local before = row_of 'Below the table.'
@@ -147,6 +148,66 @@ local function run()
   end
 
   vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace 'frames', {})
+  if raw then
+    fail 'moving the cursor through the table in normal mode showed a raw row'
+  end
+
+  -- on the second line of a wrapped row: the cursor is on its character, and the number stays by the first line
+  local text = vim.fn.getline(6)
+  local col = text:find('tickets', 1, true) - 1
+  local function check_cursor(how)
+    vim.cmd 'redraw'
+    local r, c = vim.fn.screenrow(), vim.fn.screencol()
+    local under = {}
+    for i = 0, 6 do
+      under[#under + 1] = vim.fn.screenstring(r, c + i)
+    end
+    if table.concat(under) ~= 'tickets' then
+      fail(('%s put the cursor on "%s", not "tickets"'):format(how, table.concat(under)))
+    end
+    if number_of 'Tue ' ~= 6 or screen()[r]:match '^%s*%d' then
+      fail 'the number of a wrapped row under the cursor is not beside its first line'
+    end
+  end
+  vim.api.nvim_win_set_cursor(0, { 6, col })
+  pause(100)
+  check_cursor 'moving'
+  local mouse = { vim.fn.screenrow() - 1, vim.fn.screencol() - 1 }
+  for _, from in ipairs { 5, 6 } do
+    vim.api.nvim_win_set_cursor(0, { from, 0 })
+    pause(vim.o.mousetime + 100)
+    vim.api.nvim_input_mouse('left', 'press', '', 0, mouse[1], mouse[2])
+    vim.api.nvim_input_mouse('left', 'release', '', 0, mouse[1], mouse[2])
+    pause(100)
+    if vim.fn.line '.' ~= 6 or vim.fn.col '.' ~= col + 1 then
+      fail(('clicking a word in a wrapped row went to line %d, column %d'):format(vim.fn.line '.', vim.fn.col '.'))
+    end
+    check_cursor 'clicking'
+  end
+  vim.api.nvim_input_mouse('left', 'press', '', 0, mouse[1], mouse[2])
+  vim.api.nvim_input_mouse('left', 'release', '', 0, mouse[1], mouse[2])
+  pause(200)
+  local selected = table.concat(vim.fn.getregion(vim.fn.getpos 'v', vim.fn.getpos '.', { type = 'v' }), '\n')
+  if vim.fn.mode() ~= 'v' or selected ~= 'tickets' then
+    fail(('double-clicking a word in a wrapped row selected "%s" in mode %s'):format(selected, vim.fn.mode()))
+  end
+  vim.api.nvim_input '<Esc>'
+  pause(300)
+
+  for _, mode in ipairs { 'v', 'i' } do
+    vim.api.nvim_input(mode)
+    pause(300)
+    vim.cmd 'redraw'
+    if not row_of '| Tue' or not row_of '| Thu' then
+      fail(('mode %s does not show the raw rows'):format(mode))
+    end
+    vim.api.nvim_input '<Esc>'
+    pause(300)
+    vim.cmd 'redraw'
+    if row_of '| Tue' or row_of '| Thu' then
+      fail(('leaving mode %s left raw rows'):format(mode))
+    end
+  end
 
   vim.cmd.edit(vim.fn.expand '%:h' .. '/edit.md')
   pause(500)
@@ -205,7 +266,7 @@ local function run()
     fail 'images are sized by a cell of 0 pixels'
   end
 
-  print 'PASS: wrapped markdown table rows have numbers, take clicks, and hold still; dollar amounts stay text'
+  print 'PASS: wrapped markdown table rows have numbers, take clicks, hold still, and stay rendered under the cursor; dollar amounts stay text'
   vim.cmd 'qa!'
 end
 
