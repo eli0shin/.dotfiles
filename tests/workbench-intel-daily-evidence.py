@@ -98,10 +98,6 @@ elif tool == "sqlite3":
     if fx["classes"] == "FAIL":
         print("Error: no such column: m.automated_conversation", file=sys.stderr); sys.exit(1)
     out = fx["classes"]
-elif tool == "curl":
-    if args[-1] not in fx.get("pages", {}):
-        print("curl: (22) The requested URL returned error: 404", file=sys.stderr); sys.exit(22)
-    sys.stdout.write(fx["pages"][args[-1]]); sys.exit(0)
 if out is None:
     print("stub: unknown command " + " ".join(sys.argv), file=sys.stderr); sys.exit(9)
 print(json.dumps(out))
@@ -165,7 +161,6 @@ READS = [
     ("slackcli", "auth", "list"), ("slackcli", "auth", "whoami"), ("slackcli", "search", "messages"), ("slackcli", "conversations", "read"),
     ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "view"),
     ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
-    ("curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https"),
 ]
 
 
@@ -180,7 +175,7 @@ class DailyEvidenceTests(Harness):
         write(self.workbench / ".tickets/done/.keep", "")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "seed")
-        for tool in ("gh", "slackcli", "apple", "acli", "sqlite3", "curl"):
+        for tool in ("gh", "slackcli", "apple", "acli", "sqlite3"):
             write(self.bin / tool, STUB, 0o755)
         self.fixtures = copy.deepcopy(FIXTURES)
         self.env.update({"FIXTURES": str(self.tmp / "fixtures.json"), "CALLS": str(self.tmp / "calls.log")})
@@ -540,7 +535,7 @@ class DailyEvidenceTests(Harness):
 
     # --- event channels -------------------------------------------------------
 
-    def test_event_channel_posts_are_observations_kept_for_thirty_days_or_until_their_event(self):
+    def test_event_channel_posts_are_observations_listed_the_day_they_arrive_and_kept_for_thirty_days(self):
         write(Path(self.env["WORKBENCH_INTEL_CONFIG"]), json.dumps({"collectors": {NAME: {"slack_event_channels": {
             "T0EXAMPLE": {"url": "https://example.slack.com", "channels": {"C0EVENTS1": "meetups"}},
             "T0NOTHERE": {"url": "https://elsewhere.slack.com", "channels": {"C0EVENTS9": "events"}},  # not signed in
@@ -558,15 +553,23 @@ class DailyEvidenceTests(Harness):
                           "https://example.slack.com/archives/C0EVENTS1/p1797000100000200", "2027-01-10T14:41:40Z"))
         self.assertEqual(party["facts"]["text"], "<https://luma.com/x|luma.com/x> [Holiday party · Luma: Dec 22 at 6pm, Remington]")
         self.assertIsNone(self.item("slack-post:C0EVENTS1:1797000000.000100"))  # a join says nothing
-        posts = self.section("Upcoming events posted in Slack")
-        self.assertIn("- Sat Dec 19, 2026: **Post by sam", posts)
-        self.assertLess(posts.index("Post by sam"), posts.index("- Tue Dec 22, 2026: **Post by Jo Park"))  # soonest first
+        self.assertIn("Code and coffee Saturday!", self.section("Slack event channel posts"))
+        self.assertNotIn("Holiday party", self.digest())  # a new channel's backlog, though its event is ahead
         self.assertIn('new event post: Post by sam in #meetups (Example) (Code and coffee Saturday!)', self.status(NAME)["latest_change"]["summary"])
-        self.assertNotIn("Holiday party", self.section("Mentions and mail with no reply from Eli seen"))
         reads = [c for c in self.calls() if "--exclude-replies" in c]
         self.assertEqual(reads, [["slackcli", "conversations", "read", "C0EVENTS1", "--workspace=T0EXAMPLE", "--oldest=1795015800",
                                   "--exclude-replies", "--limit=200", "--json"]])
         self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
+
+        # The next day's file doesn't repeat it, though its event is still ahead.
+        self.refresh("2026-12-19T13:00:00Z")
+        self.assertNotIn("Code and coffee", self.digest("2026-12-19"))
+
+        # Posted late on the 19th and first read on the 20th, it is in the 20th's file through that day's last run.
+        self.fixtures["channels"]["C0EVENTS1"]["messages"].append({"ts": "1797741900.000400", "user": "U0SAM0001", "text": "Dojo night, Jan 7"})
+        for now in ("2026-12-20T05:05:00Z", "2026-12-21T04:50:00Z"):
+            self.refresh(now)
+            self.assertIn("Dojo night", self.section("Slack event channel posts", "2026-12-20"))
 
         # Older than thirty days, a post leaves the evidence.
         self.refresh("2027-01-11T15:30:00Z")
@@ -577,73 +580,6 @@ class DailyEvidenceTests(Harness):
         self.refresh("2027-01-11T16:00:00Z")
         self.assertEqual(self.ledger()["sources"][SLACK]["state"], "incomplete")
         self.assertIn("#meetups had more than 200 posts in 30 days; only the newest were read", self.section("Gaps", "2027-01-11"))
-
-    def event_posts(self, *posts):
-        """The posts in one event channel, each (day of December posted, text)."""
-        self.settings(slack_event_channels={"T0EXAMPLE": {"url": "https://example.slack.com", "channels": {"C0EVENTS1": "meetups"}}})
-        stamp = lambda day: f"{1796140800 + (day - 1) * 86400}.000100"  # noon Eastern, Dec 1, and on
-        self.fixtures["channels"] = {"C0EVENTS1": {"messages": [{"ts": stamp(day), "user": "U0SAM0001", "text": text} for day, text in posts]}}
-
-    def test_only_events_still_ahead_are_listed_however_long_ago_they_were_posted(self):
-        self.event_posts(
-            (1, "Mark your calendars for February 6th, 2027: Demo Day"),
-            (2, "Hackathon right before the conference May 17 &amp; 18 in Boston"),
-            (5, "Pitch night on Friday, Dec 11, 6:30–9:00 PM"),
-            (6, "Doors 6:30 December 17"),  # not the 30th
-            (9, "Tonight 5 PM – 8 PM, the happy hour"),
-            (10, "A guide to planning your conference week"),
-            (16, "New year social, Jan 7"),
-            (17, "Dojo is tomorrow!"),
-            (18, "Anyone going to anything fun? Open 24/7"),
-        )
-        self.refresh("2026-12-18T17:30:00Z")
-        upcoming = self.section("Upcoming events posted in Slack").strip().splitlines()
-        self.assertEqual([line.split(":")[0] for line in upcoming],
-                         ["- Fri Dec 18, 2026", "- Thu Jan 7, 2027", "- Sat Feb 6, 2027", "- Mon May 17, 2027"])
-        undated = self.section("Event channel posts with no date found")
-        self.assertIn("anything fun", undated)
-        self.assertNotIn("A guide to planning", self.digest())
-        self.refresh("2026-12-19T17:30:00Z")
-        self.assertNotIn("anything fun", self.digest("2026-12-19"))
-        self.assertNotIn("Dojo is tomorrow", self.digest("2026-12-19"))
-        # Past thirty days, an event still ahead stays; it leaves when its day is over.
-        self.refresh("2027-02-06T17:30:00Z")
-        self.assertIn("Demo Day", self.section("Upcoming events posted in Slack", "2027-02-06"))
-        self.refresh("2027-02-07T17:30:00Z")
-        self.assertIsNone(self.item("slack-post:C0EVENTS1:1796140800.000100"))
-
-    def test_a_posts_own_date_outranks_its_link_previews_and_a_preview_outranks_a_passing_today(self):
-        self.event_posts((2, "The party is tonight, December 2 @ 6pm"), (3, "RSVP today! <https://example.com/fair>"))
-        party, fair = self.fixtures["channels"]["C0EVENTS1"]["messages"]
-        party["attachments"] = [{"title": "Party", "text": "Donate through December 31."}]
-        fair["attachments"] = [{"title": "Fair", "text": "January 20, 2027"}]
-        self.refresh("2026-12-18T15:30:00Z")
-        self.assertEqual([self.item(f"slack-post:C0EVENTS1:{post['ts']}")["facts"]["dates"] for post in (party, fair)], [["2026-12-02"], ["2027-01-20"]])
-
-    def test_an_event_its_post_gives_no_date_for_is_dated_by_its_page_read_once(self):
-        event = lambda start, end: f'<script>{{"@type":"Event","startDate":"{start}","endDate": "{end}"}}</script>'
-        self.event_posts(
-            (14, "Next hut is live <https://luma.com/hut-7|luma.com/hut-7>"),
-            (15, "All our events <https://luma.com/all-of-them>"),
-            (16, "A write-up <https://example.com/post>"),
-        )
-        self.fixtures["pages"] = {
-            "https://luma.com/hut-7": event("2026-12-29T23:00:00.000-05:00", "2026-12-30T01:00:00.000-05:00"),
-            "https://luma.com/all-of-them": event("2026-12-28", "2026-12-28") + event("2026-12-30", "2026-12-30"),
-        }
-        fetched = lambda: [call[-1] for call in self.calls() if call[0] == "curl"]
-        self.refresh("2026-12-18T15:30:00Z")
-        self.assertIn("- Tue Dec 29, 2026: **Post by U0SAM0001", self.section("Upcoming events posted in Slack"))
-        self.assertNotIn("All our events", self.digest())  # a page of several events dates none
-        self.assertEqual(sorted(fetched()), ["https://luma.com/all-of-them", "https://luma.com/hut-7"])
-        self.assertIn("unchanged", self.refresh("2026-12-18T16:00:00Z").stdout)
-        self.assertEqual(len(fetched()), 2)
-        # A page that gave no date is read again a day later, and one that can't be read is no gap.
-        del self.fixtures["pages"]["https://luma.com/all-of-them"]
-        self.refresh("2026-12-19T16:00:00Z")
-        self.assertEqual(fetched()[2:], ["https://luma.com/all-of-them"])
-        self.assertEqual(self.ledger()["sources"][SLACK]["state"], "ok")
-        self.assertIn("Next hut is live", self.section("Upcoming events posted in Slack", "2026-12-19"))
 
     # --- what Eli wrote, the channels he watches, and the stories his work names ----
 

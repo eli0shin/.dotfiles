@@ -3,8 +3,7 @@
 all day, outside any conversation (COLLECTORS.md).
 
 Trusted code only, no model. It reads the daily-update skill's sources with
-fixed read-only commands (gh, slackcli, apple, and curl for the page of an event a
-Slack post links) and the Workbench's own action
+fixed read-only commands (gh, slackcli, apple) and the Workbench's own action
 items (and WhatsApp, when its setting turns it on), reconciles them with what it recorded before, and writes, all under
 daily-evidence/:
 
@@ -21,14 +20,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import html
 import json
 import math
 import os
 import re
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -48,9 +46,7 @@ MAX_THREADS = 40  # Slack threads read per run
 RECHECK_RESERVE = 10  # of those, kept for re-reading open mentions
 MAX_CHATS = 40  # WhatsApp chats read per run
 WHATSAPP_READ = "50"  # of each chat's newest messages; the last message alone decides replied or open
-EVENT_POST_DAYS = 30  # event channels are read this far back every run, and a post stays this long, or until its event if later
-MAX_EVENT_PAGES = 30  # event pages read per run
-EVENT_PAGE_AGAIN = timedelta(days=1)  # a page that gave no date is read again this much later
+EVENT_POST_DAYS = 30  # event channels are read this far back every run, and a post stays in the ledger this long
 EVENT_POST_READ = "200"  # top-level posts per event channel per run
 MESSAGE_DAYS = 7  # a Slack message of a conversation Eli is in stays this long
 MAX_THREAD_READS = 20  # threads Eli wrote in, outside DMs and watched channels, read per run
@@ -75,18 +71,6 @@ JIRA_KEY = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b")
 JIRA_SITE = re.compile(r"^[\w-]+(\.[\w-]+)+$")
 JIRA_MISSING = re.compile(r"does not exist or you do not have permission", re.IGNORECASE)  # acli, of a story it can't show
 ACCEPTANCE = re.compile(r"^(acceptance|done when)\b", re.IGNORECASE)
-# A link to one event, as Slack writes links: <url> or <url|label>.
-EVENT_LINK = re.compile(r"<(https://(?:(?:www\.)?(?:luma\.com|lu\.ma)/[\w-]+|(?:www\.)?meetup\.com/[\w-]+/events/\d+|meetu\.ps/e/[\w/-]+"
-                        r"|(?:www\.)?eventbrite\.com/e/[\w-]+|[\w-]+\.eventbrite\.com)/?(?:\?[^\s<>|]*)?)(?=[|>])")
-EVENT_PAGE_DATE = re.compile(r'"(startDate|endDate)"\s*:\s*"([^"]+)"')  # schema.org Event data
-MONTH = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?"
-MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-YEAR = r"(?:,?\s+(20\d\d)\b)?"
-MONTH_DAY = re.compile(rf"\b{MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:\s*(?:&|-|–|—|and|to|through)\s*(\d{{1,2}})(?:st|nd|rd|th)?\b(?!:|\s*[ap]\.?m))?{YEAR}", re.IGNORECASE)
-DAY_MONTH = re.compile(rf"(?<![:\d])\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH}{YEAR}", re.IGNORECASE)
-NUMERIC_DATE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?:/(?:20)?(\d\d))?(?![\d/])")
-ISO_DATE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b")
-WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 SLACK_JOINED = re.compile(r"^<@[A-Z0-9]+> has (joined|left) the channel$")
 WHATSAPP_JID = re.compile(r"^[\w.+-]+@[\w.]+$")
 # slackcli search prints no JSON when nothing matches, only this line among its progress on stderr.
@@ -225,7 +209,6 @@ class Run:
         self.actions_read = False  # whether waiting_prs is whole, so blockers can be judged
         self.pr_views: dict[str, dict] = {}
         self.contains: dict[tuple, bool] = {}
-        self.event_pages = 0  # event pages read this run
         self.deploy_reads: dict[str, str] = {}  # repo -> this run's end, once its newest deployments were read
         self.deploy_backlogs: dict[str, dict | None] = {}  # repo -> its unread older range, or None once read
 
@@ -947,86 +930,10 @@ def read_conversations(run: Run, workspace: dict, me: str, since: datetime) -> l
     return notes
 
 
-def calendar_dates(text: str, posted: date) -> set[date]:
-    """The calendar dates a text names. One without a year is the nearest to the day it was posted."""
-    text = html.unescape(re.sub(r"<[^>]*>|https?://\S+", " ", text))
-    found = set()
-
-    def add(year, month: int, day) -> None:
-        try:
-            moment = date(int(year or posted.year), month, int(day))
-            if not year and moment < posted - timedelta(days=60):
-                moment = date(posted.year + 1, month, int(day))
-            elif not year and moment > posted + timedelta(days=300):
-                moment = date(posted.year - 1, month, int(day))
-        except ValueError:
-            return  # 24/7, or Feb 30
-        if moment <= posted + timedelta(days=400):
-            found.add(moment)
-
-    month_of = lambda name: MONTHS.index(name[:3].lower()) + 1
-    for month, day, last, year in MONTH_DAY.findall(text):
-        add(year, month_of(month), day)
-        if last and int(last) > int(day):
-            add(year, month_of(month), last)
-    for day, month, year in DAY_MONTH.findall(text):
-        add(year, month_of(month), day)
-    for month, day, year in NUMERIC_DATE.findall(text):
-        add(f"20{year}" if year else None, int(month), day)
-    for year, month, day in ISO_DATE.findall(text):
-        add(year, int(month), day)
-    return found
-
-
-def relative_dates(text: str, posted: date) -> set[date]:
-    """The days a text means by "tonight", "tomorrow" or a weekday, counted from the day it was posted."""
-    words, found = re.sub(r"<[^>]*>|https?://\S+", " ", text).lower(), set()
-    if re.search(r"\b(today|tonight|this (morning|afternoon|evening))\b", words):
-        found.add(posted)
-    if re.search(r"\btomorrow\b", words):
-        found.add(posted + timedelta(days=1))
-    for number, name in enumerate(WEEKDAYS):
-        said = re.search(rf"\b(next\s+)?{name}\b", words)
-        if said:
-            found.add(posted + timedelta(days=(number - posted.weekday()) % 7 + (7 if said.group(1) else 0)))
-    return found
-
-
-def page_dates(url: str) -> set[date]:
-    """The first and last day of the one event a page describes. A page that lists several gives none."""
-    page = command(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--max-time", "15",
-                    "--max-filesize", "5000000", "--url", url], text=True)
-    named: dict[str, set] = {"startDate": set(), "endDate": set()}
-    for field, value in EVENT_PAGE_DATE.findall(page):
-        if parse(value):
-            # A date alone is that day; a time is the day it falls on here.
-            named[field].add(date.fromisoformat(value) if len(value) == 10 else parse(value).astimezone(EASTERN).date())
-    return set() if len(named["startDate"]) != 1 or len(named["endDate"]) > 1 else named["startDate"] | named["endDate"]
-
-
-def event_page(run: Run, facts: dict, body: str) -> dict:
-    """The dates on the event pages a post links, as facts to keep: a page is read once, and again a day
-    later while it has given none."""
-    links = list(dict.fromkeys(html.unescape(link) for link in EVENT_LINK.findall(body)))[:3]
-    tried = parse(facts.get("page_read"))
-    if not links or facts.get("page_dates") or (tried and run.now - tried < EVENT_PAGE_AGAIN) or run.event_pages + len(links) > MAX_EVENT_PAGES:
-        return {}
-    found = set()
-    for link in links:
-        run.event_pages += 1
-        try:
-            found |= page_dates(link)
-        except SourceError:
-            pass  # the post's own text still says what it says
-    return {"page_read": iso(run.now), "page_dates": sorted(day.isoformat() for day in found)}
-
-
 def read_event_posts(run: Run, workspace: dict) -> list[str]:
     """Every top-level post of the last EVENT_POST_DAYS in the workspace's event channels (the
-    `slack_event_channels` setting), each an observation until it is that old or its event is over,
-    whichever is later. Its `dates` are the days its text and the event pages it links name; a link's
-    preview, which can name a deadline too, is read only without those, and "tonight" or a weekday last.
-    Returns notes on what wasn't read."""
+    `slack_event_channels` setting), each an observation until it is that old. Whether its event is
+    still ahead is in its text, for the reader to judge. Returns notes on what wasn't read."""
     config = run.event_channels.get(workspace["id"])
     if not config:
         return []
@@ -1049,25 +956,13 @@ def read_event_posts(run: Run, workspace: dict) -> list[str]:
             if not text:
                 continue
             posted = parse(ts)
-            key = f"slack-post:{channel}:{ts}"
-            before = (run.previous.get(key) or {}).get("facts") or {}
-            page = event_page(run, before, body)
-            day, preview = posted.astimezone(EASTERN).date(), " ".join(unfurls)
-            on_pages = {date.fromisoformat(d) for d in page.get("page_dates") or before.get("page_dates") or []}
-            dates = [d.isoformat() for d in sorted(calendar_dates(body, day) | on_pages or calendar_dates(preview, day)
-                                                   or relative_dates(f"{body} {preview}", day))]
-            expires = posted + timedelta(days=EVENT_POST_DAYS)
-            if dates:  # through the end of its last day
-                last = datetime.fromisoformat(max(dates)).replace(tzinfo=EASTERN) + timedelta(days=1)
-                expires = max(expires, last)
             author = names.get(message.get("user")) or message.get("username") or message.get("user") or "a bot"
             run.updates.append({
-                "key": key, "kind": "event-post", "state": "observed",
+                "key": f"slack-post:{channel}:{ts}", "kind": "event-post", "state": "observed",
                 "title": f"Post by {author} in #{name} ({workspace['name']})",
                 "url": f"{config['url']}/archives/{channel}/p{ts.replace('.', '')}" if config["url"] else None,
-                "activity": iso(posted), "expires": iso(expires),
-                "facts": {"workspace": workspace["id"], "channel": channel, "ts": ts, "posted_at": iso(posted), "from": author, "text": text,
-                          "dates": dates, **page},
+                "activity": iso(posted), "expires": iso(posted + timedelta(days=EVENT_POST_DAYS)),
+                "facts": {"workspace": workspace["id"], "channel": channel, "ts": ts, "posted_at": iso(posted), "from": author, "text": text},
             })
     return notes
 
@@ -1658,15 +1553,10 @@ def render(run: Run, unread: list[str], covers_from: str, follow_unread: list[st
     ])
     notices = sorted((i for i in items if i.get("kind") == "mail-notice" and arrived(i)), key=lambda i: i.get("activity") or "", reverse=True)
     section("Mail from automated senders", [f"- {line_for(i)}, {eastern(parse(i.get('activity')))}" for i in notices])
-    # However long ago it was posted, a post is current until its event is over. One that names no day is
-    # listed only the day it arrives, and never from a new channel's backlog.
-    ahead = lambda i: next((day for day in i["facts"].get("dates") or [] if day >= today.isoformat()), None)
-    on_day = lambda day: f"{date.fromisoformat(day):%a %b} {int(day[-2:])}, {day[:4]}"
-    posts = [i for i in items if i.get("kind") == "event-post"]
-    line_of_post = lambda i: f"{line_for(i)}, posted {eastern(parse(i.get('activity')))}: \"{i['facts']['text']}\""
-    section("Upcoming events posted in Slack", [f"- {on_day(ahead(i))}: {line_of_post(i)}" for i in sorted(filter(ahead, posts), key=lambda i: (ahead(i), i.get("activity") or ""))])
-    section("Event channel posts with no date found", [
-        f"- {line_of_post(i)}" for i in sorted(posts, key=lambda i: i.get("activity") or "") if not i["facts"].get("dates") and arrived(i) and parse(i["activity"]) > run.now - timedelta(days=1)
+    # A post is listed the day it is first seen; of a new channel's backlog, only its last week, as with messages.
+    posts = [i for i in items if i.get("kind") == "event-post" and arrived(i) and parse(i["first_seen"]) - parse(i["activity"]) < FIRST_WINDOW]
+    section("Slack event channel posts", [
+        f"- {line_for(i)}, {eastern(parse(i.get('activity')))}: \"{i['facts']['text']}\"" for i in sorted(posts, key=lambda i: i["activity"])
     ])
     new_today = lambda kind: sorted((i for i in items if i.get("kind") == kind and arrived(i)), key=lambda i: i.get("activity") or "")
     chats: dict[tuple, list[dict]] = {}
