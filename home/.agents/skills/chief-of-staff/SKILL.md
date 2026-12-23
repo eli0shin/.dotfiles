@@ -58,7 +58,17 @@ Every assignment is yours until it is **done**, and done is the user's request m
 - **An errand** is done when its result is back, checked against what the user asked, and told to the user.
 - **An effort** is done when its work has landed the way its owner lands work: merged, deployed where that matters, its map closed. A local diff, a passing test or an open PR is a stage on the way, and the owner carries on from it.
 
-When a result or an `<assignment-notice>` arrives, act on it in that turn. Record what is done with `resolve_assignment`, then tidy: end the finished session (`hc kill <terminal>`), unlink it, and unlink sessions that no longer run. A session with work still to land keeps running; `resume_assignment` restarts one that stopped. `list_assignments` shows what is open, and a delivered message resolves nothing.
+When a result or an `<assignment-notice>` arrives, act on it in that turn.
+
+**An errand that reports it is finished is closed in the turn its report arrives, before you write to the user:**
+
+1. Check the result against what the user asked.
+2. Record it with `resolve_assignment`.
+3. End its session (`hc kill <terminal>`) and every terminal it started (`hc ls` shows them by `parent`): servers, watchers, test runs.
+4. Unlink it.
+5. Tell the user the result. The turn is not done while `hc ls` still shows the session or anything it started.
+
+Never keep a finished errand open for a follow-up you thought of, or for the user to confirm a result you have checked; a later problem is a new errand. An errand stays open only when what the user asked for hasn't landed yet, or the user is still talking with it. An orchestrator closes the same way once its effort is done, unless the user wants it kept. `resume_assignment` restarts a session that stopped with work still to land. `list_assignments` shows what is open, and a delivered message resolves nothing.
 
 Reload a session by typing `/reload` and Enter into its terminal, never with a message. A new model needs the session quit and continued.
 
