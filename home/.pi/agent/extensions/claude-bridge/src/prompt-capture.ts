@@ -17,8 +17,6 @@ export type PromptCaptureInput = {
 	 *  section name. pi renders each one as `<name>\ncontent\n</name>` after the built-in
 	 *  sections; the projection does the same. */
 	sections?: Record<string, string>;
-	/** Each registered tool's prompt guidelines, from its definition; see src/tool-guidance.ts. */
-	toolGuidelines?: Record<string, string[]>;
 };
 
 export type PromptCapture = PromptCaptureInput & {
@@ -46,7 +44,6 @@ export class PromptCaptures {
 			// Copied, not referenced: the caller's systemPromptOptions is a live object that
 			// later before_agent_start handlers mutate.
 			sections: { ...input.sections },
-			toolGuidelines: { ...input.toolGuidelines },
 			source,
 		});
 	}
@@ -88,7 +85,7 @@ export function sharedPromptCaptures(): PromptCaptures {
 
 export function projectPromptCapture(
 	capture: PromptCapture,
-	options: { skillReadTool: SkillReadTool; toolGuidance?: string },
+	options: { skillReadTool: SkillReadTool },
 ): string | undefined {
 	const parts: PromptPart[] = [];
 	const context = formatProjectContext(capture.contextFiles);
@@ -103,7 +100,6 @@ export function projectPromptCapture(
 		if (!content) continue;
 		parts.push({ label: `the ${name} section`, text: `<${name}>\n${content}\n</${name}>` });
 	}
-	if (options.toolGuidance) parts.push({ label: "the tool guidance", text: options.toolGuidance });
 	assertSendablePrompt(parts, capture);
 	return parts.length > 0 ? parts.map((part) => part.text).join("\n\n") : undefined;
 }
