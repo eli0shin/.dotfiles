@@ -8,6 +8,7 @@
 // creates no worktree, no orchestration role and no PR Watch membership.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
 
 export type LaunchMachine = { id: string; name: string | null; local: boolean };
 
@@ -16,9 +17,8 @@ export type LaunchSpec = {
   machine: LaunchMachine;
   // Where the session runs; the machine's home when left out.
   cwd?: string;
-  // Pi's session name, which Horde shows as the tab's name.
-  name: string;
-  // The space's name: an existing space with it gets the new tab.
+  // The space's name: an existing space with it gets the new tab. Pi gets
+  // no session name, so auto-session-name names it and the tab.
   space: string;
   // Pi's first input, such as "/orchestrate"; none starts it idle.
   command?: string;
@@ -57,20 +57,13 @@ export const ROLE_VARIABLES = [
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$/;
 const SAFE_COMMAND = /^\/[a-z][a-z0-9:-]*$/;
 
-// A single-quoted word that fish and POSIX shells read the same way: both
-// take everything literally between single quotes except, in fish, a
-// backslash before a quote or backslash, so neither is kept.
-function quoted(text: string): string {
-  return `'${text.replace(/['\\\n\r]/g, " ").trim()}'`;
-}
-
 // The line the login shell runs: Pi without any orchestration role, then the
 // shell again, so the terminal stays open after Pi exits, as Horde does.
-export function launchLine(spec: Pick<LaunchSpec, "sessionId" | "name" | "command">): string {
+export function launchLine(spec: Pick<LaunchSpec, "sessionId" | "command">): string {
   if (!SAFE_ID.test(spec.sessionId)) throw new Error(`${spec.sessionId} is not a session ID Pi accepts`);
   if (spec.command !== undefined && !SAFE_COMMAND.test(spec.command)) throw new Error(`${spec.command} is not a command this launcher runs`);
   const unset = ROLE_VARIABLES.map((name) => `-u ${name}`).join(" ");
-  const pi = ["pi", "--session-id", spec.sessionId, "--name", quoted(spec.name), ...(spec.command ? [spec.command] : [])].join(" ");
+  const pi = ["pi", "--session-id", spec.sessionId, ...(spec.command ? [spec.command] : [])].join(" ");
   return `env ${unset} ${pi}; exec $SHELL -li`;
 }
 
@@ -83,7 +76,17 @@ export function launchArgv(spec: LaunchSpec, shell = process.env.SHELL || "/bin/
     : ["sh", "-c", 'exec "${SHELL:-/bin/sh}" -lic "$1"', "sh", line];
 }
 
-type Layout = { value?: { spaces?: Array<{ id?: string; name?: string }> } };
+type Space = { id?: string; name?: string; folder?: string };
+type Layout = { value?: { spaces?: Array<Space> } };
+
+// The space a launch joins: one with the name it asks for. An unnamed space
+// counts by its folder's name, so a folder's own space is joined too. Of
+// several, the one for the session's folder, else the first.
+export function joinedSpace(spaces: Space[], spec: Pick<LaunchSpec, "space" | "cwd">): string | undefined {
+  const shown = (space: Space) => space.name || (space.folder ? basename(space.folder) : "");
+  const matching = spaces.filter((space) => space.id && shown(space) === spec.space);
+  return (matching.find((space) => spec.cwd && space.folder === spec.cwd) ?? matching[0])?.id;
+}
 
 export function hcLauncher(options: { run?: Run; hc?: string; hcLayout?: string } = {}): Launcher {
   const run = options.run ?? defaultRun;
@@ -93,8 +96,7 @@ export function hcLauncher(options: { run?: Run; hc?: string; hcLayout?: string 
     const on = spec.machine.local ? [] : ["--on", spec.machine.name ?? spec.machine.id];
     if (!spec.machine.local && !spec.machine.name) throw new Error(`hc has no name for machine ${spec.machine.id}`);
     const layout = JSON.parse(await run(hcLayout, [...on, "get"])) as Layout;
-    const spaces = (layout.value?.spaces ?? []).filter((space) => space.name === spec.space && space.id);
-    const existing = spaces.length === 1 ? spaces[0]!.id! : undefined;
+    const existing = joinedSpace(layout.value?.spaces ?? [], spec);
     const spaceId = existing ?? `sp${randomBytes(16).toString("hex")}`;
     const tabId = `tb${randomBytes(16).toString("hex")}`;
     const labels = { "herdr.space": spaceId, "herdr.tab": tabId, ...(spec.labels ?? {}) };

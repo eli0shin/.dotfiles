@@ -272,6 +272,33 @@ test("failures stay nonfatal and can retry; background runs are not named", asyn
   }
 });
 
+test("a session the Chief of Staff starts is named from its first Chief mail, and later mail never renames it", async () => {
+  const h = harness(); await h.start();
+  async function chiefMail(content: string) {
+    const message = { role: "custom" as const, customType: "chief-mail", content, display: true, timestamp: Date.now() };
+    await h.emit("message_end", { message });
+    h.manager.appendCustomMessageEntry("chief-mail", content, true);
+    await tick();
+  }
+  await chiefMail("<chief-of-staff-message>\nAssignment a7: Book the venue\n</chief-of-staff-message>");
+  assert.equal(h.pi.getSessionName(), "Fix Login Redirects");
+  assert.equal(h.calls.length, 1);
+  const request: string = h.calls[0].context.messages[0].content[0].text;
+  assert.match(request, /CHIEF OF STAFF:\n<chief-of-staff-message>\nAssignment a7: Book the venue/);
+  assert.match(h.calls[0].context.systemPrompt, /CHIEF OF STAFF message hands it its work/);
+  h.answer("Booked.");
+  await chiefMail("<chief-of-staff-message>\nA follow-up\n</chief-of-staff-message>");
+  await h.user("Thanks, now pick a caterer");
+  assert.equal(h.calls.length, 1, "later mail and prompts keep the first name");
+
+  // In a session the user started, the Chief's mail is harness input.
+  const own = harness(); await own.start();
+  await own.user("Fix login redirects");
+  own.manager.appendCustomMessageEntry("chief-mail", "<chief-of-staff-message>\nunrelated mail\n</chief-of-staff-message>", true);
+  assert.doesNotMatch(namingContext(own.manager.getBranch(), true).conversation, /unrelated mail/);
+  await h.emit("session_shutdown"); await own.emit("session_shutdown");
+});
+
 test("context excludes system, tool outputs, thinking and harness notifications and keeps messages whole", () => {
   const h = harness();
   h.manager.appendMessage({ role: "user", content: "😀".repeat(10000), timestamp: 1 });

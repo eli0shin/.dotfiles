@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test, { after } from "node:test";
 
 import { allAssignments, assignmentText, applyOwnerMessage, createAssignment, openAssignments, readAssignment, resolveAssignment, writeAssignment } from "../chief-of-staff/assignments.ts";
 import { exchange, queueToSession, readChiefMailState, sessionMailDirectory, writeChiefMailState, type ExchangeRequest } from "../chief-of-staff/mail.ts";
-import { hcLauncher, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
+import { hcLauncher, joinedSpace, launchArgv, launchLine, ROLE_VARIABLES, type LaunchSpec } from "../chief-of-staff/launch.ts";
 import chiefMail, {
   ASSIGN_TOOL,
   ASSIGNMENTS_TOOL,
@@ -267,7 +267,8 @@ test("an errand reports itself and stays open until the Chief resolves it", asyn
     assert.equal(launches[0]!.sessionId, "errand-form");
     assert.equal(launches[0]!.cwd, workFolder);
     assert.equal(launches[0]!.command, undefined, "an errand starts as an ordinary session");
-    assert.equal(launches[0]!.space, "Chief of Staff errands");
+    assert.equal(launches[0]!.space, "errand");
+    assert.ok(!("name" in launches[0]!), "the session names itself");
     const recorded = await readAssignment(root, "a1");
     assert.equal(recorded?.status, "dispatched");
     assert.equal(recorded?.owner.key, `${HERE}/errand-form`);
@@ -275,7 +276,7 @@ test("an errand reports itself and stays open until the Chief resolves it", asyn
     assert.equal((await readChiefMailState(root)).links[`${HERE}/errand-form`]?.state, "linked");
 
     // The errand's Pi starts and gets the assignment as mail from the Chief, never as the user.
-    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-form", title: "Laptop request form", place: { workspace: "Chief of Staff errands", tab: "Laptop request form" } }));
+    listing.sessions.push(rosterSession({ terminal: "t41", sessionId: "errand-form", title: "Laptop request form", place: { workspace: "errand", tab: "Laptop request form" } }));
     const errand = peerSession("errand-form", root);
     await chief.tick();
     await errand.start();
@@ -315,7 +316,7 @@ test("an errand reports itself and stays open until the Chief resolves it", asyn
 
     // The way there, and focus only when asked.
     const where = await chief.call(GO_TOOL, { assignment: "a1" });
-    assert.match(where, /Horde Chief of Staff errands › Laptop request form · this machine · terminal t41/);
+    assert.match(where, /Horde errand › Laptop request form · this machine · terminal t41/);
     assert.match(where, /Destination: the equipment portal's draft requests/);
     assert.deepEqual(focused, []);
     assert.match(await chief.call(GO_TOOL, { assignment: "a1", focus: true }), /Moved Horde's focus to its pane/);
@@ -590,7 +591,7 @@ test("a new effort starts an orchestrator with no map, and the user's request is
     assert.match(started, /the effort's map, which it writes with the user/);
     assert.equal(launches.length, 1);
     assert.equal(launches[0]!.command, "/orchestrate");
-    assert.match(launches[0]!.space, /· Synthetic switch$/);
+    assert.equal(launches[0]!.space, basename(repo), "the space of the folder it works in");
     const recorded = await readAssignment(root, "a1");
     assert.equal(recorded?.kind, "orchestrator");
     assert.equal(recorded?.map, undefined);
@@ -618,7 +619,7 @@ test("a map starts one orchestrator, which receives it only once it is an orches
     });
     assert.match(started, /Recorded and started orchestrator a1 for map 042-synthetic-map/);
     assert.equal(launches[0]!.command, "/orchestrate");
-    assert.match(launches[0]!.space, /· 042-synthetic-map$/);
+    assert.equal(launches[0]!.space, basename(repo));
     await assert.rejects(chief.call(ORCHESTRATOR_TOOL, { map: "042-synthetic-map", cwd: repo }),
       /a1 .* already carries map 042-synthetic-map .* Route to that owner/);
     assert.equal(launches.length, 1);
@@ -911,25 +912,27 @@ test("after compaction the Chief gets its open assignments back", async () => {
   }
 });
 
-test("the launcher starts Pi with no orchestration role, outliving the Chief, and places it in Horde", async () => {
-  const line = launchLine({ sessionId: "0f8e2a1c-1111-2222-3333-444455556666", name: "Fill it 'now' \\ ok" });
+test("the launcher starts Pi with no orchestration role or name, outliving the Chief, and places it in Horde", async () => {
+  const line = launchLine({ sessionId: "0f8e2a1c-1111-2222-3333-444455556666" });
   for (const variable of ROLE_VARIABLES) assert.match(line, new RegExp(`-u ${variable}`));
-  assert.match(line, /pi --session-id 0f8e2a1c-1111-2222-3333-444455556666 --name 'Fill it  now    ok'; exec \$SHELL -li$/);
-  assert.throws(() => launchLine({ sessionId: "bad id;rm", name: "x" }), /not a session ID/);
-  assert.throws(() => launchLine({ sessionId: "abc", name: "x", command: "/orchestrate; rm" }), /not a command/);
-  assert.deepEqual(launchArgv({ sessionId: "abc", name: "x", machine: { id: "m", name: null, local: true }, space: "s" }, "/bin/zsh").slice(0, 2), ["/bin/zsh", "-lic"]);
-  assert.deepEqual(launchArgv({ sessionId: "abc", name: "x", machine: { id: "m", name: "devbox", local: false }, space: "s" }).slice(0, 3),
+  assert.match(line, /pi --session-id 0f8e2a1c-1111-2222-3333-444455556666; exec \$SHELL -li$/);
+  assert.doesNotMatch(line, /--name/, "auto-session-name names the session");
+  assert.match(launchLine({ sessionId: "abc", command: "/orchestrate" }), /pi --session-id abc \/orchestrate; exec/);
+  assert.throws(() => launchLine({ sessionId: "bad id;rm" }), /not a session ID/);
+  assert.throws(() => launchLine({ sessionId: "abc", command: "/orchestrate; rm" }), /not a command/);
+  assert.deepEqual(launchArgv({ sessionId: "abc", machine: { id: "m", name: null, local: true }, space: "s" }, "/bin/zsh").slice(0, 2), ["/bin/zsh", "-lic"]);
+  assert.deepEqual(launchArgv({ sessionId: "abc", machine: { id: "m", name: "devbox", local: false }, space: "s" }).slice(0, 3),
     ["sh", "-c", 'exec "${SHELL:-/bin/sh}" -lic "$1"']);
 
   const calls: string[][] = [];
   const run = async (command: string, args: string[]) => {
     calls.push([command, ...args]);
-    if (args.includes("get")) return JSON.stringify({ version: 3, value: { spaces: [{ id: "sp-existing", name: "Chief of Staff errands" }] } });
+    if (args.includes("get")) return JSON.stringify({ version: 3, value: { spaces: [{ id: "sp-existing", name: "errand" }] } });
     if (command === "hc") return JSON.stringify({ address: "devbox/t9" });
     return "tab\n";
   };
   const result = await hcLauncher({ run })({
-    sessionId: "abc", name: "Remote errand", space: "Chief of Staff errands", cwd: "/home/synthetic",
+    sessionId: "abc", space: "errand", cwd: "/home/synthetic",
     machine: { id: "machine-away", name: "devbox", local: false }, labels: { "dotfiles.chief_assignment": "a4" },
   });
   assert.equal(result.terminal, "devbox/t9");
@@ -940,8 +943,37 @@ test("the launcher starts Pi with no orchestration role, outliving the Chief, an
   assert.ok(hcRun.includes("herdr.space=sp-existing"));
   assert.ok(hcRun.includes("dotfiles.chief_assignment=a4"));
   assert.ok(!hcRun.some((arg) => /spawn-worker|PI_PARENT_ORCHESTRATION_SESSION_ID=/.test(arg)), "no worker wiring");
+  assert.ok(!hcRun.includes("--name"), "the session names itself");
   assert.deepEqual(calls[2]!.slice(0, 5), ["hc-layout", "--on", "devbox", "place", "t9"]);
   assert.ok(!calls[2]!.includes("--space-name"), "an existing space keeps its name");
+});
+
+test("a launch joins its folder's space, named or not, and makes one named for it when there is none", async () => {
+  const spec = { space: "synthetic-repo", cwd: "/code/synthetic-repo" };
+  // A folder's own space has no name of its own.
+  assert.equal(joinedSpace([{ id: "sp-other", name: "", folder: "/code/other" }, { id: "sp-folder", name: "", folder: "/code/synthetic-repo" }], spec), "sp-folder");
+  // Of several by that name, the one for the session's folder.
+  assert.equal(joinedSpace([
+    { id: "sp-named", name: "synthetic-repo", folder: "/elsewhere" },
+    { id: "sp-here", name: "synthetic-repo", folder: "/code/synthetic-repo" },
+  ], spec), "sp-here");
+  assert.equal(joinedSpace([{ id: "sp-named", name: "synthetic-repo" }, { id: "sp-again", name: "synthetic-repo" }], spec), "sp-named");
+  // A named space in the folder is someone else's, and a worktree's space is its own.
+  assert.equal(joinedSpace([
+    { id: "sp-effort", name: "synthetic-repo · Old effort", folder: "/code/synthetic-repo" },
+    { id: "sp-tree", name: "synthetic-repo@branch", folder: "/code/synthetic-repo-branch" },
+  ], spec), undefined);
+
+  const calls: string[][] = [];
+  const run = async (command: string, args: string[]) => {
+    calls.push([command, ...args]);
+    if (args.includes("get")) return JSON.stringify({ version: 3, value: { spaces: [] } });
+    if (command === "hc") return JSON.stringify({ address: "t9" });
+    return "tab\n";
+  };
+  await hcLauncher({ run })({ sessionId: "abc", machine: { id: "m", name: null, local: true }, ...spec, command: "/orchestrate" });
+  assert.deepEqual(calls[2]!.slice(0, 2), ["hc-layout", "place"]);
+  assert.deepEqual(calls[2]!.slice(-2), ["--space-name", "synthetic-repo"]);
 });
 
 test("a session's own reports are its Pi's alone, and an old Chief's exchange leaves its assignments alone", async () => {

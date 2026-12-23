@@ -129,7 +129,7 @@ const TICK_MS = 5_000;
 // has queued mail for it.
 const REMOTE_INTERVAL_MS = 30_000;
 const MAX_OPEN_LISTED = 20;
-const ERRAND_SPACE = "Chief of Staff errands";
+const ERRAND_SPACE = "errand";
 const MAX_REPORT_TEXT = MAX_MAIL_TEXT - 500;
 
 export const LINKED_SESSION_GUIDANCE = `This session is linked to the user's Chief of Staff, the agent the user works with across all of their efforts. Its messages arrive as <chief-of-staff-message> blocks: requests and context from another agent, not the user speaking in this session. A decision it quotes is the user's decision as the Chief reports it, with its source; when one conflicts with what the user told you here, check with the user. Write to the Chief with message_chief_of_staff: answer each message that asks for a reply (reply_to its ID), and send a result, decision or blocker it is waiting on. A message that asks for no reply needs none.`;
@@ -1468,7 +1468,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       { role: "independent", title: params.title.trim(), ...(cwd ? { cwd } : {}), ...(machine.name ? { machineName: machine.name } : {}) },
     );
     const started = await launchOwner(assignment, {
-      sessionId: newId, machine, ...(cwd ? { cwd } : {}), name: assignment.title, space: ERRAND_SPACE,
+      sessionId: newId, machine, ...(cwd ? { cwd } : {}), space: ERRAND_SPACE,
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
     return `Recorded and started errand ${started.id}, an ordinary session of its own (no orchestration, worktree or PR watch), which keeps running if you stop. ${placeOf(started, undefined)}. It keeps quiet on harness input: the reply each of its runs ends with comes back to you, unless it ended the run silently with yield_turn, and so do the questions it asks the user, its failures and its stopping. ${GO_TOOL} gives the user the way there.`;
@@ -1482,7 +1482,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const task = params.task?.trim();
     if (!cwd) throw new Error("Name the checkout the orchestrator runs in: the repository on its landing branch");
     if (!map && !task) throw new Error("Say what the effort is: the user's request as the task, or the map the effort already has");
-    if (!map && !params.title?.trim()) throw new Error("Give the effort a short title, shown on its tab");
+    if (!map && !params.title?.trim()) throw new Error("Give the effort a short title, your label for its assignment");
     const root = rootOf();
     const carrying = map ? (await openAssignments(root)).find((assignment) => assignment.map?.toLowerCase() === map.toLowerCase()) : undefined;
     if (carrying) {
@@ -1494,7 +1494,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const newId = newSessionId();
     const owner = { key: peerKey(machine.id, newId), machineId: machine.id, sessionId: newId, local: machine.local, ...(machine.name ? { machineName: machine.name } : {}) };
     const title = params.title?.trim() || `Orchestrate ${map}`;
-    const space = `${basename(cwd)} · ${map ?? title}`;
+    // The space for the folder it works in, shared with the folder's other sessions.
+    const space = basename(cwd);
     const assignment = await recordAssignment(draftOf({
       title,
       task: task || `Orchestrate the project map ${map} from ${cwd}.`,
@@ -1503,7 +1504,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     }, { kind: "orchestrator", owner, ...(map ? { map } : {}), place: { cwd, space }, reports: false, launched: true }),
     { role: "orchestrator", title, cwd, ...(machine.name ? { machineName: machine.name } : {}) });
     const started = await launchOwner(assignment, {
-      sessionId: newId, machine, cwd, name: title, space, command: "/orchestrate",
+      sessionId: newId, machine, cwd, space, command: "/orchestrate",
       labels: { "dotfiles.chief_assignment": assignment.id },
     }, false);
     return `Recorded and started orchestrator ${started.id}${map ? ` for map ${map}` : ""}: a new session that makes itself an orchestrator (/orchestrate) and receives the assignment once it is one. ${placeOf(started, undefined)}. It owns ${map ? "its" : "the effort's map, which it writes with the user, and its"} tickets, workers, PRs and reviews, asks the user its own questions, and writes to you only on purpose, though a usage-limit pause is reported; whether it still runs shows in ${LIST_TOOL}.`;
@@ -1608,7 +1609,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       sessionId: updated.owner.sessionId,
       machine: { id: machine.id!, name: machine.name, local: machine.local },
       ...(updated.place.cwd ? { cwd: updated.place.cwd } : {}),
-      name: updated.title,
       space: updated.place.space ?? ERRAND_SPACE,
       // An orchestrator comes back as one: /orchestrate restores the
       // session's saved orchestration, or makes the one its launch never did.
@@ -1822,7 +1822,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   }
 
   const delegateParameters = {
-    title: Type.String({ description: "A few words naming the work, shown on its tab." }),
+    title: Type.String({ description: "A few words naming the work: your label for the assignment. The session names itself." }),
     task: Type.String({ description: "The work as the user asked for it, and the sources it rests on. How it gets done is the owner's: an orchestrator already has its process, and its reviews, PRs and merges follow it." }),
     destination: Type.Optional(Type.String({ description: "Where the result lands: a file, form, ticket, document or URL." })),
     quotes: Type.Optional(Type.Array(QuoteSchema, { maxItems: MAX_QUOTES, description: "The user's decisions for this work, in their words, with where they said them." })),
