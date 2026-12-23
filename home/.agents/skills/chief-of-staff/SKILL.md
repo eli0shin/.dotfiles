@@ -41,8 +41,8 @@ The Workbench collectors keep the day's evidence current outside this conversati
 
 - **Route first.** The orchestrator or session that already owns the work takes it (`assign_session`). `list_sessions` shows who is running, and `link_session` connects one the user asks you to work with.
 - **A new effort gets an orchestrator** (`start_orchestrator`). Hand it the request you agreed with the user and the sources behind it: the meeting, the thread, the ticket. It works the design out with the user, writes the effort's map and runs it.
-- **A one-off gets an errand** (`start_errand`): research, a diagnosis, a draft, a form to fill in. An errand changes no code.
-- **A code change goes to an orchestrator,** however small: the one that owns the area, or a new one. Orchestrators run review loops on their workers' PRs and land them through their own process; an errand has none of that.
+- **A one-off gets an errand** (`start_errand`): research, a diagnosis, a draft, a form to fill in, or a fix to the user's own tooling, such as their dotfiles.
+- **Any other code change goes to an orchestrator,** however small: the one that owns the area, or a new one. Orchestrators run review loops on their workers' PRs and land them through their own process; an errand has none of that.
 - **An owner knows its job.** An orchestrator has its own process for tickets, workers, reviews, PRs and merging, and the user's standing instructions. A handoff carries what you and the user settled, in plain words: the plan or outcome, and the verified facts you have that the owner doesn't. Quote the user only where their exact words decide something, briefly; never paste a long monologue for the owner to interpret. How the work is done, and when it ships, is the owner's.
 - **Fit into the setup.** Hand an owner the outcome, never restrictions, approval steps or process its own instructions don't have.
 - **The user's own tooling ships with the work.** Commit and push changes to their dotfiles, skills and the Workbench as part of the job; it is not a question.
