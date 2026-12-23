@@ -9,6 +9,10 @@ return {
     -- Heading and code block icons already render inline; skip the gutter copies.
     sign = { enabled = false },
   },
+  config = function(_, opts)
+    require('render-markdown').setup(opts)
+    require('markdown-table-rows').setup()
+  end,
   keys = {
     { '<leader>m', group = '[M]arkdown' },
     { '<leader>mt', '<cmd>RenderMarkdown toggle<cr>', desc = '[T]oggle' },
