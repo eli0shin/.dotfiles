@@ -6,10 +6,10 @@
 // from the environment, so forks, new sessions and the processes the Chief
 // starts are ordinary sessions.
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isAbsolute, join, resolve } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { savedCoordinationRole, type RoleHolder } from "../pr-watch.ts";
 import { DEFAULT_DIALOGUE_BUDGET_TOKENS } from "../session-history/recent-dialogue.ts";
@@ -56,9 +56,55 @@ const STATUS_KEY = "chief-of-staff";
 // The holder checks its claim, and a standby copy retries, this often.
 const CHECK_INTERVAL_MS = 5_000;
 
-export async function chiefOfStaffInstructions(): Promise<string> {
-  const skill = await readFile(join(homedir(), ".agents", "skills", "chief-of-staff", "SKILL.md"), "utf8");
+// A profile's additions to the role: a chief-of-staff-<name> skill folder
+// in a skill folder this Pi's settings load, such as skills-work, which
+// settings.work.json lists in `skills`.
+const PROFILE_SKILL_PREFIX = "chief-of-staff-";
+
+function skillBody(skill: string): string {
   return skill.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+}
+
+// A settings `skills` entry as Pi resolves one from the global settings:
+// ~ is the home directory, and a relative path is relative to the agent directory.
+function settingsPath(entry: string): string {
+  if (entry === "~") return homedir();
+  if (entry.startsWith("~/")) return join(homedir(), entry.slice(2));
+  return isAbsolute(entry) ? entry : resolve(getAgentDir(), entry);
+}
+
+async function profileSkillFiles(settings: any): Promise<string[]> {
+  const entries: unknown[] = Array.isArray(settings?.skills) ? settings.skills : [];
+  const dirs = [...new Set(entries.filter((entry): entry is string => typeof entry === "string").map(settingsPath))];
+  const files: string[] = [];
+  for (const dir of dirs) {
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch {
+      // An entry that names a single skill file, or a folder this machine lacks.
+      continue;
+    }
+    for (const name of names.filter((name) => name.startsWith(PROFILE_SKILL_PREFIX)).sort()) {
+      files.push(join(dir, name, "SKILL.md"));
+    }
+  }
+  return files;
+}
+
+// The shared role instructions, which every Chief of Staff follows, then the
+// profile's additions from the skill folders these settings load.
+export async function chiefOfStaffInstructions(settings?: any): Promise<string> {
+  const shared = skillBody(await readFile(join(homedir(), ".agents", "skills", "chief-of-staff", "SKILL.md"), "utf8"));
+  const additions: string[] = [];
+  for (const file of await profileSkillFiles(settings)) {
+    try {
+      additions.push(skillBody(await readFile(file, "utf8")));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return [shared, ...additions.filter(Boolean)].join("\n\n");
 }
 
 function message(error: unknown): string {
@@ -120,6 +166,10 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     queue = next.catch(() => undefined);
     return next;
   };
+
+  function settings(): any {
+    return typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+  }
 
   function holder(): RoleHolder {
     return { version: 1, pid: process.pid, token, sessionId: sessionId!, claimedAt: Date.now() };
@@ -244,7 +294,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
     const predecessor = result.predecessor
       ? ` It takes over from session ${result.predecessor.sessionId}.`
       : "";
-    const instructions = `This session is now the Chief of Staff.${predecessor} Your system prompt includes these instructions from the next turn; follow them now:\n\n${await chiefOfStaffInstructions()}`;
+    const instructions = `This session is now the Chief of Staff.${predecessor} Your system prompt includes these instructions from the next turn; follow them now:\n\n${await chiefOfStaffInstructions(settings())}`;
     if (!result.tookOver) return instructions;
     let memory: string;
     try {
@@ -252,7 +302,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
         root,
         record: result.record,
         sessionId: sessionId!,
-        budgetTokens: dialogueBudget(typeof pi.getSettings === "function" ? pi.getSettings() : undefined, ctx.model),
+        budgetTokens: dialogueBudget(settings(), ctx.model),
       }));
     } catch (error) {
       memory = `## Working memory\n\nThe working memory could not be restored: ${message(error)}. The map is ${workingMapPath()}.`;
@@ -328,7 +378,7 @@ export function chiefOfStaffRole(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event) => {
     if (role !== "held") return;
-    event.systemPromptOptions.sections.chief_of_staff = await chiefOfStaffInstructions();
+    event.systemPromptOptions.sections.chief_of_staff = await chiefOfStaffInstructions(settings());
   });
 
   // The Chief edits the map like any file. Its own edit brings the map up to

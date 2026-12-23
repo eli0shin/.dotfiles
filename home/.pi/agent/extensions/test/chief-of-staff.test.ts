@@ -22,12 +22,19 @@ after(() => {
   rmSync(tempRoot, { recursive: true, force: true });
 });
 
-// The role instructions the extension reads from HOME: the real skill.
+// The role instructions the extension reads from HOME: the real shared
+// skill, and the real work skill in the folder settings.work.json loads.
 const home = mkdtempSync(join(tempRoot, "home-"));
 const skill = readFileSync(resolve(import.meta.dirname, "../../../../.agents/skills/chief-of-staff/SKILL.md"), "utf8");
 mkdirSync(join(home, ".agents/skills/chief-of-staff"), { recursive: true });
 writeFileSync(join(home, ".agents/skills/chief-of-staff/SKILL.md"), skill);
+const workSkill = readFileSync(resolve(import.meta.dirname, "../../../../.agents/skills-work/chief-of-staff-work/SKILL.md"), "utf8");
+mkdirSync(join(home, ".agents/skills-work/chief-of-staff-work"), { recursive: true });
+writeFileSync(join(home, ".agents/skills-work/chief-of-staff-work/SKILL.md"), workSkill);
+mkdirSync(join(home, ".agents/skills-work/jira-acli"), { recursive: true });
 process.env.HOME = home;
+const workSettings = JSON.parse(readFileSync(resolve(import.meta.dirname, "../../settings.work.json"), "utf8"));
+const personalSettings = JSON.parse(readFileSync(resolve(import.meta.dirname, "../../settings.personal.json"), "utf8"));
 
 const workbench = mkdtempSync(join(tempRoot, "workbench-"));
 process.env.PI_CHIEF_OF_STAFF_WORKBENCH = workbench;
@@ -67,7 +74,7 @@ async function eventually(condition: () => boolean): Promise<void> {
 }
 
 // One Pi extension instance for one session, as a process loads it.
-function harness(sessionId: string, options: { cwd?: string; sessionFile?: string | null; mode?: string } = {}) {
+function harness(sessionId: string, options: { cwd?: string; sessionFile?: string | null; mode?: string; settings?: unknown } = {}) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>();
   const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
   let activeTools = ["bash", "read"];
@@ -86,6 +93,7 @@ function harness(sessionId: string, options: { cwd?: string; sessionFile?: strin
     setActiveTools(names: string[]) {
       activeTools = [...names];
     },
+    ...(options.settings ? { getSettings: () => structuredClone(options.settings) } : {}),
   } as any);
   const ctx = {
     cwd: options.cwd ?? workbench,
@@ -169,6 +177,40 @@ test("an ordinary Workbench session becomes the Chief of Staff and gets its inst
     await chief.shutdown();
   }
   assert.equal(chiefRole("chief-activation"), undefined);
+});
+
+test("the work Chief's instructions add the work skill after the shared one, and only where settings load skills-work", async () => {
+  const workOnly = /Never raise on-call|FireHydrant|personal Chief of Staff handles/;
+  assert.doesNotMatch(skill, workOnly);
+
+  const work = harness("chief-work-profile", { settings: workSettings });
+  await work.start();
+  try {
+    const result = await work.call(BECOME_TOOL);
+    const sections = (await work.sections()).chief_of_staff ?? "";
+    for (const text of [result, sections]) {
+      assert.match(text, /# Chief of Staff\n[\s\S]*\n\n## At work\n[\s\S]*\*\*Never raise on-call\*\* shifts or FireHydrant notices/);
+      assert.match(text, /\*\*Work only\.\*\* The user's personal Chief of Staff handles their personal matters/);
+      assert.doesNotMatch(text, /disable-model-invocation|name: chief-of-staff-work/);
+    }
+    assert.ok(sections.startsWith("# Chief of Staff\n"));
+  } finally {
+    await work.shutdown();
+  }
+
+  for (const [sessionId, settings] of [["chief-personal-profile", personalSettings], ["chief-no-settings", undefined]] as const) {
+    const chief = harness(sessionId, { settings });
+    await chief.start();
+    try {
+      assert.doesNotMatch(await chief.call(BECOME_TOOL), workOnly);
+      const sections = (await chief.sections()).chief_of_staff ?? "";
+      assert.match(sections, /^# Chief of Staff\n/);
+      assert.doesNotMatch(sections, workOnly);
+    } finally {
+      await chief.call(STOP_TOOL);
+      await chief.shutdown();
+    }
+  }
 });
 
 test("only Workbench sessions with a saved session are offered the role", async () => {
