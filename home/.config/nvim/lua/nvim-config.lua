@@ -15,11 +15,10 @@ vim.opt.relativenumber = true
 vim.opt.numberwidth = 1
 -- Right-align every number, so the current line's absolute number sits in the
 -- same column as the relative ones (the built-in column left-aligns it).
--- Virtual lines have no number of their own, so wrapped markdown table rows supply one, the cursor's row included.
+-- Wrapped markdown table rows take several lines, some of them virtual, and place their own number.
 vim.opt.statuscolumn = table.concat {
   '%s%=%{%&number || &relativenumber',
-  [[ ? (v:virtnum < 0 || v:relnum == 0 ? v:lua.require('markdown-table-rows').number() : "%l ")]],
-  ' : ""%}',
+  [[ ? v:lua.require('markdown-table-rows').number() : ""%}]],
 }
 
 -- Enable mouse mode, can be useful for resizing splits for example!

@@ -31,6 +31,14 @@ cat >"$test_root/last.md" <<'MD'
 | Tue | Bogotá | Salt Cathedral, about 1 hour each way without traffic. Hours and tickets not checked |
 MD
 
+cat >"$test_root/first.md" <<'MD'
+| Day | Where we would sleep that night | What the plan is for the day, and what we still need to book |
+|---|---|---|
+| Mon | Bogotá | Rest day |
+
+Below the table.
+MD
+
 # In an 80-column window the Mon row fits on one line raw and takes more when wrapped.
 cat >"$test_root/edit.md" <<'MD'
 # Flights
@@ -184,8 +192,30 @@ local function run()
     end
     check_cursor 'clicking'
   end
-  vim.api.nvim_input_mouse('left', 'press', '', 0, mouse[1], mouse[2])
-  vim.api.nvim_input_mouse('left', 'release', '', 0, mouse[1], mouse[2])
+
+  for _, from in ipairs { 5, 6 } do
+    vim.api.nvim_win_set_cursor(0, { from, 0 })
+    pause(vim.o.mousetime + 100)
+    vim.api.nvim_input_mouse('left', 'press', '', 0, mouse[1], mouse[2])
+    pause(50)
+    vim.api.nvim_input_mouse('left', 'drag', '', 0, mouse[1], mouse[2] + 3)
+    pause(100)
+    vim.api.nvim_input_mouse('left', 'release', '', 0, mouse[1], mouse[2] + 3)
+    pause(100)
+    local start = vim.fn.getpos 'v'
+    if vim.fn.mode() ~= 'v' or start[2] ~= 6 or start[3] ~= col + 1 then
+      fail(('dragging from a word in a wrapped row left mode %s, from line %d, column %d'):format(vim.fn.mode(), start[2], start[3]))
+    end
+    vim.api.nvim_input '<Esc>'
+    pause(300)
+  end
+
+  vim.api.nvim_win_set_cursor(0, { 6, col })
+  pause(vim.o.mousetime + 100)
+  for _ = 1, 2 do
+    vim.api.nvim_input_mouse('left', 'press', '', 0, mouse[1], mouse[2])
+    vim.api.nvim_input_mouse('left', 'release', '', 0, mouse[1], mouse[2])
+  end
   pause(200)
   local selected = table.concat(vim.fn.getregion(vim.fn.getpos 'v', vim.fn.getpos '.', { type = 'v' }), '\n')
   if vim.fn.mode() ~= 'v' or selected ~= 'tickets' then
@@ -193,6 +223,24 @@ local function run()
   end
   vim.api.nvim_input '<Esc>'
   pause(300)
+
+  -- another window on the file, with its cursor on another row
+  vim.api.nvim_win_set_cursor(0, { 9, 0 })
+  vim.cmd 'botright split'
+  vim.api.nvim_win_set_cursor(0, { 6, col })
+  pause(200)
+  vim.cmd 'redraw'
+  local numbers = 0
+  for r = 1, vim.api.nvim_win_get_height(vim.fn.win_getid(1)) do
+    if screen()[r]:match '^%s*3 │' then
+      numbers = numbers + 1
+    end
+  end
+  vim.cmd 'close'
+  pause(200)
+  if numbers ~= 1 then
+    fail(('another window shows the number of a wrapped row %d times'):format(numbers))
+  end
 
   for _, mode in ipairs { 'v', 'i' } do
     vim.api.nvim_input(mode)
@@ -206,6 +254,20 @@ local function run()
     vim.cmd 'redraw'
     if row_of '| Tue' or row_of '| Thu' then
       fail(('leaving mode %s left raw rows'):format(mode))
+    end
+  end
+
+  vim.cmd.edit(vim.fn.expand '%:h' .. '/first.md')
+  pause(500)
+  vim.cmd 'redraw'
+  before = row_of 'Below the table.'
+  local last = vim.fn.getline(1):find 'book' - 1
+  for _, place in ipairs { { 1, 0 }, { 1, last }, { 3, 0 }, { 1, last }, { 5, 0 } } do
+    vim.api.nvim_win_set_cursor(0, place)
+    pause(100)
+    vim.cmd 'redraw'
+    if row_of 'Below the table.' ~= before or row_of '┌' ~= 1 or row_of 'Day' ~= 2 then
+      fail(('with the table first in the file and the cursor at line %d, column %d, its top is cut off'):format(place[1], place[2]))
     end
   end
 

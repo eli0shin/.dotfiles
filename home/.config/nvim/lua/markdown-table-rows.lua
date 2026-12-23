@@ -196,8 +196,8 @@ local function erase(self, ns, row)
   self.rows[row] = nil
 end
 
--- The number column, as a 'statuscolumn' item, for the cursor line and for virtual lines. A row's number goes beside
--- its first line, and the cursor can be on a later one. Neovim makes the window it draws the current one.
+-- The number column, as a 'statuscolumn' item. A row's number goes beside its first line, and the real line can be a
+-- later one. Neovim makes the window it draws the current one.
 function M.number()
   local win = vim.api.nvim_get_current_win()
   local self = decorator(vim.api.nvim_win_get_buf(win))
@@ -244,12 +244,12 @@ local function clicked()
   end
 end
 
+local target
+
 function M.click()
-  local win, row, col = clicked()
-  if win then
-    vim.api.nvim_set_current_win(win)
-    vim.api.nvim_win_set_cursor(win, { row + 1, col })
-  end
+  local win, row, col = unpack(target)
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { row + 1, col })
 end
 
 function M.setup()
@@ -278,6 +278,9 @@ function M.setup()
   local Decorator = require 'render-markdown.lib.decorator'
   local display = Decorator.display
   Decorator.display = function(self, ns, hide)
+    local win = vim.api.nvim_get_current_win()
+    local shown = vim.api.nvim_win_get_buf(win) == self.buf
+    local view = shown and vim.fn.winsaveview()
     local wrapped = {}
     for _, extmark in ipairs(self.marks) do
       local mark = extmark:get()
@@ -289,8 +292,7 @@ function M.setup()
       return wrapped[extmark:get().start_row] ~= nil or hide(extmark)
     end)
 
-    local win = vim.api.nvim_get_current_win()
-    local position = vim.api.nvim_win_get_buf(win) == self.buf and vim.api.nvim_win_get_cursor(win) or { 0, 0 }
+    local position = shown and vim.api.nvim_win_get_cursor(win) or { 0, 0 }
     self.rows = self.rows or {}
     for row, mark in pairs(wrapped) do
       local cursor
@@ -306,6 +308,14 @@ function M.setup()
         end
         local ids, line = draw(self.buf, ns, mark, cursor)
         self.rows[row] = { mark = mark, ids = ids, line = line, key = key }
+        if view and view.topline == row + 1 then
+          -- Neovim shows lines above the window's first line only when told how many. Keep the ones that were there.
+          local above = line - 1
+          if drawn and not cursor then
+            above = math.max(view.topfill + line - drawn.line, 0)
+          end
+          vim.fn.winrestview { topfill = above }
+        end
       end
     end
   end
@@ -337,11 +347,16 @@ function M.setup()
   })
 
   local click = "<Cmd>lua require('markdown-table-rows').click()<CR>"
+  local function on_row()
+    target = { clicked() }
+    return target[1] ~= nil
+  end
   vim.keymap.set('n', '<LeftMouse>', function()
-    return clicked() and click or '<LeftMouse>'
+    -- Neovim takes the click too, since it ignores a drag that doesn't follow one
+    return on_row() and '<LeftMouse>' .. click or '<LeftMouse>'
   end, { expr = true, desc = 'Click, including on wrapped markdown table rows' })
   vim.keymap.set('n', '<2-LeftMouse>', function()
-    return clicked() and click .. 'viw' or '<2-LeftMouse>'
+    return on_row() and click .. 'viw' or '<2-LeftMouse>'
   end, { expr = true, desc = 'Select a word, including on wrapped markdown table rows' })
 end
 
