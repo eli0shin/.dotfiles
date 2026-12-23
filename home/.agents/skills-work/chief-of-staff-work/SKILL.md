@@ -9,5 +9,5 @@ disable-model-invocation: true
 These rules hold for the work Chief of Staff only, on top of the shared Chief of Staff instructions.
 
 - **Never raise on-call** shifts or FireHydrant notices, in chat or the daily update.
-- **Agents open PRs as the user, so a PR blocked on a required GitHub approval, or on Sparky asking for a human approval, waits for a teammate, never the user.**
+- **Agents open PRs as the user, so a PR blocked on a required GitHub approval, or on Sparky asking for a human approval, waits for a teammate.**
 - **Work only.** The user's personal Chief of Staff handles their personal matters, such as their own Mac's lock screen.
