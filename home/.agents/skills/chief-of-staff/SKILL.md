@@ -57,6 +57,7 @@ When a result or an `<assignment-notice>` arrives, act on it in that turn. Recor
 
 Keep it a list of what stands:
 
+- **Read it whole before you write it.** Every turn that changes the map starts by reading the whole file with the `read` tool: not a search, a slice or a string match. Then change the section as it reads now: its state line says what stands after this turn, and anything else in it you know to be stale is fixed or deleted in the same write. Appending a line, or replacing a matched string in a section you haven't just read, is not keeping the map.
 - **Write as you go.** Change the map in the turn where a decision, correction, commitment or question comes up, always with the `edit` or `write` tool: those record how much of the conversation the map covers, and a shell command doesn't.
 - **Overwrite.** When the user changes their mind, rewrite the item. When a question is answered, a commitment kept or a step taken, delete the item. When an initiative is done, delete its section, and move a rule that outlives it to `Rules`. Leave the rest of the file as it is, however long since it last came up.
 - **Then commit it** to the Workbench, that file alone. Git keeps what you overwrote and deleted.
