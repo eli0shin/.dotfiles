@@ -1,7 +1,8 @@
 -- render-markdown hides a table row that is too wide for the window and draws its wrapped copy as virtual lines above
 -- the next visible line. Neovim gives virtual lines no number, sends clicks on them to that next line, and redraws once
 -- with both the row and its copy when the cursor enters or leaves the row. This makes those rows act like normal ones.
--- The author considers all three part of wrapping: https://github.com/MeanderingProgrammer/render-markdown.nvim/issues/692
+-- The row under the cursor still shows its raw text, which the author considers part of wrapping:
+-- https://github.com/MeanderingProgrammer/render-markdown.nvim/issues/692
 local M = {}
 
 ---@param buf integer
@@ -61,7 +62,10 @@ function M.number()
       local line = group.rows[-vim.v.virtnum]
       if line and line.numbered then
         local lnum = line.row + 1
-        return vim.wo[win].relativenumber and math.abs(lnum - vim.api.nvim_win_get_cursor(win)[1]) or lnum
+        local distance = math.abs(lnum - vim.api.nvim_win_get_cursor(win)[1])
+        -- like Neovim, the cursor line shows its own number when 'number' is set too
+        local relative = vim.wo[win].relativenumber and not (distance == 0 and vim.wo[win].number)
+        return relative and distance or lnum
       end
     end
   end
@@ -77,8 +81,11 @@ local function clicked()
   local win = mouse.winid
   local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
   local top = view.topline - 1
+  local count = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win))
   local function height(from, to)
-    return vim.api.nvim_win_text_height(win, { start_row = from, end_row = to, end_vcol = 0 }).all
+    -- A wrapped row that ends the file is drawn below the last line, above a line that doesn't exist.
+    local before = to < count and { start_row = from, end_row = to, end_vcol = 0 } or { start_row = from }
+    return vim.api.nvim_win_text_height(win, before).all
   end
   local info = vim.fn.getwininfo(win)[1]
   local above = height(top, top) - view.topfill
@@ -101,13 +108,17 @@ function M.click()
   end
 end
 
+local function release(self, ns)
+  if self.held then
+    vim.api.nvim_buf_del_extmark(self.buf, ns, self.held)
+    self.held = nil
+  end
+end
+
 -- The raw row under the cursor can be shorter than its wrapped copy. Blank lines make up the difference, so the text
 -- below stays put.
 local function hold_height(self, ns)
-  if self.held then
-    pcall(vim.api.nvim_buf_del_extmark, self.buf, ns, self.held)
-    self.held = nil
-  end
+  release(self, ns)
   local win = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_get_buf(win) ~= self.buf then
     return
@@ -152,6 +163,13 @@ function M.setup()
   Decorator.display = function(self, ns, hide)
     display(self, ns, hide)
     hold_height(self, ns)
+  end
+
+  -- render-markdown clears its whole namespace after this, and Neovim then hands the same ids out again.
+  local clear = Decorator.clear
+  Decorator.clear = function(self, ns)
+    release(self, ns)
+    clear(self, ns)
   end
 
   local group = vim.api.nvim_create_augroup('markdown-table-rows', { clear = true })

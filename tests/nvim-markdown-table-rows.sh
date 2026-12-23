@@ -22,6 +22,29 @@ Below the table.
 The fare is $84.40 ($96.30 with a carry-on), and the flight back is $124.30.
 MD
 
+cat >"$test_root/last.md" <<'MD'
+# Trip
+
+| Day | Sleep in | Plan |
+|---|---|---|
+| Mon | Bogotá | Rest day |
+| Tue | Bogotá | Salt Cathedral, about 1 hour each way without traffic. Hours and tickets not checked |
+MD
+
+# In an 80-column window the Mon row fits on one line raw and takes more when wrapped.
+cat >"$test_root/edit.md" <<'MD'
+# Flights
+
+| Option | Leaves | Lands | Fare | Then drive |
+|---|---|---|---|---|
+| Sun, one airline by way of Bogotá | 6:25 AM | 10:15 AM | $353.70 with a carry-on bag | 3 hr |
+| Mon, one airline by way of Bogotá | 6:25 AM | 10:15 AM | $381.10 | 3 hr |
+| Tue, two airlines on separate tickets | 4:30 AM | 10:15 AM | $311.90 for both | 3 hr |
+| Wed, one airline by way of Bogotá | 7:10 AM | 11:30 AM | $252.50 | 4 hr 33 min |
+
+Below the table.
+MD
+
 cat >"$test_root/test.lua" <<'LUA'
 local function fail(message)
   io.stderr:write('FAIL: ' .. message .. '\n')
@@ -56,6 +79,21 @@ local function pause(ms)
   coroutine.yield()
 end
 
+local function click(text)
+  vim.cmd 'redraw'
+  local r = assert(row_of(text), text .. ' is not on screen')
+  vim.api.nvim_input_mouse('left', 'press', '', 0, r - 1, 1)
+  vim.api.nvim_input_mouse('left', 'release', '', 0, r - 1, 1)
+  pause(100)
+  return vim.fn.line '.'
+end
+
+local function number_of(text)
+  vim.cmd 'redraw'
+  local r = assert(row_of(text), text .. ' is not on screen')
+  return tonumber(screen()[r]:match '^%s*(%d+) ')
+end
+
 local function run()
   -- the renderer needs the event loop, so wait for a wrapped row
   for _ = 1, 100 do
@@ -70,9 +108,8 @@ local function run()
   vim.cmd 'redraw'
 
   for text, number in pairs { ['Tue '] = 1, ['Wed '] = 2, ['Thu '] = 3, ['Fri '] = 4 } do
-    local r = assert(row_of(text), text .. ' is not on screen')
-    local shown = screen()[r]:match '^%s*(%d+) '
-    if tonumber(shown) ~= number then
+    local shown = number_of(text)
+    if shown ~= number then
       fail(('%srow shows number %s, not %d'):format(text, tostring(shown), number))
     end
   end
@@ -80,13 +117,9 @@ local function run()
   for text, line in pairs { ['Tue '] = 6, ['Wed '] = 7, ['Thu '] = 8, ['Fri '] = 9 } do
     vim.api.nvim_win_set_cursor(0, { 5, 0 })
     pause(100)
-    vim.cmd 'redraw'
-    local r = row_of(text)
-    vim.api.nvim_input_mouse('left', 'press', '', 0, r - 1, 1)
-    vim.api.nvim_input_mouse('left', 'release', '', 0, r - 1, 1)
-    pause(100)
-    if vim.fn.line '.' ~= line then
-      fail(('clicking the %srow went to line %d, not %d'):format(text, vim.fn.line '.', line))
+    local got = click(text)
+    if got ~= line then
+      fail(('clicking the %srow went to line %d, not %d'):format(text, got, line))
     end
   end
 
@@ -113,10 +146,61 @@ local function run()
     end
   end
 
+  vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace 'frames', {})
+
+  vim.cmd.edit(vim.fn.expand '%:h' .. '/edit.md')
+  pause(500)
+  vim.api.nvim_win_set_cursor(0, { 6, 0 })
+  pause(200)
+  for _, keys in ipairs { 'x', 'u', 'o# A<CR># B<CR># C<CR># D<CR># E<Esc>' } do
+    vim.api.nvim_input(keys)
+    pause(300)
+  end
+  local ns = vim.api.nvim_get_namespaces()['render-markdown.nvim']
+  for _, extmark in ipairs(require('render-markdown.core.ui').get(vim.api.nvim_get_current_buf()):get()) do
+    if extmark.id and #vim.api.nvim_buf_get_extmark_by_id(0, ns, extmark.id, {}) == 0 then
+      fail(('adding lines removed the rendering of line %d'):format(extmark:get().start_row + 1))
+    end
+  end
+  vim.cmd 'silent undo | set nomodified'
+
+  vim.cmd.edit(vim.fn.expand '%:h' .. '/last.md')
+  pause(500)
+  local shown = number_of 'Tue '
+  if shown ~= 5 then
+    fail(('the last row of the file shows number %s, not 5'):format(tostring(shown)))
+  end
+  for text, line in pairs { ['Tue '] = 6, ['Trip'] = 1, ['Mon '] = 5 } do
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    pause(100)
+    local got = click(text)
+    if got ~= line then
+      fail(('with the table last in the file, clicking %swent to line %d, not %d'):format(text, got, line))
+    end
+  end
+
+  vim.api.nvim_win_set_cursor(0, { 6, 0 })
+  pause(100)
+  vim.cmd 'new'
+  pause(300)
+  shown = number_of 'Tue '
+  if shown ~= 6 then
+    fail(('in a window without focus, the cursor row shows number %s, not 6'):format(tostring(shown)))
+  end
+
   if Snacks.image.config.math.enabled then
     fail 'two dollar amounts on one line are rendered as a formula'
   end
-  local size = Snacks.image.terminal.size()
+  local snacks, terminal = require 'snacks', require 'snacks.image.terminal'
+  snacks.setup = function() end
+  terminal.size = function()
+    return { cell_width = 0, cell_height = 0, scale = 1 }
+  end
+  local spec = require 'plugins.snacks'
+  if spec.config then
+    spec.config(nil, spec.opts)
+  end
+  local size = terminal.size()
   if not (size.cell_width > 0 and size.cell_height > 0) then
     fail 'images are sized by a cell of 0 pixels'
   end
