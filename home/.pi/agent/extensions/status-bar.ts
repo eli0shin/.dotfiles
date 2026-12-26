@@ -4,7 +4,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 // Replaces Pi's footer. Only the terminal's height decides whether it shows: nothing under TALL_ROWS; from there up,
 // title and statuses over context usage and model.
 
-const TALL_ROWS = 32;
+const TALL_ROWS = 38;
 // PR Watch keeps this status to the watched PRs' numbers; whatever else it has to say is under another key.
 const PRS_STATUS = "pr-watch";
 const GAP = 2;

@@ -80,7 +80,7 @@ reviews stay distinguishable. It renders as a collapsed `▸ code-review-result`
 activity group; open the group and click the title, or press `Ctrl+O`, to show
 the full text.
 
-While any review the session started is running, the footer of a terminal 32 rows or taller shows `reviewing`
+While any review the session started is running, the footer of a terminal 38 rows or taller shows `reviewing`
 in the warning color.
 
 The session's `code-review-state` custom entry lists its active reviews: a
