@@ -2256,39 +2256,38 @@ export default function prWatch(pi: ExtensionAPI): void {
     );
   }
 
-  function statusText(): string | undefined {
-    const pending = pendingCount();
-    const pendingSuffix = pending > 0 ? ` • ${pending} pending` : "";
-
-    if (state.mode === "off") return undefined;
+  // `prs` holds the watched PRs' numbers and nothing else, because a short terminal's status bar shows only them.
+  function statusTexts(): { prs?: string; other?: string } {
+    if (state.mode === "off") return {};
     if (standby) {
       const role = state.orchestrationSessionId ? "orchestration" : "worker session";
       const holder = standby.holder ? `Pi process ${standby.holder.pid}` : "another Pi process";
-      return `PR watch: standby, ${holder} holds this ${role}`;
+      return { other: `PR watch: standby, ${holder} holds this ${role}` };
     }
-    if (state.mode === "paused") return `PR watch: paused${pendingSuffix}`;
-    if (!hasTargets() && pending === 0) return undefined;
 
-    if (state.watchedPrs.length > 0) {
-      const prs = state.watchedPrs.map(({ pr }) => prStatusIdentity(pr, currentRepo)).join(", ");
-      return `PR watch: ${prs}${pendingSuffix}`;
-    }
+    const pending = pendingCount();
+    const prs = state.watchedPrs.map(({ pr }) => prStatusIdentity(pr, currentRepo)).join(", ") || undefined;
+    // Waiting updates turn the PR numbers yellow; the count is for when there are none to color.
+    const pendingSuffix = pending > 0 && !prs ? ` • ${pending} pending` : "";
+    if (state.mode === "paused") return { prs, other: `PR watch: paused${pendingSuffix}` };
+    if (prs) return { prs };
 
     if (state.watchedSha?.mergedPr) {
-      return `PR watch: #${state.watchedSha.mergedPr.number} merge ${state.watchedSha.sha.slice(0, 7)}${pendingSuffix}`;
+      return { other: `PR watch: #${state.watchedSha.mergedPr.number} merge ${state.watchedSha.sha.slice(0, 7)}${pendingSuffix}` };
     }
-    if (state.watchedSha) return `SHA ${state.watchedSha.sha.slice(0, 7)} watch${pendingSuffix}`;
-    return `PR watch:${pendingSuffix}`;
+    if (state.watchedSha) return { other: `SHA ${state.watchedSha.sha.slice(0, 7)} watch${pendingSuffix}` };
+    return pending > 0 ? { other: `PR watch: ${pending} pending` } : {};
   }
 
   function setStatus(ctx: ExtensionContext): void {
     if (disposed) return;
     publishLabel();
-    const text = statusText();
-    const highlighted = text && (state.mode === "paused" || pendingCount() > 0)
-      ? ctx.ui.theme?.fg?.("warning", text) ?? text
-      : text;
-    ctx.ui.setStatus("pr-watch", highlighted);
+    const { prs, other } = statusTexts();
+    const pending = pendingCount() > 0;
+    const highlight = (text: string | undefined, on: boolean) =>
+      text && on ? ctx.ui.theme?.fg?.("warning", text) ?? text : text;
+    ctx.ui.setStatus("pr-watch", highlight(prs, pending));
+    ctx.ui.setStatus("pr-watch-state", highlight(other, pending || state.mode === "paused"));
   }
 
   function startPolling(ctx: ExtensionContext): void {

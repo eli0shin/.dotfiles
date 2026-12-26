@@ -123,7 +123,6 @@ export const ASSIGNMENT_TOOLS = [ERRAND_TOOL, ORCHESTRATOR_TOOL, ASSIGN_TOOL, AS
 const CHIEF_TOOLS = [LIST_TOOL, LINK_TOOL, UNLINK_TOOL, MESSAGE_TOOL, HISTORY_TOOL, ...ASSIGNMENT_TOOLS];
 const PEER_TOOLS = [PEER_TOOL, DIRECTION_TOOL];
 const MAIL_TOOLS = [...CHIEF_TOOLS, ...PEER_TOOLS];
-const STATUS_KEY = "chief-mail";
 const TICK_MS = 5_000;
 // Another machine is asked this often, and on the next tick when the Chief
 // has queued mail for it.
@@ -572,7 +571,6 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     const active = pi.getActiveTools();
     const next = [...active.filter((name) => !MAIL_TOOLS.includes(name)), ...visible];
     if (MAIL_TOOLS.some((name) => active.includes(name) !== next.includes(name))) pi.setActiveTools(next);
-    currentCtx?.ui.setStatus(STATUS_KEY, side === "peer" ? "linked to Chief of Staff" : undefined);
     // PR Watch gives an errand's session yield_turn.
     if (sessionId) setErrandOwner(sessionId, !disposed && side === "peer" && peerAssignments.some((item) => item.kind === "errand"));
   }

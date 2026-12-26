@@ -112,7 +112,8 @@ function createHarness(options: {
   // States saved to a session Pi does not persist, which stay in its transcript.
   const appendedStates: any[] = [];
   const notifications: string[] = [];
-  const statuses: Array<string | undefined> = [];
+  // What PR Watch shows in the status bar now: the PR numbers, and everything else it has to say.
+  const status = new Map<string, string | undefined>();
   // The questions widget as the editor shows it, at 100 columns; undefined when none.
   let questionsWidget: ((tui: unknown, theme: unknown) => { render(width: number): readonly string[] }) | undefined;
   let widgetCalls = 0;
@@ -400,14 +401,14 @@ function createHarness(options: {
 
   const ctx = {
     ui: {
-      theme: { fg: (_color: string, text: string) => text },
+      theme: { fg: (color: string, text: string) => color === "warning" ? `<yellow>${text}` : text },
       notify(message: string): void {
         assertActive();
         notifications.push(message);
       },
-      setStatus(_key: string, text: string | undefined): void {
+      setStatus(key: string, text: string | undefined): void {
         assertActive();
-        statuses.push(text);
+        status.set(key, text);
       },
       setWidget(key: string, content: typeof questionsWidget): void {
         assertActive();
@@ -678,7 +679,8 @@ function createHarness(options: {
       return existsSync(path) ? [JSON.parse(readFileSync(path, "utf8"))] : appendedStates;
     },
     notifications,
-    statuses,
+    get prStatus() { return status.get("pr-watch"); },
+    get otherStatus() { return status.get("pr-watch-state"); },
     issueComments,
     reviews,
     reviewComments,
@@ -1134,12 +1136,12 @@ test("status line prefixes only PRs from other repositories", async () => {
   assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "tip-sha");
 
   await harness.activate(104);
-  assert.equal(harness.statuses.at(-1), "PR watch: #104");
+  assert.equal(harness.prStatus, "#104");
 
   harness.prs.get(105)!.url = "https://github.com/another/repository/pull/105";
   await harness.activate(105);
 
-  assert.equal(harness.statuses.at(-1), "PR watch: #104, repository#105");
+  assert.equal(harness.prStatus, "#104, repository#105");
   await harness.shutdown();
 });
 
@@ -3136,7 +3138,7 @@ test("manual add accepts a PR number for the current repository", async () => {
   await harness.commands.get("pr-watch")?.handler("add 104", harness.ctx);
 
   assert.deepEqual(harness.savedStates.at(-1)?.watchedPrs.map(({ pr }: any) => pr.number), [104]);
-  assert.equal(harness.statuses.at(-1), "PR watch: #104");
+  assert.equal(harness.prStatus, "#104");
   await harness.shutdown();
 });
 
@@ -3180,7 +3182,7 @@ test("rediscovering a merge commit stays silent and updates the status line", as
     harness.prs.get(104)!.state = "MERGED";
     harness.prs.get(104)!.mergeCommitSha = "merge-104-sha";
     await harness.activate(104, "view");
-    assert.match(harness.statuses.at(-1) ?? "", /#104 merge merge-1/);
+    assert.match(harness.otherStatus ?? "", /#104 merge merge-1/);
     assert.deepEqual(harness.notifications, []);
   } finally {
     await harness.shutdown();
@@ -3248,7 +3250,8 @@ test("a merged PR switches to its merge commit and keeps a failed run lookup ret
   await harness.runPoll();
   assert.equal(harness.savedStates.at(-1)?.watchedSha?.sha, "merge-104-sha");
   assert.equal(harness.savedStates.at(-1)?.watchedSha?.mergedPr?.number, 104);
-  assert.equal(harness.statuses.at(-1), "PR watch: #104 merge merge-1");
+  assert.equal(harness.prStatus, undefined);
+  assert.equal(harness.otherStatus, "PR watch: #104 merge merge-1");
 
   harness.setRunsAvailable(true);
   harness.runs.push(completedRun(120, "Terraform"));
@@ -4860,10 +4863,12 @@ test("buffers busy updates internally and delivers one batch after the agent set
   assert.equal(harness.savedStates.at(-1)?.pendingPrUpdates[0]?.checksHeadSha, "abc104");
   assert.equal(harness.savedStates.at(-1)?.pendingPrUpdates[0]?.feedbackActivities.length, 1);
   assert.deepEqual(harness.notifications, []);
-  assert.match(harness.statuses.at(-1) ?? "", /2 pending/);
+  assert.equal(harness.prStatus, "<yellow>#104");
+  assert.equal(harness.otherStatus, undefined);
 
   harness.setIdle(true);
   await harness.settleAgent();
+  assert.equal(harness.prStatus, "#104");
 
   assert.equal(harness.sentMessages.length, 1);
   assert.deepEqual(harness.sentMessageOptions[0], { triggerTurn: true });
@@ -4884,7 +4889,8 @@ test("pause keeps polling, shows pending status, and resume delivers only when n
   await harness.runPoll();
 
   assert.equal(harness.sentMessages.length, 0);
-  assert.match(harness.statuses.at(-1) ?? "", /paused • 1 pending/);
+  assert.equal(harness.prStatus, "<yellow>#104");
+  assert.equal(harness.otherStatus, "<yellow>PR watch: paused");
 
   await harness.commands.get("pr-watch")?.handler("resume", harness.ctx);
   assert.equal(harness.sentMessages.length, 1);
@@ -4900,11 +4906,12 @@ test("pause from off restarts polling and on also resumes delivery", async () =>
   await harness.activate(104);
   await harness.commands.get("pr-watch")?.handler("off", harness.ctx);
   assert.equal(harness.savedStates.at(-1)?.mode, "off");
-  assert.equal(harness.statuses.at(-1), undefined);
+  assert.equal(harness.prStatus, undefined);
+  assert.equal(harness.otherStatus, undefined);
 
   await harness.commands.get("pr-watch")?.handler("pause", harness.ctx);
   assert.equal(harness.savedStates.at(-1)?.mode, "paused");
-  assert.match(harness.statuses.at(-1) ?? "", /paused/);
+  assert.match(harness.otherStatus ?? "", /paused/);
 
   harness.checks.set(104, [terminalCheck("104")]);
   await harness.runPoll();
@@ -5467,7 +5474,8 @@ test("version 4 paused pending state survives session restart", async () => {
   assert.equal(harness.sentMessages.length, 0);
   assert.equal(harness.savedStates.at(-1)?.mode, "paused");
   assert.equal(harness.savedStates.at(-1)?.pendingPrUpdates.length, 1);
-  assert.match(harness.statuses.at(-1) ?? "", /paused • 1 pending/);
+  assert.equal(harness.prStatus, "<yellow>#104");
+  assert.equal(harness.otherStatus, "<yellow>PR watch: paused");
 });
 
 test("restart discards buffered CI for an obsolete head SHA", async () => {
@@ -5517,7 +5525,8 @@ test("restart discards buffered CI for an obsolete head SHA", async () => {
   await harness.startSession();
 
   assert.deepEqual(harness.savedStates.at(-1)?.pendingPrUpdates, []);
-  assert.match(harness.statuses.at(-1) ?? "", /paused$/);
+  assert.equal(harness.prStatus, "#104");
+  assert.match(harness.otherStatus ?? "", /paused$/);
 });
 
 test("restart discards buffered CI when the same head no longer has terminal checks", async () => {
@@ -5883,7 +5892,8 @@ test("new head SHA and deleted feedback prune stale pending updates", async () =
   await harness.runPoll();
 
   assert.deepEqual(harness.savedStates.at(-1)?.pendingPrUpdates, []);
-  assert.match(harness.statuses.at(-1) ?? "", /paused$/);
+  assert.equal(harness.prStatus, "#104");
+  assert.match(harness.otherStatus ?? "", /paused$/);
 });
 
 test("closing a PR or manually removing it discards its pending updates", async () => {
@@ -6064,7 +6074,7 @@ test("a resumed copy of an orchestrator waits on standby and takes the role only
       copy.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: parent.savedStates.at(-1) }]);
       try {
         await copy.startSession("resume");
-        assert.match(copy.statuses.at(-1) ?? "", new RegExp(`standby, Pi process ${process.pid} holds this orchestration`));
+        assert.match(copy.otherStatus ?? "", new RegExp(`standby, Pi process ${process.pid} holds this orchestration`));
         // On standby: no exported ID (so no orchestrator prompt) and no role tools.
         assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, undefined);
         assert.deepEqual(roleToolsOf(copy), []);
@@ -6084,7 +6094,7 @@ test("a resumed copy of an orchestrator waits on standby and takes the role only
         assert.equal(copy.sentMessages.length, 1);
         assert.match(copy.sentMessages[0]!, /Second question/);
         assert.doesNotMatch(copy.sentMessages[0]!, /First question/);
-        assert.doesNotMatch(copy.statuses.at(-1) ?? "", /standby/);
+        assert.doesNotMatch(copy.otherStatus ?? "", /standby/);
         assert.equal(process.env.PI_ORCHESTRATION_SESSION_ID, "session-123");
         assert.deepEqual(roleToolsOf(copy), ["stop_orchestrating"]);
       } finally {
@@ -6101,7 +6111,7 @@ test("a resumed copy of a worker session never takes the worker's steers", async
     copy.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: worker.savedStates.at(-1) }]);
     try {
       await copy.startSession("resume");
-      assert.match(copy.statuses.at(-1) ?? "", /standby, Pi process \d+ holds this worker session/);
+      assert.match(copy.otherStatus ?? "", /standby, Pi process \d+ holds this worker session/);
       assert.deepEqual(roleToolsOf(copy), []);
       await assert.rejects(copy.callTool("ask_orchestrator", "From the copy"), /Another live Pi process holds this worker session/);
       const queued = runMessageWorker(["ticket-one", "Only the live worker acts on this."]);
@@ -6138,7 +6148,7 @@ test("an orchestrator takes over a dead process's claim but not a live one's", a
         } else {
           assert.equal(holder.token, "other");
           assert.deepEqual(parent.sentMessages, []);
-          assert.match(parent.statuses.at(-1) ?? "", new RegExp(`standby, Pi process ${holderPid} holds this orchestration`));
+          assert.match(parent.otherStatus ?? "", new RegExp(`standby, Pi process ${holderPid} holds this orchestration`));
         }
       }, { stateRoot });
     }, { stateRoot });
@@ -6180,13 +6190,13 @@ test("a standby copy that stops orchestrating starts watching the PRs it keeps",
       copy.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: parent.savedStates.at(-1) }]);
       try {
         await copy.startSession("resume");
-        assert.match(copy.statuses.at(-1) ?? "", /standby/);
+        assert.match(copy.otherStatus ?? "", /standby/);
         assert.equal(copy.intervalMs(), undefined);
 
         await copy.callTool("stop_orchestrating");
         assert.ok(copy.intervalMs(), "the kept PR must be polled");
         assert.deepEqual(copy.savedStates.at(-1)?.watchedPrs.map(({ pr }: any) => pr.number), [104]);
-        assert.doesNotMatch(copy.statuses.at(-1) ?? "", /standby/);
+        assert.doesNotMatch(copy.otherStatus ?? "", /standby/);
         // The original keeps the orchestration.
         assert.ok((await stat(join(worker.stateRoot, "session-123", "holders", "orchestrator.json"))).isFile());
       } finally {
@@ -6982,7 +6992,7 @@ test("a standby copy of an orchestrator has no question tools", async () => {
     copy.setBranchEntries([{ type: "custom", customType: "pr-watch-state", data: parent.savedStates.at(-1) }]);
     try {
       await copy.startSession("resume");
-      assert.match(copy.statuses.at(-1) ?? "", /standby/);
+      assert.match(copy.otherStatus ?? "", /standby/);
       assert.deepEqual(questionToolsOf(copy), []);
       await assert.rejects(copy.askUser("From the copy?"), /Another live Pi process holds this orchestration; ask_user works only there/);
     } finally {
