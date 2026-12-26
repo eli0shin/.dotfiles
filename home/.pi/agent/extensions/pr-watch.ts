@@ -2256,7 +2256,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     );
   }
 
-  // `prs` holds the watched PRs' numbers and nothing else, because a short terminal's status bar shows only them.
+  // `prs` holds the watched PRs' numbers and nothing else: the status bar puts them last and shortens them last.
   function statusTexts(): { prs?: string; other?: string } {
     if (state.mode === "off") return {};
     if (standby) {

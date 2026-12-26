@@ -20,16 +20,11 @@ function bar(statuses: Record<string, string> = {}, overrides: Partial<Bar> = {}
 
 const reviewing = { "pr-watch": "hordex#8, hordex#9", "code-review": "reviewing", "slack-watch": "Slack watch: 1" };
 
-test("under 32 rows only the watched PRs show, however wide the terminal is", () => {
+test("under 32 rows there is no bar, even with a watched PR, and context usage is not worked out", () => {
+  const context = () => assert.fail("no bar needs no context usage");
   for (const [width, rows] of [[49, 21], [66, 12], [84, 29], [200, 31]] as const) {
-    assert.deepEqual(barLines(bar(reviewing), width, rows, plain), ["hordex#8, hordex#9"]);
+    assert.deepEqual(barLines(bar(reviewing, { context }), width, rows, plain), []);
   }
-});
-
-test("under 32 rows there is no bar without a watched PR, and context usage is not worked out", () => {
-  const context = () => assert.fail("a short bar does not need context usage");
-  const statuses = { "code-review": "reviewing", "pr-watch-state": "PR watch: paused" };
-  assert.deepEqual(barLines(bar(statuses, { context }), 84, 31, plain), []);
 });
 
 test("from 32 rows the bar is title and PRs over context and model, however narrow the terminal is", () => {
@@ -61,9 +56,7 @@ test("on a narrow terminal other statuses and then the title shorten before the 
 test("no line is wider than the terminal", () => {
   const many = { ...reviewing, "pr-watch": Array.from({ length: 12 }, (_, n) => `hordex#${n}`).join(", ") };
   for (let width = 1; width <= 120; width += 1) {
-    for (const rows of [20, 40]) {
-      for (const line of barLines(bar(many), width, rows, plain)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
-    }
+    for (const line of barLines(bar(many), width, 40, plain)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
   }
 });
 
@@ -100,7 +93,7 @@ test("the footer follows the terminal's height on each draw and reuses context u
   const footer = factory!({ terminal }, plain, { getExtensionStatuses: () => new Map([["pr-watch", "#295"]]) });
   assert.equal(footer.render(80).length, 2);
   terminal.rows = 31;
-  assert.deepEqual(footer.render(80), ["#295"]);
+  assert.deepEqual(footer.render(80), []);
   terminal.rows = 32;
   assert.match(footer.render(80)[1], /^1\.0%/);
   leaf = "b";

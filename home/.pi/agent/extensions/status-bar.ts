@@ -1,8 +1,8 @@
 import type { ContextUsage, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-// Replaces Pi's footer. Only the terminal's height picks what it shows: under TALL_ROWS just the watched PRs, or
-// no footer at all; from there up, title and statuses over context usage and model.
+// Replaces Pi's footer. Only the terminal's height decides whether it shows: nothing under TALL_ROWS; from there up,
+// title and statuses over context usage and model.
 
 const TALL_ROWS = 32;
 // PR Watch keeps this status to the watched PRs' numbers; whatever else it has to say is under another key.
@@ -63,9 +63,9 @@ function modelText(model: Bar["model"], thinkingLevel: string): string {
 }
 
 export function barLines(bar: Bar, width: number, rows: number, theme: BarTheme): string[] {
-  const prs = singleLine(bar.statuses.get(PRS_STATUS) ?? "");
-  if (rows < TALL_ROWS) return prs ? [fit(prs, width)] : [];
+  if (rows < TALL_ROWS) return [];
 
+  const prs = singleLine(bar.statuses.get(PRS_STATUS) ?? "");
   const others = [...bar.statuses]
     .filter(([key]) => key !== PRS_STATUS)
     .sort(([a], [b]) => a.localeCompare(b))
