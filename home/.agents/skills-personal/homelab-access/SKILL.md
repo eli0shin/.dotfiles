@@ -1,6 +1,6 @@
 ---
 name: homelab-access
-description: Sign in to Eli's homelab apps through Kanidm. Use when a *.home.arpa page asks for a Kanidm login.
+description: Sign in to Eli's homelab apps through Kanidm. Use when a *.home.arpa page asks for a Kanidm login, or before working in Omada.
 ---
 
 # Homelab access
@@ -29,3 +29,7 @@ This works on Eli's Mac, where his Chrome and Bitwarden are.
 5. The window closes and the tab goes on to the app. Done when a fresh snapshot shows the app itself.
 
 If Bitwarden asks to be unlocked, only Eli can do that: use browse's `handoff`.
+
+## Omada
+
+Use its UI. Calling its API with the UI's token gets the token invalidated.
