@@ -49,6 +49,8 @@ export type IntelOptions = {
   writeTerminal?: (text: string) => void;
   env?: NodeJS.ProcessEnv;
   tickMs?: number;
+  // Called when a check has finished: its notice sent and its state written.
+  onChecked?: () => void;
 };
 
 function message(error: unknown): string {
@@ -210,6 +212,11 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
     });
   }
 
+  // tick never rejects: it keeps its error in lastError.
+  function check(): void {
+    void tick().then(options.onChecked);
+  }
+
   async function briefing(ctx: ExtensionContext, since: number | undefined): Promise<string> {
     return serialized(async () => {
       const state = await refresh(ctx);
@@ -232,13 +239,13 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
     unsubscribe = onRoleChange((changed) => {
       if (changed !== sessionId || disposed) return;
       syncTools();
-      if (held()) void tick();
+      if (held()) check();
     });
     if (interval) clearInterval(interval);
     interval = undefined;
     syncTools();
     if (!ctx.sessionManager.getSessionFile() || !inWorkbench(ctx.cwd)) return;
-    interval = setInterval(() => void tick(), options.tickMs ?? TICK_MS);
+    interval = setInterval(check, options.tickMs ?? TICK_MS);
   });
 
   pi.on("session_shutdown", async () => {

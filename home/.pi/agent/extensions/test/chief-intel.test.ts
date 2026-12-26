@@ -335,6 +335,7 @@ function piSession(sessionId: string, wb: ReturnType<typeof workbench>, root: st
   const branch: any[] = [];
   let idle = true;
   let interval: (() => unknown) | undefined;
+  let checked: (() => void) | undefined;
   const sessionFile = join(root, `${sessionId}.jsonl`);
   writeFileSync(sessionFile, "");
   chiefIntel({
@@ -358,6 +359,7 @@ function piSession(sessionId: string, wb: ReturnType<typeof workbench>, root: st
     writeTerminal: (text) => terminal.push(text),
     env: { HC_TERMINAL_ID: "t9" },
     tickMs: 3_600_000,
+    onChecked: () => checked?.(),
   });
   const ctx = {
     cwd: wb.dir,
@@ -396,11 +398,13 @@ function piSession(sessionId: string, wb: ReturnType<typeof workbench>, root: st
       }
     },
     shutdown: () => emit("session_shutdown", { reason: "quit" }),
-    // Holding the role starts a tick; after that, the interval does.
+    // Holding the role starts a tick; after that, the interval does. Waits
+    // for that check to finish.
     tick: async () => {
+      const finished = new Promise<void>((done) => { checked = done; });
       if (chiefRole(sessionId) === "held") interval?.();
       else setChiefRole(sessionId, "held");
-      await new Promise((done) => setTimeout(done, 20));
+      await finished;
     },
     hold: () => setChiefRole(sessionId, "held"),
     release: () => setChiefRole(sessionId, undefined),
@@ -426,10 +430,6 @@ function piSession(sessionId: string, wb: ReturnType<typeof workbench>, root: st
       return results;
     },
   };
-}
-
-async function settleQueue(): Promise<void> {
-  await new Promise((done) => setTimeout(done, 30));
 }
 
 test("only the Chief's holder reads the briefing or hears notices", async () => {
@@ -463,7 +463,6 @@ test("evidence reaches the Chief as soon as a round finds it, idle or mid-turn, 
     meeting(wb);
     clock.now = minutes(1);
     await chief.tick();
-    await settleQueue();
     assert.equal(chief.sent.length, 1);
     assert.deepEqual(chief.sent[0]!.options, { triggerTurn: true });
     assert.match(chief.sent[0]!.message.content, /\[meeting\] Meeting "Synthetic sync" \(2026-12-18T14:00:00Z\): evidence\. · meetings\/2026-12-18-1400-abcd1234\.md · evidence `meeting:rec-1@r1`/);
@@ -475,12 +474,10 @@ test("evidence reaches the Chief as soon as a round finds it, idle or mid-turn, 
     chief.setIdle(false);
     clock.now = minutes(5);
     await chief.tick();
-    await settleQueue();
     assert.equal(chief.sent.length, 2);
     assert.deepEqual(chief.sent[1]!.options, { triggerTurn: true, deliverAs: "steer" });
     clock.now = minutes(8);
     await chief.tick();
-    await settleQueue();
     assert.equal(chief.sent.length, 2, "a queued steer is not sent again mid-run");
     chief.setIdle(true);
     await chief.emit("agent_settled", { aborted: false });
@@ -496,13 +493,11 @@ test("evidence reaches the Chief as soon as a round finds it, idle or mid-turn, 
     await successor.start();
     clock.now = minutes(20);
     await successor.tick();
-    await settleQueue();
     assert.equal(successor.sent.length, 1);
     assert.match(successor.sent[0]!.message.content, /ffs-changes: New FFS report \[changes\/2026-12-18-1505\.md\]/);
     successor.land();
     clock.now = minutes(22);
     await successor.tick();
-    await settleQueue();
     assert.equal(successor.sent.length, 1);
     assert.ok((await readIntelState(root)).notices.every((notice) => notice.deliveredAt !== undefined));
   } finally {
@@ -572,7 +567,6 @@ test("read_briefing moves only the Chief's receipt, and takes a time", async () 
     await assert.rejects(chief.call(BRIEFING_TOOL, { since: "yesterday-ish" }), /is not a time/);
     // The notice still goes out: reading the journal holds nothing back.
     await chief.tick();
-    await settleQueue();
     assert.equal(chief.sent.length, 1);
   } finally {
     await chief.shutdown();
@@ -604,7 +598,6 @@ test("across repeated worker turns the Chief receives nothing from the triage; i
       ]);
       clock.now = minutes(turn * 10);
       await chief.tick();
-      await settleQueue();
     }
     assert.equal(chief.sent.length, 0, "no message reached the Chief");
     assert.match(await chief.call(BRIEFING_TOOL), /- Nothing new\./);
