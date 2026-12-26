@@ -20,15 +20,15 @@ function bar(statuses: Record<string, string> = {}, overrides: Partial<Bar> = {}
 
 const reviewing = { "pr-watch": "hordex#8, hordex#9", "code-review": "reviewing", "slack-watch": "Slack watch: 1" };
 
-test("under 38 rows there is no bar, even with a watched PR, and context usage is not worked out", () => {
+test("under 39 rows there is no bar, even with a watched PR, and context usage is not worked out", () => {
   const context = () => assert.fail("no bar needs no context usage");
-  for (const [width, rows] of [[49, 21], [66, 12], [45, 32], [45, 34], [49, 37], [200, 37]] as const) {
+  for (const [width, rows] of [[49, 21], [66, 12], [45, 32], [45, 34], [49, 38], [200, 38]] as const) {
     assert.deepEqual(barLines(bar(reviewing, { context }), width, rows, plain), []);
   }
 });
 
-test("from 38 rows the bar is title and PRs over context and model, however narrow the terminal is", () => {
-  assert.deepEqual(barLines(bar({ "pr-watch": "hordex#11" }), 49, 38, plain), [
+test("from 39 rows the bar is title and PRs over context and model, however narrow the terminal is", () => {
+  assert.deepEqual(barLines(bar({ "pr-watch": "hordex#11" }), 49, 39, plain), [
     "Horde orchestration and workers         hordex#11",
     "24.0%/1.0M                 claude-opus-5-6 • high",
   ]);
@@ -92,9 +92,9 @@ test("the footer follows the terminal's height on each draw and reuses context u
   const terminal = { rows: 40 };
   const footer = factory!({ terminal }, plain, { getExtensionStatuses: () => new Map([["pr-watch", "#295"]]) });
   assert.equal(footer.render(80).length, 2);
-  terminal.rows = 37;
-  assert.deepEqual(footer.render(80), []);
   terminal.rows = 38;
+  assert.deepEqual(footer.render(80), []);
+  terminal.rows = 39;
   assert.match(footer.render(80)[1], /^1\.0%/);
   leaf = "b";
   assert.match(footer.render(80)[1], /^2\.0%/);

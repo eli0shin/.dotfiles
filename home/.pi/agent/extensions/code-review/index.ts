@@ -12,7 +12,7 @@
  *   - `continue_code_review` tool: reuses that review session for a re-review.
  *
  * While background reviews run, the session's `code-review-state` entry lists
- * them (PR Watch reads it) and the footer shows "reviewing" from 38 rows up.
+ * them (PR Watch reads it) and the footer shows "reviewing" from 39 rows up.
  *
  * Reviews run on the "review" role's default model from roles.json, or the
  * caller's model without one. `run_code_review` accepts an eligible model name
