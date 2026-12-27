@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { after, test, type TestContext } from "node:test";
 import { CustomEditor, getSelectListTheme, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Input, KeybindingsManager, stripTerminalSequences, TuiAltScreen, TUI_KEYBINDINGS, type Component, type Terminal } from "@earendil-works/pi-tui";
@@ -77,7 +78,8 @@ function session(t: TestContext) {
   };
 }
 
-const pid = process.pid;
+// What herdr-core names as the foreground pid, which isn't this process when a test runner started it.
+const pid = Number(execFileSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" }));
 const prompt = (before: string, afterCursor = "", raw = 0) => ({ pid, focus: 1, raw, before, after: afterCursor });
 const withoutAck = (found: Message[]) => found.map(({ ack: _ack, ...rest }) => rest);
 

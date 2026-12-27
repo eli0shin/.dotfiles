@@ -1,3 +1,5 @@
+import { execFileSync, spawn } from "node:child_process";
+import type { Socket } from "node:net";
 import { CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Component, Terminal, TUI } from "@earendil-works/pi-tui";
 
@@ -7,6 +9,7 @@ import type { Component, Terminal, TUI } from "@earendil-works/pi-tui";
 //   ESC ] 7173 ; pid=<pid>:focus=0:ack=<n> ESC \
 // Horde to Pi, answered at once with ack=<n>:
 //   ESC ] 7173 ; ? <n> ESC \
+// <pid> is what herdr-core names as the terminal's foreground pid while Pi has it: the leader of Pi's process group.
 
 const WIDGET = "prompt-text";
 const REACH = 256;
@@ -44,8 +47,32 @@ const encode = (text: string) => Buffer.from(text.replace(/^[\udc00-\udfff]|[\ud
 // Pi draws once more after leaving the terminal to another program, so its frames alone don't mean it has it.
 const handedOver = () => process.stdin.isRaw === false;
 
-function describe(tui: PiTui): string {
-  const head = (focus: 0 | 1) => `pid=${process.pid}:focus=${focus}:ack=${answered[ACK] ?? 0}`;
+/** Pi's own pid when a shell's prompt started it; with `fish -lic pi`, which `hc run` and spawn-worker use, fish's. */
+function processGroup(): number {
+  try {
+    return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" })) || process.pid;
+  } catch {
+    return process.pid;
+  }
+}
+
+/**
+ * Has a helper say the prompt lost focus if Pi is killed. The group's leader can then go on as a shell under the pid
+ * Horde trusts. Returns how to call it off.
+ */
+function reportDeath(group: number): () => void {
+  // Its stdin ends when Pi does. In its own session, no signal to Pi's group or terminal ends it first.
+  const helper = spawn("/bin/sh", ["-c", `read -r _; printf '\\033]7173;pid=${group}:focus=0:ack=0\\033\\\\'`], {
+    stdio: ["pipe", "inherit", "ignore"], detached: true,
+  });
+  helper.on("error", () => {});
+  helper.unref();
+  (helper.stdin as Socket).unref();
+  return () => { helper.kill("SIGKILL"); };
+}
+
+function describe(tui: PiTui, group: number): string {
+  const head = (focus: 0 | 1) => `pid=${group}:focus=${focus}:ack=${answered[ACK] ?? 0}`;
   const editor = tui.getFocusedComponent();
   if (!(editor instanceof CustomEditor)) return head(0);
   const { line, col } = editor.getCursor();
@@ -75,6 +102,7 @@ export default function promptText(pi: ExtensionAPI): void {
     cleanup = undefined;
     if (ctx.mode !== "tui") return;
 
+    const group = processGroup();
     let tui: PiTui | undefined;
     let last = "";
     const send = (body: string) => {
@@ -83,11 +111,11 @@ export default function promptText(pi: ExtensionAPI): void {
     };
     const report = (again = false) => {
       if (!tui || handedOver()) return;
-      const body = describe(tui);
+      const body = describe(tui, group);
       if (again || body !== last) send(body);
     };
     const reportNoFocus = () => {
-      if (tui && !handedOver()) send(`pid=${process.pid}:focus=0:ack=${answered[ACK] ?? 0}`);
+      if (tui && !handedOver()) send(`pid=${group}:focus=0:ack=${answered[ACK] ?? 0}`);
     };
 
     // Pi draws after every change to the text, the cursor or the focus, so a widget with no lines sees them all.
@@ -97,6 +125,7 @@ export default function promptText(pi: ExtensionAPI): void {
     }, { placement: "belowEditor" });
     if (!tui) return;
 
+    const callOffDeathReport = group === process.pid ? undefined : reportDeath(group);
     const stopWatchingHandover = beforeHandover((tui as PiTui).terminal, reportNoFocus);
     const stopListening = ctx.ui.onTerminalInput((data) => {
       const question = QUESTION.exec(data);
@@ -117,6 +146,7 @@ export default function promptText(pi: ExtensionAPI): void {
       stopListening();
       stopWatchingHandover();
       reportNoFocus();
+      callOffDeathReport?.();
       tui = undefined;
     };
   });
