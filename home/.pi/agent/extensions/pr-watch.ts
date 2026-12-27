@@ -1259,7 +1259,7 @@ export function questionsLine(
   width: number,
   color: (role: "warning" | "muted", text: string) => string = (_role, text) => text,
 ): string {
-  const head = `? ${open.length} question${open.length === 1 ? "" : "s"} waiting on you`;
+  const head = `? ${open.length} question${open.length === 1 ? "" : "s"}`;
   const separator = " · ";
   const room = width - 1 - visibleWidth(head) - visibleWidth(separator);
   const newest = open.at(-1)?.question ?? "";

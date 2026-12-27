@@ -6680,11 +6680,11 @@ test("the line above the orchestrator's editor counts open questions and shows t
   await withOrchestrator(async (parent) => {
     assert.equal(parent.questionsLine(), undefined);
     await parent.askUser("Ship the fix behind a flag?");
-    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag?");
+    assert.equal(parent.questionsLine(), " ? 1 question \u00b7 Ship the fix behind a flag?");
     await parent.askUser("Retire the old endpoint?");
-    assert.equal(parent.questionsLine(), " ? 2 questions waiting on you \u00b7 Retire the old endpoint?");
+    assert.equal(parent.questionsLine(), " ? 2 questions \u00b7 Retire the old endpoint?");
     await parent.withdrawQuestion("q2");
-    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag?");
+    assert.equal(parent.questionsLine(), " ? 1 question \u00b7 Ship the fix behind a flag?");
     await writeAnswer(parent, "q1", "Yes.");
     await parent.runInboxPoll();
     assert.equal(parent.questionsLine(), undefined);
@@ -6699,7 +6699,7 @@ test("the questions line keeps its count in a narrow pane, cutting the question"
   const open = [{ question: "First?" }, { question: "Should the migration run before the deploy or after it finishes?" }];
   const line = questionsLine(open, 70);
   assert.equal(visibleWidth(line), 70);
-  assert.match(line, /^ \? 2 questions waiting on you \u00b7 Should the.*\u2026$/);
+  assert.match(line, /^ \? 2 questions \u00b7 Should the.*\u2026$/);
   for (const width of [10, 30, 45]) assert.ok(visibleWidth(questionsLine(open, width)) <= width, `width ${width}`);
 });
 
@@ -6711,7 +6711,7 @@ test("a restarted orchestrator shows its open questions from the store", async (
     await parent.withdrawQuestion("q2");
   }, { stateRoot });
   await withOrchestrator(async (parent) => {
-    assert.equal(parent.questionsLine(), " ? 1 question waiting on you \u00b7 Ship the fix behind a flag?");
+    assert.equal(parent.questionsLine(), " ? 1 question \u00b7 Ship the fix behind a flag?");
   }, { stateRoot });
 });
 
@@ -6836,7 +6836,7 @@ test("an ordinary session asks in its own store and gets each answer as an orche
     // This Pi process holds the session's store, as one holds a role.
     const claim = JSON.parse(await readFile(join(solo.stateRoot, SOLO_STORE, "holders", "session.json"), "utf8"));
     assert.deepEqual([claim.pid, claim.sessionId], [process.pid, "solo-session"]);
-    assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Keep the old flag?");
+    assert.equal(solo.questionsLine(), " ? 1 question \u00b7 Keep the old flag?");
     assert.deepEqual(solo.sentMessages, []);
 
     assert.deepEqual((await solo.askUser("Rename the column?")).details, { id: "q2" });
@@ -6944,7 +6944,7 @@ test("a restarted ordinary session shows its open questions and still gets their
   // The holder removed its claim on exit.
   await assert.rejects(stat(join(stateRoot, SOLO_STORE, "holders", "session.json")), { code: "ENOENT" });
   await withOrdinary(async (solo) => {
-    assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Keep the old flag?");
+    assert.equal(solo.questionsLine(), " ? 1 question \u00b7 Keep the old flag?");
     await answerIn(solo, SOLO_STORE, "q1", "Keep it.");
     await solo.runInboxPoll();
     assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Keep the old flag\?[\s\S]*Keep it\./);
@@ -6975,7 +6975,7 @@ test("a resumed copy of an ordinary session has no question tools and reads no a
     await solo.shutdown();
     await copy.runInboxPoll();
     assert.deepEqual(questionToolsOf(copy), ["ask_user", "withdraw_question"]);
-    assert.equal(copy.questionsLine(), " ? 1 question waiting on you \u00b7 Rename the column?");
+    assert.equal(copy.questionsLine(), " ? 1 question \u00b7 Rename the column?");
     await answerIn(copy, SOLO_STORE, "q2", "Rename it.");
     await copy.runInboxPoll();
     assert.equal(copy.sentMessages.length, 1);
@@ -7010,7 +7010,7 @@ test("questions asked before orchestrating survive promotion and stop_orchestrat
       await solo.callTool("orchestrate");
       const orchestrationId = solo.savedStates.at(-1)?.orchestrationSessionId;
       assert.ok(orchestrationId);
-      assert.equal(solo.questionsLine(), " ? 3 questions waiting on you \u00b7 Before three?");
+      assert.equal(solo.questionsLine(), " ? 3 questions \u00b7 Before three?");
 
       // The orchestration's ids continue after the session's own.
       assert.deepEqual((await solo.askUser("During?")).details, { id: "q4" });
@@ -7024,13 +7024,13 @@ test("questions asked before orchestrating survive promotion and stop_orchestrat
       assert.match(solo.sentMessages[0]!, /^<user-answer>[\s\S]*Question: Before one\?[\s\S]*Answer:\nOne\./);
       await solo.withdrawQuestion("q3", "No longer needed.");
       assert.equal((await readQuestionIn(solo, SOLO_STORE, "q3")).state, "withdrawn");
-      assert.equal(solo.questionsLine(), " ? 2 questions waiting on you \u00b7 During?");
+      assert.equal(solo.questionsLine(), " ? 2 questions \u00b7 During?");
 
       await solo.callTool("stop_orchestrating");
       const during = await readQuestionIn(solo, orchestrationId, "q4");
       assert.deepEqual([during.state, during.reason], ["withdrawn", "The orchestrator stopped orchestrating."]);
       assert.equal((await readQuestionIn(solo, SOLO_STORE, "q2")).state, "open");
-      assert.equal(solo.questionsLine(), " ? 1 question waiting on you \u00b7 Before two?");
+      assert.equal(solo.questionsLine(), " ? 1 question \u00b7 Before two?");
 
       await answerIn(solo, SOLO_STORE, "q2", "Two.");
       await solo.runInboxPoll();
