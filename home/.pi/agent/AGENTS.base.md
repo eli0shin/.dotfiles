@@ -4,6 +4,7 @@
 - Resolve merge and rebase conflicts by hand: read both sides of each conflict, edit the file, and check the result before continuing. Never write a script to resolve conflicts.
 - A failing or flaky test means something is broken, and fixing it is part of the work. Who caused it decides only which PR carries the fix: a failure already on `main` gets its own PR, in a repo Eli's team owns. Fix a flake by finding its cause in the test, the app, or the environment. You're done when every test you ran passes on its first attempt.
 - Never load or stress test on Eli's machine, unless Eli explicitly approves it.
+- Never have more than one simulator running on Eli's Mac, counting every agent's. Check `xcrun simctl list devices booted` before booting one, and shut yours down when you're done with it.
 - Write to people as Eli, in Slack, email or any other message, only with his specific authority for that message or a handoff he asked you to run. Watching a conversation grants none, not even for a thanks.
 - Prefer `rg` over `find`.
 - Never run `find ..` or recursively search the user’s home directory.
