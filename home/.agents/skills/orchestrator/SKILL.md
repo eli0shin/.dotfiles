@@ -211,12 +211,13 @@ After each merge, follow the repository's demonstrated tracker resolution proces
 3. Run `tickets done <ticket-name>` so downstream blockers are removed.
 4. Update parent or map bookkeeping required by tracker instructions.
 5. Run `tickets lint`.
-6. In the worker's repo, run `repos clean --no-focus <ticket-name>`. It removes the merged worktree and closes the worker's session and space, so this one command is the whole cleanup.
-7. Run `git pull` to pull in the changes from the merged PR
-8. Reconcile every remaining open worker PR with one-shot `gh pr list`/`gh pr view` calls, since a landing merge may change PR state without producing a PR Watch event. When the merge took the bottom of a stack, rebase the rest of the stack (above) before anything else. After a stack merge, do steps 2–6 for every PR it merged, then this step once. Apply the merge compatibility gate to PRs that are otherwise ready to merge; leave other PRs in their normal event-driven flow.
-9. Find and spawn the newly unblocked frontier immediately.
+6. Delete the build output the worker left outside its worktree: its folders in `/tmp`, Xcode DerivedData, and the simulators and Docker images it made for this work. Ask the worker with `message-worker` when you can't tell what is its own. Keep what an open ticket or a running session still uses.
+7. In the worker's repo, run `repos clean --no-focus <ticket-name>`. It removes the merged worktree and closes the worker's session and space.
+8. Run `git pull` to pull in the changes from the merged PR
+9. Reconcile every remaining open worker PR with one-shot `gh pr list`/`gh pr view` calls, since a landing merge may change PR state without producing a PR Watch event. When the merge took the bottom of a stack, rebase the rest of the stack (above) before anything else. After a stack merge, do steps 2–7 for every PR it merged, then this step once. Apply the merge compatibility gate to PRs that are otherwise ready to merge; leave other PRs in their normal event-driven flow.
+10. Find and spawn the newly unblocked frontier immediately.
 
-This step is complete when tracker evidence is recorded, the worker is cleaned up successfully, lint passes, remaining PRs have been reconciled, and every newly executable ticket has a worker. Then yield.
+This step is complete when tracker evidence is recorded, the worker and its build output are cleaned up, lint passes, remaining PRs have been reconciled, and every newly executable ticket has a worker. Then yield.
 
 ## Recovery
 
