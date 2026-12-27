@@ -2,7 +2,8 @@
   "worker": {
     "default": "claude-bridge/claude-opus-5-6",
     "eligible": [
-      "claude-bridge/claude-opus-5-6"
+      "claude-bridge/claude-opus-5-6",
+      "openai-codex/gpt-6.3-astra"
     ]
   },
   "review": {
