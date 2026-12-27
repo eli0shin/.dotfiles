@@ -1253,21 +1253,20 @@ function sortedQuestions(questions: OpenQuestion[]): OpenQuestion[] {
 }
 
 // The line above a session's editor while it has open questions:
-// the count, the newest question cut to fit, and where to answer.
+// the count and the newest question, cut to fit.
 export function questionsLine(
   open: Array<Pick<Question, "question">>,
   width: number,
-  color: (role: "warning" | "muted" | "dim", text: string) => string = (_role, text) => text,
+  color: (role: "warning" | "muted", text: string) => string = (_role, text) => text,
 ): string {
   const head = `? ${open.length} question${open.length === 1 ? "" : "s"} waiting on you`;
-  const tail = " · ctrl-g a in Horde";
   const separator = " · ";
-  const room = width - 1 - visibleWidth(head) - visibleWidth(separator) - visibleWidth(tail);
+  const room = width - 1 - visibleWidth(head) - visibleWidth(separator);
   const newest = open.at(-1)?.question ?? "";
   if (room < 8) return truncateToWidth(` ${color("warning", head)}`, width);
   // Cut by hand: truncateToWidth resets styling before its ellipsis.
   const shown = visibleWidth(newest) > room ? `${sliceByColumn(newest, 0, room - 1, true)}…` : newest;
-  return ` ${color("warning", head)}${color("muted", `${separator}${shown}`)}${color("dim", tail)}`;
+  return ` ${color("warning", head)}${color("muted", `${separator}${shown}`)}`;
 }
 
 function notificationLabel({
