@@ -275,7 +275,9 @@ class DailyEvidenceTests(Harness):
         self.fixtures["chats"] = [chat]
         # What the Mac recorded of its reminders has nothing here to close it.
         write(self.workbench / NAME / "ledger.json", json.dumps({"version": 1, "events": [], "sources": {"reminders": {"state": "ok"}},
-              "items": {"reminder:old": {"kind": "reminder", "state": "open", "title": "Old", "facts": {}}}}))
+              "items": {"reminder:old": {"kind": "reminder", "state": "open", "title": "Old", "facts": {}},
+                        "mail:old": {"key": "mail:old", "kind": "mail", "state": "open", "title": "Mail from Kim: Older", "url": "apple mail export k@x", "activity": "2026-12-16T12:00:00Z",
+                                     "facts": {"thread": "older", "id": "k@x"}}}}))
         self.git("add", "-A")
         self.git("commit", "-qm", "from the Mac")
         result = self.refresh("2026-12-18T15:30:00Z")
@@ -286,6 +288,7 @@ class DailyEvidenceTests(Harness):
         titles = {i["title"] for i in self.ledger()["items"].values()}
         self.assertTrue({"Mail from Sam Rivera: Budget numbers", "Mail from Bank: Payment due", "Mail from New Shop: Hello", "WhatsApp from Dana", "Standup"} <= titles, titles)
         self.assertFalse({"Mail from Shop: Half off", "Old"} & titles)
+        self.assertEqual(self.item("mail:old")["url"], "tbird mail export k@x")
         kinds = {i["title"]: i["kind"] for i in self.ledger()["items"].values()}
         self.assertEqual((kinds["Mail from Sam Rivera: Budget numbers"], kinds["Mail from Bank: Payment due"]), ("mail", "mail-notice"))
 
@@ -298,6 +301,13 @@ class DailyEvidenceTests(Harness):
         self.assertNotIn("are you coming", json.dumps(told))
         self.refresh("2026-12-18T16:30:00Z")
         self.assertFalse([e for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:30:00Z"])
+
+        # An account that gets mail daily and stopped is a gap, whatever arrives in the others.
+        self.fixtures["mail"] += [{"id": f"d{day}", "date_iso": f"2026-12-{day}T12:00:00Z", "from": "Sam <sam@example.com>", "subject": f"Day {day}",
+                                   "account": "daily@example.com", **flags(False, False)} for day in range(12, 18)]
+        self.refresh("2026-12-18T16:45:00Z")
+        self.assertEqual(self.ledger()["sources"]["mail"]["state"], "incomplete")
+        self.assertIn("daily@example.com", self.ledger()["sources"]["mail"]["error"])
 
         self.fixtures["sync_down"] = True
         self.refresh("2026-12-18T17:00:00Z")

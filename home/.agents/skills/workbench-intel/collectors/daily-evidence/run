@@ -342,6 +342,14 @@ def drop_reminders(ledger: dict) -> None:
     ledger["sources"] = {name: s for name, s in (ledger.get("sources") or {}).items() if name != "reminders"}
 
 
+def use_this_machines_mail(ledger: dict) -> None:
+    """An item names the command that opens its mail, and another machine may have recorded it."""
+    other = "tbird" if MAC else "apple"
+    for item in (ledger.get("items") or {}).values():
+        if str(item.get("url") or "").startswith(f"{other} mail export "):
+            item["url"] = MAIL_APP + item["url"][len(other):]
+
+
 def drop_retired(ledger: dict) -> None:
     """Items of kinds an earlier collector recorded and this one doesn't leave the ledger with their changes."""
     retired = ("said", "channel-post", "covering-pr")
@@ -1014,6 +1022,18 @@ def mail_classes(since: datetime) -> dict[str, dict]:
             for ident, automated, unwanted, listed in rows if ident}
 
 
+def quiet_accounts(found: list[dict], now: datetime) -> list[tuple[str, datetime]]:
+    """Accounts that get mail every day and have had none for one, each with its last message's time. The
+    other accounts' new mail would otherwise hide that Thunderbird can no longer sign in to this one."""
+    arrived: dict[str, list[datetime]] = {}
+    for message in found:
+        at = parse(message.get("date_iso"))
+        if at:
+            arrived.setdefault(message.get("account") or "", []).append(at)
+    return [(name, max(times)) for name, times in sorted(arrived.items())
+            if now - max(times) > MAIL_STALE and len({at.astimezone(EASTERN).date() for at in times}) >= 5]
+
+
 def sender_classes(workbench: Path, found: list[dict]) -> dict[str, dict]:
     """mail_classes, where no Mail classes anything: from the message's own headers and what Mail made of
     its sender's earlier mail. `mail-senders.json` holds that per address, as [messages, a machine's,
@@ -1055,6 +1075,10 @@ def collect_mail(run: Run) -> None:
     if len(found) >= MAIL_READ:
         run.sources["mail"] = {"state": "incomplete", "through": iso(since),
                                "error": f"read only the newest {MAIL_READ} messages of the last {days} days"}
+    quiet = [] if MAC else quiet_accounts(found, run.now)
+    if quiet and "mail" not in run.sources:
+        last, names = min(at for _, at in quiet), ", ".join(name for name, _ in quiet)
+        run.sources["mail"] = {"state": "incomplete", "through": iso(last), "error": f"nothing new in {names} since {eastern(last)}: Thunderbird may be signed out of it"}
     classes = mail_classes(since - OVERLAP) if MAC else sender_classes(run.workbench, found)
     left_out_senders = mail_left_out()
     sent, received = [], []
@@ -1805,6 +1829,7 @@ def main() -> int:
     whatsapp = whatsapp_on()
     if not whatsapp:
         drop_whatsapp(ledger)
+    use_this_machines_mail(ledger)
     if not MAC:
         drop_reminders(ledger)
     drop_retired(ledger)
