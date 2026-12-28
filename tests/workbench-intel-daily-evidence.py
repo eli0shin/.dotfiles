@@ -76,7 +76,9 @@ elif tool == "slackcli":
     elif args[:2] == ["conversations", "read"]:
         out = {"messages": fx["threads"].get(f"{args[2]}:{opt('--thread-ts')}", [])}
 elif tool in ("apple", "tbird"):
-    if args[:2] == ["mail", "search"]:
+    if args == ["status", "--json"]:
+        out = {"running": True, "mail": fx.get("tbird_mail", [])}
+    elif args[:2] == ["mail", "search"]:
         # Gmail: no message is under inbox or sent. The newest is in a wide search too, unless that finds nothing.
         out = fx["newest"] if opt("--limit") == "1" else fx["mail"] and fx["mail"] + fx["newest"] if "--mailbox" not in args else []
     elif args[:2] == ["mail", "accounts"]:
@@ -186,7 +188,7 @@ READS = [
     ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "view"),
     ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
     ("apple", "whatsapp", "status"), ("apple", "whatsapp", "chats"), ("apple", "whatsapp", "export"),
-    ("tbird", "mail", "search"), ("tbird", "mail", "accounts"), ("tbird", "calendar", "events"), ("wacli", "--read-only", "--json"),
+    ("tbird", "status", "--json"), ("tbird", "mail", "search"), ("tbird", "mail", "accounts"), ("tbird", "calendar", "events"), ("wacli", "--read-only", "--json"),
 ]
 
 
@@ -277,7 +279,10 @@ class DailyEvidenceTests(Harness):
         write(self.workbench / NAME / "ledger.json", json.dumps({"version": 1, "events": [], "sources": {"reminders": {"state": "ok"}},
               "items": {"reminder:old": {"kind": "reminder", "state": "open", "title": "Old", "facts": {}},
                         "mail:old": {"key": "mail:old", "kind": "mail", "state": "open", "title": "Mail from Kim: Older", "url": "apple mail export k@x", "activity": "2026-12-16T12:00:00Z",
-                                     "facts": {"thread": "older", "id": "k@x"}}}}))
+                                     "facts": {"thread": "older", "id": "k@x"}},
+                        "event:mac:2026-12-18": {"key": "event:mac:2026-12-18", "kind": "event", "state": "open", "title": "Design review", "facts": {"start": "2026-12-18T19:00:00Z"}},
+                        "event:cut:2026-12-18": {"key": "event:cut:2026-12-18", "kind": "event", "state": "open", "title": "Cut", "facts": {"start": "2026-12-18T20:00:00Z"}},
+                        "whatsapp:mac": {"key": "whatsapp:mac", "kind": "whatsapp", "state": "open", "title": "WhatsApp from Dana", "activity": "2026-12-17T14:00:00Z", "facts": {}}}}))
         self.git("add", "-A")
         self.git("commit", "-qm", "from the Mac")
         result = self.refresh("2026-12-18T15:30:00Z")
@@ -289,6 +294,10 @@ class DailyEvidenceTests(Harness):
         self.assertTrue({"Mail from Sam Rivera: Budget numbers", "Mail from Bank: Payment due", "Mail from New Shop: Hello", "WhatsApp from Dana", "Standup"} <= titles, titles)
         self.assertFalse({"Mail from Shop: Half off", "Old"} & titles)
         self.assertEqual(self.item("mail:old")["url"], "tbird mail export k@x")
+        # The Mac's ID for an event or a chat that is still there is no cancelled event and no lost chat.
+        self.assertIsNone(self.item("event:mac:2026-12-18"))
+        self.assertIsNone(self.item("whatsapp:mac"))
+        self.assertEqual([e["key"] for e in self.ledger()["events"] if e["change"] == "gone"], ["event:cut:2026-12-18"])
         kinds = {i["title"]: i["kind"] for i in self.ledger()["items"].values()}
         self.assertEqual((kinds["Mail from Sam Rivera: Budget numbers"], kinds["Mail from Bank: Payment due"]), ("mail", "mail-notice"))
 
@@ -301,6 +310,13 @@ class DailyEvidenceTests(Harness):
         self.assertNotIn("are you coming", json.dumps(told))
         self.refresh("2026-12-18T16:30:00Z")
         self.assertFalse([e for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:30:00Z"])
+
+        # Gmail's All Mail holds everything, so an account is read only as far as it is.
+        account = lambda whole: [{"account": "eli@example.com", "newest": "2026-12-18T15:20:00Z", "all_mail_newest": whole}]
+        for whole, state in ((None, "incomplete"), ("2026-12-18T12:00:00Z", "incomplete"), ("2026-12-18T15:10:00Z", "ok")):
+            self.fixtures["tbird_mail"] = account(whole)
+            self.refresh(f"2026-12-18T16:{31 + ['incomplete', 'ok'].index(state) * 3 + bool(whole)}:00Z")
+            self.assertEqual(self.ledger()["sources"]["mail"]["state"], state, whole)
 
         # An account that gets mail daily and stopped is a gap, whatever arrives in the others.
         self.fixtures["mail"] += [{"id": f"d{day}", "date_iso": f"2026-12-{day}T12:00:00Z", "from": "Sam <sam@example.com>", "subject": f"Day {day}",

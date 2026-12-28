@@ -38,6 +38,7 @@ OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmle
 KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
+ALL_MAIL_LAG = timedelta(hours=1)  # Thunderbird is told of new inbox mail at once, and asks for All Mail every 5 minutes
 MAIL_NOTICE_DAYS = 3  # mail no one can answer (a bill, a shipment, a due date) is kept this long
 MAIL_READ = 5000  # messages per run, newest first; a week of all mailboxes is about a thousand
 WHATSAPP_STALE = timedelta(days=1)
@@ -1022,16 +1023,22 @@ def mail_classes(since: datetime) -> dict[str, dict]:
             for ident, automated, unwanted, listed in rows if ident}
 
 
-def quiet_accounts(found: list[dict], now: datetime) -> list[tuple[str, datetime]]:
-    """Accounts that get mail every day and have had none for one, each with its last message's time. The
-    other accounts' new mail would otherwise hide that Thunderbird can no longer sign in to this one."""
+def accounts_behind(found: list[dict], now: datetime) -> list[tuple[str, datetime | None]]:
+    """What Thunderbird hasn't fetched, which the other accounts' new mail would otherwise hide: why, and
+    the time up to which the account's mail is known. Either its All Mail, which holds everything, lags the
+    account's other mailboxes, or an account that gets mail every day has had none for one."""
+    behind = []
+    for account in command(["tbird", "status", "--json"]).get("mail") or []:
+        newest, whole = parse(account.get("newest")), parse(account.get("all_mail_newest"))
+        if "all_mail_newest" in account and (not whole or (newest and newest - whole > ALL_MAIL_LAG)):
+            behind.append((f"All Mail of {account['account']} is " + (f"read only up to {eastern(whole)}" if whole else "still downloading"), whole))
     arrived: dict[str, list[datetime]] = {}
     for message in found:
         at = parse(message.get("date_iso"))
         if at:
             arrived.setdefault(message.get("account") or "", []).append(at)
-    return [(name, max(times)) for name, times in sorted(arrived.items())
-            if now - max(times) > MAIL_STALE and len({at.astimezone(EASTERN).date() for at in times}) >= 5]
+    return behind + [(f"nothing new in {name} since {eastern(max(times))}: Thunderbird may be signed out of it", max(times)) for name, times in sorted(arrived.items())
+                     if now - max(times) > MAIL_STALE and len({at.astimezone(EASTERN).date() for at in times}) >= 5]
 
 
 def sender_classes(workbench: Path, found: list[dict]) -> dict[str, dict]:
@@ -1075,10 +1082,10 @@ def collect_mail(run: Run) -> None:
     if len(found) >= MAIL_READ:
         run.sources["mail"] = {"state": "incomplete", "through": iso(since),
                                "error": f"read only the newest {MAIL_READ} messages of the last {days} days"}
-    quiet = [] if MAC else quiet_accounts(found, run.now)
-    if quiet and "mail" not in run.sources:
-        last, names = min(at for _, at in quiet), ", ".join(name for name, _ in quiet)
-        run.sources["mail"] = {"state": "incomplete", "through": iso(last), "error": f"nothing new in {names} since {eastern(last)}: Thunderbird may be signed out of it"}
+    behind = [] if MAC else accounts_behind(found, run.now)
+    if behind and "mail" not in run.sources:
+        run.sources["mail"] = {"state": "incomplete", "through": iso(max(since, min(at or since for _, at in behind))),
+                               "error": "; ".join(why for why, _ in behind)[:300]}
     classes = mail_classes(since - OVERLAP) if MAC else sender_classes(run.workbench, found)
     left_out_senders = mail_left_out()
     sent, received = [], []
@@ -1302,7 +1309,9 @@ def collect_whatsapp(run: Run) -> None:
         chat = by_key.get(key)
         if key in run.whatsapp_reads or key in pending:
             continue
-        if not chat:
+        if not chat and any(f"WhatsApp from {c.get('title')}" == known[key].get("title") for c in by_key.values()):
+            del run.previous[key]  # the same chat, under the other ID WhatsApp has for a person, from another machine
+        elif not chat:
             run.updates.append({"key": key, "state": "gone", "resolution": "no longer in this machine's WhatsApp"})
         elif chat.get("archived"):
             run.updates.append({"key": key, "state": "gone", "resolution": "archived in WhatsApp"})
@@ -1345,10 +1354,14 @@ def collect_calendar(run: Run) -> None:
             "expires": iso(datetime.combine(today + timedelta(days=1), datetime.min.time(), EASTERN)),
             "facts": {"start": iso(start), "end": iso(end), "status": event.get("my_status")},
         })
+    # Another machine's calendar app gave the same event another ID: that one is this one, not a cancelled event.
+    now_on = {(u["kind"], u["title"], u["facts"]["start"]) for u in run.updates if u["key"] in seen}
     for kind in ("event", "ooo"):
         for key, item in run.open_previous(kind).items():
             start = parse(item.get("facts", {}).get("start"))
-            if key not in seen and start and start > run.now:
+            if key not in seen and (kind, item.get("title"), iso(start)) in now_on:
+                del run.previous[key]
+            elif key not in seen and start and start > run.now:
                 run.updates.append({"key": key, "state": "gone", "resolution": "removed from the calendar"})
 
 

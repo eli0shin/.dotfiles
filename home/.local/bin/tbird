@@ -602,6 +602,15 @@ def cmd_calendars(_args, _profile, prefs) -> int:
 # --- status -----------------------------------------------------------------
 
 
+def all_mail(db, account: dict) -> dict:
+    """For a Gmail account, how far its All Mail is stored. Every message but trash and spam is in it, and
+    for many it is the only place, so an account is whole only as far as All Mail is."""
+    if not any(p.name in ("All Mail.msf", "All Mail") for p in account["directory"].rglob("All Mail*")):
+        return {}
+    newest = db.execute("SELECT max(m.date) FROM messages m JOIN files f ON f.id = m.file WHERE f.account = ? AND f.mailbox = 'All Mail'", (account["name"],)).fetchone()[0]
+    return {"all_mail_newest": moment(newest).strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None}
+
+
 def running(profile: Path) -> bool:
     """Whether Thunderbird has this profile open. Its `lock` link names the process that does."""
     try:
@@ -622,7 +631,7 @@ def cmd_status(args, profile, prefs) -> int:
     mail = []
     for account in accounts:
         count, newest = db.execute("SELECT count(DISTINCT m.id), max(m.date) FROM messages m JOIN files f ON f.id = m.file WHERE f.account = ?", (account["name"],)).fetchone()
-        mail.append({"account": account["name"], "messages": count, "newest": moment(newest).strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None})
+        mail.append({"account": account["name"], "messages": count, "newest": moment(newest).strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None, **all_mail(db, account)})
     data = {"profile": str(profile), "running": running(profile), "mail": mail,
             "calendars": [{**c, "stored": i in stored} for i, c in calendars(prefs).items()]}
     if args.json:
@@ -630,7 +639,8 @@ def cmd_status(args, profile, prefs) -> int:
         return 0
     print(f"Thunderbird is {'running' if data['running'] else 'not running, so nothing new arrives'}")
     for m in mail:
-        print(f"mail  {m['account']}: {m['messages']} messages, newest {m['newest'] or 'none'}")
+        print(f"mail  {m['account']}: {m['messages']} messages, newest {m['newest'] or 'none'}"
+              + (f"; All Mail up to {m['all_mail_newest'] or 'nothing yet, still downloading'}" if "all_mail_newest" in m else ""))
     for c in data["calendars"]:
         print(f"calendar  {c['name']} ({c['account'] or c['type']}): {'stored' if c['stored'] else 'no events stored'}")
     return 0

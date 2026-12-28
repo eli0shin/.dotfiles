@@ -106,6 +106,12 @@ class TbirdTests(unittest.TestCase):
         self.assertEqual(self.ids(""), ["n@x", "late@x", "p@x"])  # by when it arrived
         self.assertEqual(json.loads(self.run_it("mail", "accounts", "--json")), [{"name": "eli@example.com", "addresses": ["eli@example.com"]}])
         self.run_it("mail", "export", "missing@x", code=1)
+        account = lambda: json.loads(self.run_it("status", "--json"))["mail"][0]
+        self.assertNotIn("all_mail_newest", account())
+        (self.box / "[Gmail].sbd/All Mail.msf").touch()  # known to Thunderbird, and not a message of it here yet
+        self.assertIsNone(account()["all_mail_newest"])
+        self.folder("[Gmail].sbd/All Mail", message("n@x", "News", 1))
+        self.assertEqual(account()["all_mail_newest"], account()["newest"])
 
     def test_attachments_are_saved_inside_the_directory_and_never_over_a_file(self):
         body = ('--B\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n--B\r\nContent-Type: application/pdf\r\n'

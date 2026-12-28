@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Keep the Chief of Staff's mail, calendar and WhatsApp arriving on omarchy, where no Mac
 # app fetches them: Thunderbird for Gmail and Google Calendar (read with `tbird`), and
-# `wacli sync` for WhatsApp once a phone has linked it (`wacli auth`).
+# `wacli sync` for WhatsApp once a phone has linked it (`wacli auth`). And start herdr-core at
+# boot: it reopens the terminals it kept, where the Chief's Pi session resumes
+# (conf.d/hc-pi-resume.fish), so a power cut while Eli is away doesn't end it.
 #
-# `install` (the default, run by `dot service start`) installs both as systemd user
-# services that come back after a crash, a closed window or a reboot. A machine without
-# Thunderbird in ~/.local/opt (a Mac, devbox) gets neither.
+# Run by `dot service start`. The first two come back after a crash or a closed window. A
+# machine without Thunderbird in ~/.local/opt (a Mac, devbox) gets none of them.
 set -euo pipefail
 
 [[ "$(uname -s)" == Linux ]] || exit 0
@@ -52,6 +53,25 @@ WantedBy=default.target
 EOF
 }
 
+# Terminals get the desktop's variables from the core's environment, so it waits for the
+# desktop, though not forever: without one the Chief is still reachable. `hc server start`
+# leaves a running core alone.
+core_unit() {
+    cat <<EOF
+[Unit]
+Description=Start herdr-core at boot, which reopens its kept terminals
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in \$(seq 60); do systemctl --user --quiet is-active graphical-session.target && break; sleep 1; done'
+ExecStart=/bin/sh -c 'export \$(systemctl --user show-environment | grep -E "^(WAYLAND_DISPLAY|DISPLAY|HYPRLAND_INSTANCE_SIGNATURE|XDG_CURRENT_DESKTOP)=") PATH="$HOME/.local/bin:\$PATH"; exec $login_shell -l -c "hc server start"'
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
 # Installs $2 as the user service $1, and starts it when it isn't running.
 install_unit() {
     local name=$1 content=$2 path="$unit_dir/$1.service"
@@ -84,6 +104,8 @@ EOF
     done
 }
 
+login_shell=$(getent passwd "$(id -un)" | cut -d: -f7)
+install_unit herdr-core-boot "$(core_unit)"
 thunderbird_settings
 install_unit thunderbird "$(thunderbird_unit)"
 if wacli=$(command -v wacli); then

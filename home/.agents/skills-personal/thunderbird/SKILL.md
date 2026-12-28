@@ -24,7 +24,7 @@ tbird calendar events --from 2027-01-03 --to 2027-01-15 --json
 
 ## Writing
 
-Through `browse`, in omarchy's Chrome, which is signed in to all three accounts. The number in the address picks the account; check the account shown on the page before you save.
+Through `browse`, in omarchy's Chrome, which is signed in to all three accounts. The number in the address picks the account; check the account shown on the page before you save. After a reboot no Chrome is running, and `browse` finds no browser: start it with `systemd-run --user --collect google-chrome-stable`.
 
 | Account | Calendar | Mail |
 |---|---|---|
