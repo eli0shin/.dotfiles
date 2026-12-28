@@ -32,3 +32,6 @@ extensions/**/*-local.*
 !mcp.base.json
 !mcp.personal.json
 !mcp.work.json
+
+# Links Omarchy makes to its own files on omarchy
+extensions/omarchy

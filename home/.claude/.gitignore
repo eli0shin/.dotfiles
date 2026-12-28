@@ -18,3 +18,7 @@
 !skills/
 !skills/**
 skills/synced/
+
+# Links Omarchy makes to its own files on omarchy
+skills/omarchy
+skills/omarchy-*
