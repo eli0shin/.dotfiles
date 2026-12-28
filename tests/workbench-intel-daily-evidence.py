@@ -7,6 +7,7 @@ log every call. Nothing reaches a real service.
 """
 
 import copy
+import hashlib
 import importlib.util
 import json
 import shlex
@@ -287,6 +288,15 @@ class DailyEvidenceTests(Harness):
                         **from_mac("whatsapp:mac", "Dana", "2026-12-17T14:00:00Z"), **from_mac("whatsapp:lee", "Lee", "2026-12-14T14:00:00Z"),
                         **from_mac("whatsapp:number", "+44\xa07700\xa0900123", "2026-12-14T14:00:00Z"),
                         **from_mac("whatsapp:kim", "Kim", "2026-12-14T14:00:00Z")}}))
+        # A chat answered here before it went on at the Mac, and one Eli muted there.
+        key = lambda ident: "whatsapp:" + hashlib.sha1(f"{ident}@s.whatsapp.net".encode()).hexdigest()[:12]
+        ledger = json.loads((self.workbench / NAME / "ledger.json").read_text())
+        ledger["items"][key(8)] = {"key": key(8), "kind": "whatsapp", "state": "replied", "title": "WhatsApp from Lee", "url": "wacli x", "activity": "2026-12-08T14:00:00Z",
+                                   "updated": "2026-12-08T15:00:00Z", "facts": {}, "evidence": {"state": "replied"}}
+        ledger["items"] |= from_mac("whatsapp:0123456789ab", "Ola", "2026-12-14T14:00:00Z")
+        self.fixtures["chats"].append({"id": 9, "title": "Ola", "wacli": [say("D1", "2026-12-14T14:00:00Z", "hey")]})
+        write(self.workbench / NAME / "ledger.json", json.dumps(ledger))
+        write(self.workbench / NAME / "corrections.md", "- 2026-12-18T12:00:00Z `whatsapp:0123456789ab` mute\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "from the Mac")
         result = self.refresh("2026-12-18T15:30:00Z")
@@ -300,9 +310,11 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.item("mail:old")["url"], "tbird mail export k@x")
         # The Mac's ID for an event or a chat that is still there is no cancelled event and no lost chat.
         self.assertIsNone(self.item("event:mac:2026-12-18"))
-        open_chats = sorted((i["title"], i["key"] == "whatsapp:kim") for i in self.ledger()["items"].values() if i["kind"] == "whatsapp" and i["state"] == "open")
+        open_chats = sorted((i["title"], i["key"] == "whatsapp:kim") for i in self.ledger()["items"].values() if i["kind"] == "whatsapp" and i["state"] == "open" and not i.get("muted"))
         self.assertEqual(open_chats, [("WhatsApp from +44\xa07700\xa0900123", False), ("WhatsApp from Dana", False), ("WhatsApp from Kim", True), ("WhatsApp from Lee", False)])
         self.assertIsNone(self.item("whatsapp:number"))
+        self.assertTrue(self.item(key(9))["muted"])
+        self.assertNotIn("Ola", self.digest())
         self.assertIsNone(self.item("whatsapp:mac"))
         self.assertIsNone(self.item("whatsapp:lee"))
         self.assertTrue(next(i["url"] for i in self.ledger()["items"].values() if i["title"] == "WhatsApp from Lee").startswith("wacli "))
@@ -320,11 +332,11 @@ class DailyEvidenceTests(Harness):
         self.refresh("2026-12-18T16:30:00Z")
         self.assertFalse([e for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:30:00Z"])
 
-        # Gmail's All Mail holds everything, so an account is read only as far as it is.
+        # Mail that skips the inbox is only in Gmail's All Mail, so an account is a gap until some of it is stored.
         account = lambda whole: [{"account": "eli@example.com", "newest": "2026-12-18T15:20:00Z", "all_mail_newest": whole}]
-        for whole, state in ((None, "incomplete"), ("2026-12-18T12:00:00Z", "incomplete"), ("2026-12-18T15:10:00Z", "ok")):
+        for whole, state in ((None, "incomplete"), ("2026-12-16T12:00:00Z", "ok")):
             self.fixtures["tbird_mail"] = account(whole)
-            self.refresh(f"2026-12-18T16:{31 + ['incomplete', 'ok'].index(state) * 3 + bool(whole)}:00Z")
+            self.refresh(f"2026-12-18T16:{35 if whole else 31}:00Z")
             self.assertEqual(self.ledger()["sources"]["mail"]["state"], state, whole)
 
         # An account that gets mail daily and stopped is a gap, whatever arrives in the others.

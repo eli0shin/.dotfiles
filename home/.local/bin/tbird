@@ -615,8 +615,9 @@ def cmd_calendars(_args, _profile, prefs) -> int:
 
 
 def all_mail(db, account: dict) -> dict:
-    """For a Gmail account, how far its All Mail is stored. Every message but trash and spam is in it, and
-    for many it is the only place, so an account is whole only as far as All Mail is."""
+    """For a Gmail account, the newest message stored under All Mail, or None while none is. Many messages
+    are nowhere else, so without it the account isn't whole. Thunderbird stores a message once, so one that
+    is in the inbox too isn't under All Mail, whose newest can be days older than the account's."""
     if not any(p.name in ("All Mail.msf", "All Mail") for p in account["directory"].rglob("All Mail*")):
         return {}
     newest = db.execute("SELECT max(m.date) FROM messages m JOIN files f ON f.id = m.file WHERE f.account = ? AND f.mailbox = 'All Mail'", (account["name"],)).fetchone()[0]
@@ -652,7 +653,7 @@ def cmd_status(args, profile, prefs) -> int:
     print(f"Thunderbird is {'running' if data['running'] else 'not running, so nothing new arrives'}")
     for m in mail:
         print(f"mail  {m['account']}: {m['messages']} messages, newest {m['newest'] or 'none'}"
-              + (f"; All Mail up to {m['all_mail_newest'] or 'nothing yet, still downloading'}" if "all_mail_newest" in m else ""))
+              + ("; All Mail is still downloading" if "all_mail_newest" in m and not m["all_mail_newest"] else ""))
     for c in data["calendars"]:
         print(f"calendar  {c['name']} ({c['account'] or c['type']}): {'stored' if c['stored'] else 'no events stored'}")
     return 0

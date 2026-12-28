@@ -38,7 +38,6 @@ OVERLAP = timedelta(minutes=15)  # search indexes lag; keys make re-reads harmle
 KEEP_DAYS = 14  # closed items (resolved, replied, gone) stay in the ledger this long
 EVENT_DAYS = 3
 MAIL_STALE = timedelta(days=1)
-ALL_MAIL_LAG = timedelta(hours=1)  # Thunderbird is told of new inbox mail at once, and asks for All Mail every 5 minutes
 MAIL_NOTICE_DAYS = 3  # mail no one can answer (a bill, a shipment, a due date) is kept this long
 MAIL_READ = 5000  # messages per run, newest first; a week of all mailboxes is about a thousand
 WHATSAPP_STALE = timedelta(days=1)
@@ -1029,13 +1028,12 @@ def mail_classes(since: datetime) -> dict[str, dict]:
 
 def accounts_behind(found: list[dict], now: datetime) -> list[tuple[str, datetime | None]]:
     """What Thunderbird hasn't fetched, which the other accounts' new mail would otherwise hide: why, and
-    the time up to which the account's mail is known. Either its All Mail, which holds everything, lags the
-    account's other mailboxes, or an account that gets mail every day has had none for one."""
+    the time up to which the account's mail is known. Either none of its All Mail is stored, as in the first
+    download, or an account that gets mail every day has had none for one."""
     behind = []
     for account in command(["tbird", "status", "--json"]).get("mail") or []:
-        newest, whole = parse(account.get("newest")), parse(account.get("all_mail_newest"))
-        if "all_mail_newest" in account and (not whole or (newest and newest - whole > ALL_MAIL_LAG)):
-            behind.append((f"All Mail of {account['account']} is " + (f"read only up to {eastern(whole)}" if whole else "still downloading"), whole))
+        if "all_mail_newest" in account and not account["all_mail_newest"]:
+            behind.append((f"All Mail of {account['account']} is still downloading", None))
     arrived: dict[str, list[datetime]] = {}
     for message in found:
         at = parse(message.get("date_iso"))
@@ -1048,7 +1046,7 @@ def accounts_behind(found: list[dict], now: datetime) -> list[tuple[str, datetim
 def sender_classes(workbench: Path, found: list[dict]) -> dict[str, dict]:
     """mail_classes, where no Mail classes anything: from the message's own headers and what Mail made of
     its sender's earlier mail. `mail-senders.json` holds that per address, as [messages, a machine's,
-    promotions]; it was counted on the Mac, over a year. Bulk mail from a sender it doesn't know is kept,
+    promotions]; it was counted on the Mac, from the last 90 days of mail that Mail had classed. Bulk mail from a sender it doesn't know is kept,
     since a stray promotion costs less than a missed bill."""
     try:
         senders = json.loads((workbench / OUT / MAIL_SENDERS).read_text())
@@ -1247,8 +1245,10 @@ def collect_whatsapp(run: Run) -> None:
         same = [k for k, c in by_key.items() if key not in by_key and (c.get("title") == title or (number and c["jid"] == f"{number}@s.whatsapp.net"))]
         if len(same) == 1:
             moved, chat = run.previous.pop(key), by_key[same[0]]
-            run.previous.setdefault(same[0], {**moved, "key": same[0], "url": whatsapp_command(chat),
-                                              "facts": {**(moved.get("facts") or {}), "jid": chat["jid"], "chat_id": chat["id"]}})
+            here = run.previous.get(same[0])
+            if not here or here.get("state") != "open" or (parse(here.get("activity")) or run.since) < (parse(moved.get("activity")) or run.since):
+                run.previous[same[0]] = {**moved, "key": same[0], "was": key, "url": whatsapp_command(chat),
+                                         "facts": {**(moved.get("facts") or {}), "jid": chat["jid"], "chat_id": chat["id"]}}
     known = run.open_previous("whatsapp")
 
     def changed(key: str, chat: dict) -> bool:
@@ -1373,12 +1373,14 @@ def collect_calendar(run: Run) -> None:
             "facts": {"start": iso(start), "end": iso(end), "status": event.get("my_status")},
         })
     # Another machine's calendar app gave the same event another ID: that one is this one, not a cancelled event.
-    now_on = {(u["kind"], u["title"], u["facts"]["start"]) for u in run.updates if u["key"] in seen}
+    now_on = {(u["kind"], u["title"], u["facts"]["start"]): u for u in run.updates if u["key"] in seen}
     for kind in ("event", "ooo"):
         for key, item in run.open_previous(kind).items():
             start = parse(item.get("facts", {}).get("start"))
-            if key not in seen and (kind, item.get("title"), iso(start)) in now_on:
+            here = now_on.get((kind, item.get("title"), iso(start)))
+            if key not in seen and here:
                 del run.previous[key]
+                here["was"] = key
             elif key not in seen and start and start > run.now:
                 run.updates.append({"key": key, "state": "gone", "resolution": "removed from the calendar"})
 
@@ -1616,7 +1618,7 @@ def reconcile(run: Run, corrections: dict) -> list[dict]:
         evidence = item.get("evidence", {})
         item["state"] = evidence.get("state")
         item["resolution"] = evidence.get("resolution")
-        apply_correction(item, corrections.get(key))
+        apply_correction(item, corrections.get(key) or corrections.get(item.get("was")))  # one made under another machine's key
         if not item["resolution"]:
             item.pop("resolution")
         if item.get("muted"):
