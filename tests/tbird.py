@@ -112,6 +112,13 @@ class TbirdTests(unittest.TestCase):
         self.assertIsNone(account()["all_mail_newest"])
         self.folder("[Gmail].sbd/All Mail", message("n@x", "News", 1))
         self.assertEqual(account()["all_mail_newest"], account()["newest"])
+        # Gmail has a draft in All Mail too, where it would pass for sent mail; once sent, it is no draft.
+        draft, sent = message("draft@x", "Reply", 2), message("sent@x", "Done", 2)
+        self.folder("[Gmail].sbd/All Mail", draft, sent, mode="ab")
+        self.folder("[Gmail].sbd/Drafts", draft, sent)
+        self.folder("[Gmail].sbd/Sent Mail", sent)
+        boxes = {m["id"]: m["mailbox"] for m in json.loads(self.run_it("mail", "search", "", "--json"))}
+        self.assertEqual((boxes["draft@x"], boxes["sent@x"]), ("Drafts", "All Mail"))
 
     def test_attachments_are_saved_inside_the_directory_and_never_over_a_file(self):
         body = ('--B\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n--B\r\nContent-Type: application/pdf\r\n'

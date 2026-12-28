@@ -274,15 +274,19 @@ class DailyEvidenceTests(Harness):
         write(self.workbench / NAME / "mail-senders.json", json.dumps({"deals@shop.example": [40, 40, 39], "alerts@bank.example": [12, 12, 1]}))
         say = lambda ident, at, text, mine=False, **more: {"MsgID": ident, "Timestamp": at, "FromMe": mine, "Text": text, "MediaType": "", **more}
         chat = {"id": 7, "title": "Dana", "wacli": [say("A1", "2026-12-18T14:00:00Z", "are you coming?"), say("A2", "2026-12-18T14:01:00Z", "", ReactionToID="A0")]}
-        self.fixtures["chats"] = [chat]
+        self.fixtures["chats"] = [chat, {"id": 8, "title": "Lee", "wacli": [say("B1", "2026-12-14T14:00:00Z", "lunch?")]},
+                                   {"id": 447700900123, "title": "Nia", "wacli": [say("C1", "2026-12-14T14:00:00Z", "hi")]}]
+        from_mac = lambda key, name, at: {key: {"key": key, "kind": "whatsapp", "state": "open", "title": f"WhatsApp from {name}", "url": "apple whatsapp export 1", "activity": at, "facts": {}, "evidence": {"state": "open"}}}
         # What the Mac recorded of its reminders has nothing here to close it.
-        write(self.workbench / NAME / "ledger.json", json.dumps({"version": 1, "events": [], "sources": {"reminders": {"state": "ok"}},
+        write(self.workbench / NAME / "ledger.json", json.dumps({"version": 1, "events": [], "sources": {"reminders": {"state": "ok"}, "whatsapp": {"state": "ok", "through": "2026-12-18T13:00:00Z"}}, "covers_through": "2026-12-18T13:00:00Z",
               "items": {"reminder:old": {"kind": "reminder", "state": "open", "title": "Old", "facts": {}},
                         "mail:old": {"key": "mail:old", "kind": "mail", "state": "open", "title": "Mail from Kim: Older", "url": "apple mail export k@x", "activity": "2026-12-16T12:00:00Z",
                                      "facts": {"thread": "older", "id": "k@x"}},
                         "event:mac:2026-12-18": {"key": "event:mac:2026-12-18", "kind": "event", "state": "open", "title": "Design review", "facts": {"start": "2026-12-18T19:00:00Z"}},
                         "event:cut:2026-12-18": {"key": "event:cut:2026-12-18", "kind": "event", "state": "open", "title": "Cut", "facts": {"start": "2026-12-18T20:00:00Z"}},
-                        "whatsapp:mac": {"key": "whatsapp:mac", "kind": "whatsapp", "state": "open", "title": "WhatsApp from Dana", "activity": "2026-12-17T14:00:00Z", "facts": {}}}}))
+                        **from_mac("whatsapp:mac", "Dana", "2026-12-17T14:00:00Z"), **from_mac("whatsapp:lee", "Lee", "2026-12-14T14:00:00Z"),
+                        **from_mac("whatsapp:number", "+44\xa07700\xa0900123", "2026-12-14T14:00:00Z"),
+                        **from_mac("whatsapp:kim", "Kim", "2026-12-14T14:00:00Z")}}))
         self.git("add", "-A")
         self.git("commit", "-qm", "from the Mac")
         result = self.refresh("2026-12-18T15:30:00Z")
@@ -296,7 +300,12 @@ class DailyEvidenceTests(Harness):
         self.assertEqual(self.item("mail:old")["url"], "tbird mail export k@x")
         # The Mac's ID for an event or a chat that is still there is no cancelled event and no lost chat.
         self.assertIsNone(self.item("event:mac:2026-12-18"))
+        open_chats = sorted((i["title"], i["key"] == "whatsapp:kim") for i in self.ledger()["items"].values() if i["kind"] == "whatsapp" and i["state"] == "open")
+        self.assertEqual(open_chats, [("WhatsApp from +44\xa07700\xa0900123", False), ("WhatsApp from Dana", False), ("WhatsApp from Kim", True), ("WhatsApp from Lee", False)])
+        self.assertIsNone(self.item("whatsapp:number"))
         self.assertIsNone(self.item("whatsapp:mac"))
+        self.assertIsNone(self.item("whatsapp:lee"))
+        self.assertTrue(next(i["url"] for i in self.ledger()["items"].values() if i["title"] == "WhatsApp from Lee").startswith("wacli "))
         self.assertEqual([e["key"] for e in self.ledger()["events"] if e["change"] == "gone"], ["event:cut:2026-12-18"])
         kinds = {i["title"]: i["kind"] for i in self.ledger()["items"].values()}
         self.assertEqual((kinds["Mail from Sam Rivera: Budget numbers"], kinds["Mail from Bank: Payment due"]), ("mail", "mail-notice"))
@@ -711,6 +720,11 @@ class DailyEvidenceTests(Harness):
             {"ts": "1797606300.000100", "user": "U0JO00001", "username": "jo", "channel": {"id": "C0OTHER01", "name": "meetups"},
              "text": "<@U0ELI0002> coming on Thursday?", "permalink": "https://other.slack.com/archives/C0OTHER01/p1797606300000100"}]}
         self.fixtures["threads"][self.OTHER_THREAD] = [{"ts": "1797606300.000100", "user": "U0JO00001", "text": "coming on Thursday?"}]
+
+    def test_a_followed_workspace_nothing_is_signed_in_to_is_a_gap(self):
+        self.follow({"slack_channels": {"T0OTHER01": ["meetups"]}})
+        self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual((self.ledger()["sources"]["slack (T0OTHER01)"]["state"], self.ledger()["sources"]["slack (Example)"]["state"]), ("failed", "ok"))
 
     def test_each_signed_in_workspace_is_its_own_source_read_as_eli_there(self):
         self.sign_in_other()

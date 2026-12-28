@@ -310,6 +310,18 @@ def wide_first(row) -> tuple:
     return (left_out(row["mailbox"]), row["mailbox"] != "All Mail", row["mailbox"])
 
 
+def is_draft(row) -> bool:
+    return row["mailbox"].split("/")[-1].lower().startswith("draft")
+
+
+def best_copy(copies: list):
+    """The copy that says what the message is. All Mail has the drafts too, where one would pass for sent
+    mail, so an unsent draft is shown as its Drafts copy."""
+    if not any("sent" in r["mailbox"].lower() for r in copies):
+        copies = [r for r in copies if is_draft(r)] or copies
+    return min(copies, key=wide_first)
+
+
 def cmd_search(args, profile, accounts) -> int:
     db = indexed(profile, accounts)
     where, values = ["1"], []
@@ -337,7 +349,7 @@ def cmd_search(args, profile, accounts) -> int:
                   and (not args.account or args.account.lower() in r["account"].lower())]
         group.clear()
         for account in sorted({r["account"] for r in copies}):
-            row = min((r for r in copies if r["account"] == account), key=wide_first)
+            row = best_copy([r for r in copies if r["account"] == account])
             key = (account, row["id"])
             if key in seen:
                 continue
@@ -374,7 +386,7 @@ def find_message(db, ident: str):
     rows = db.execute(f"{ROWS} WHERE m.id = ?", (ident.strip("<>"),)).fetchall()
     if not rows:
         raise Fail(f"no message {ident}")
-    return min(rows, key=wide_first)
+    return best_copy(rows)
 
 
 def cmd_export(args, profile, accounts) -> int:

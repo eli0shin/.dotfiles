@@ -34,7 +34,7 @@ WantedBy=graphical-session.target
 EOF
 }
 
-# One read-only-by-habit linked device: it receives and stores messages, marks nothing read
+# A linked device that receives and stores messages and delivers `wacli send`. It marks nothing read
 # and shows no presence. The condition keeps it off until a phone has linked it.
 wacli_unit() {
     cat <<EOF
@@ -86,21 +86,26 @@ install_unit() {
 
 # Thunderbird reads user.js at each start. By default it downloads an account's whole history,
 # 18 GB in Eli's, when Google allows 2.5 GB of IMAP a day before it cuts the account off; and it
-# checks only the inbox, where most of his mail never is.
+# checks only the inbox, where most of his mail never is. Sets settings_changed when it writes one.
+settings_changed=
 thunderbird_settings() {
-    local profile marker='// Written by dotfiles scripts/services/chief-sources.sh'
+    local profile content marker='// Written by dotfiles scripts/services/chief-sources.sh'
     for profile in "${CHIEF_SOURCES_PROFILES:-$HOME/.config/thunderbird}"/*/; do
         [[ -f "$profile/prefs.js" ]] || continue
         if [[ -f "$profile/user.js" ]] && ! grep -qF "$marker" "$profile/user.js"; then
             echo "Leaving $profile/user.js as it is: something else wrote it." >&2
             continue
         fi
-        cat > "$profile/user.js" <<EOF
+        content=$(cat <<EOF
 $marker
 user_pref("mail.server.default.autosync_max_age_days", 90);
 user_pref("mail.server.default.check_all_folders_for_new", true);
 user_pref("mail.server.default.check_time", 5);
 EOF
+)
+        [[ -f "$profile/user.js" && "$(cat "$profile/user.js")" == "$content" ]] && continue
+        printf '%s\n' "$content" > "$profile/user.js"
+        settings_changed=1
     done
 }
 
@@ -108,6 +113,13 @@ login_shell=$(getent passwd "$(id -un)" | cut -d: -f7)
 install_unit herdr-core-boot "$(core_unit)"
 thunderbird_settings
 install_unit thunderbird "$(thunderbird_unit)"
+# The first start makes the profile, so its settings are written before anyone can sign in.
+for _ in {1..30}; do
+    compgen -G "${CHIEF_SOURCES_PROFILES:-$HOME/.config/thunderbird}/*/prefs.js" > /dev/null && break
+    sleep 1
+done
+thunderbird_settings
+[[ -z "$settings_changed" ]] || systemctl --user restart thunderbird
 if wacli=$(command -v wacli); then
     install_unit wacli-sync "$(wacli_unit "$wacli")"
 fi
