@@ -5,6 +5,7 @@
   "collapseChangelog": true,
   "doubleEscapeAction": "tree",
   "tuiMode": "fullscreen",
+  "editorPaddingX": 1,
   "steeringMode": "all",
   "followUpMode": "all",
   "transport": "auto",
