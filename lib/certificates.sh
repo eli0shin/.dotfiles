@@ -19,9 +19,22 @@ _homelab_ca_is_trusted_in_macos_system_keychain() {
             -k /Library/Keychains/System.keychain >/dev/null 2>&1
 }
 
+# Whether the bundle update-ca-trust generated holds the certificate. An anchor file alone
+# proves nothing: it stays in place when the bundle was generated without it.
+_homelab_ca_is_in_linux_bundle() {
+    local source_ca="$1"
+    local bundle="$2"
+    local body
+
+    [[ -r "$bundle" ]] || return 1
+    body=$(grep -v '^-----' "$source_ca" | tr -d '[:space:]')
+    [[ -n "$body" ]] && tr -d '[:space:]' < "$bundle" | grep -Fq -- "$body"
+}
+
 _trust_homelab_ca_globally() {
     local source_ca="$1"
     local system_ca
+    local system_bundle
     local system_root="${HOMELAB_CA_ROOT:-}"
 
     if ! has sudo; then
@@ -34,20 +47,25 @@ _trust_homelab_ca_globally() {
             if has update-ca-trust; then
                 if [[ -d "$system_root/etc/ca-certificates/trust-source/anchors" ]]; then
                     system_ca="$system_root/etc/ca-certificates/trust-source/anchors/homelab-local-ca.crt"
+                    system_bundle="$system_root/etc/ca-certificates/extracted/tls-ca-bundle.pem"
                 elif [[ -d "$system_root/etc/pki/ca-trust/source/anchors" ]]; then
                     system_ca="$system_root/etc/pki/ca-trust/source/anchors/homelab-local-ca.crt"
+                    system_bundle="$system_root/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
                 else
                     warn "Cannot find the update-ca-trust anchor directory"
                     return 0
                 fi
 
-                if [[ -r "$system_ca" ]] && cmp -s "$source_ca" "$system_ca"; then
+                if [[ -r "$system_ca" ]] && cmp -s "$source_ca" "$system_ca" \
+                    && _homelab_ca_is_in_linux_bundle "$source_ca" "$system_bundle"; then
                     success "Homelab CA already trusted globally"
                     return 0
                 fi
 
+                # update-ca-trust runs `trust` from PATH. Homebrew's p11-kit has one that
+                # doesn't read the system's anchors, so only the system's own dirs are on it.
                 if ! sudo install -D -m 0644 "$source_ca" "$system_ca" \
-                    || ! sudo update-ca-trust; then
+                    || ! sudo env PATH=/usr/bin:/usr/sbin:/bin:/sbin update-ca-trust; then
                     warn "Could not add the homelab CA to the system trust store"
                     return 0
                 fi

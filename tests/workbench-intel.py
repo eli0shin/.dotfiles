@@ -25,6 +25,11 @@ printf '%s\\n' "$*" >> "$LAUNCHCTL_CALLS"
 case "$1" in print) [ -e "$LAUNCHCTL_LOADED" ] ;; bootstrap) touch "$LAUNCHCTL_LOADED" ;; bootout) rm -f "$LAUNCHCTL_LOADED" ;; esac
 """
 
+SYSTEMCTL = """#!/bin/sh
+printf '%s\\n' "$*" >> "$SYSTEMCTL_CALLS"
+case "$2" in is-active) [ -e "$SYSTEMCTL_ACTIVE" ] ;; restart) touch "$SYSTEMCTL_ACTIVE" ;; disable) rm -f "$SYSTEMCTL_ACTIVE" ;; esac
+"""
+
 # A synthetic collector: writes notes/ per STUB_<NAME> (unchanged, changed, fail, hang, dirty-fail).
 SYNTHETIC_RUN = """#!/bin/sh
 name=$WORKBENCH_INTEL_COLLECTOR
@@ -126,6 +131,7 @@ class Harness(unittest.TestCase):
             "WORKBENCH_INTEL_COLLECTORS_DIR": str(self.collectors),
             "WORKBENCH_INTEL_LAUNCH_AGENTS_DIR": str(self.agents),
             "WORKBENCH_INTEL_LAUNCHCTL": str(write(self.bin / "launchctl", LAUNCHCTL, 0o755)),
+            "WORKBENCH_INTEL_SCHEDULER": "launchd",  # on Linux too, where the tests also run
             "WORKBENCH_INTEL_PROGRAM": "/opt/workbench-intel",
             "WORKBENCH_INTEL_LOCK_WAIT_SECONDS": "0",
             "LAUNCHCTL_CALLS": str(self.tmp / "launchctl.log"),
@@ -196,6 +202,28 @@ class ScheduleTests(Harness):
         self.assertFalse(Path(self.env["LAUNCHCTL_LOADED"]).exists())
         self.assertEqual(self.cli("tick").returncode, 0)
         self.assertEqual(self.runs(), [])
+
+    def test_on_linux_the_schedule_is_a_systemd_user_timer(self):
+        units = self.tmp / "units"
+        self.env.update({"WORKBENCH_INTEL_SCHEDULER": "systemd", "WORKBENCH_INTEL_UNITS_DIR": str(units),
+                         "WORKBENCH_INTEL_SYSTEMCTL": str(write(self.bin / "systemctl", SYSTEMCTL, 0o755)),
+                         "SYSTEMCTL_CALLS": str(self.tmp / "systemctl.log"), "SYSTEMCTL_ACTIVE": str(self.tmp / "systemctl.active")})
+        self.collector("alpha")
+        self.collector("beta")
+        self.assertEqual(self.cli("enable", "alpha").stdout, "alpha: scheduled every 60m\n")
+        self.assertEqual(self.cli("enable", "beta").stdout, "beta: scheduled every 60m\n")
+        service, timer = (units / f"workbench-intel.{kind}" for kind in ("service", "timer"))
+        self.assertIn("\nExecStart=/opt/workbench-intel tick\n", service.read_text())
+        self.assertIn(f'\nEnvironment="WORKBENCH_DIR={self.workbench}"\n', service.read_text())
+        self.assertIn("\nOnUnitActiveSec=300\n", timer.read_text())
+        calls = Path(self.env["SYSTEMCTL_CALLS"]).read_text().splitlines()
+        self.assertEqual(calls.count("--user restart workbench-intel.timer"), 1)  # unchanged units aren't restarted
+        self.assertTrue(json.loads(self.cli("status", "--json").stdout)["schedule_installed"])
+
+        self.assertEqual(self.cli("stop").stdout, "schedule stopped (alpha, beta)\n")
+        self.assertFalse(service.exists() or timer.exists() or self.agents.exists())
+        self.assertFalse(Path(self.env["SYSTEMCTL_ACTIVE"]).exists())
+        self.assertFalse(json.loads(self.cli("status", "--json").stdout)["schedule_installed"])
 
     def test_each_collector_runs_on_its_own_cadence(self):
         self.collector("alpha")

@@ -48,13 +48,26 @@ grep -Fqx "install -D -m 0644 $user_ca $HOMELAB_CA_ROOT/etc/ca-certificates/trus
     exit 1
 }
 
-grep -Fqx 'update-ca-trust' "$COMMAND_LOG" || {
-    echo "FAIL: system trust store was not updated" >&2
+grep -Fqx 'env PATH=/usr/bin:/usr/sbin:/bin:/sbin update-ca-trust' "$COMMAND_LOG" || {
+    echo "FAIL: system trust store was not updated with the system's own tools" >&2
     exit 1
 }
 
 system_ca="$HOMELAB_CA_ROOT/etc/ca-certificates/trust-source/anchors/homelab-local-ca.crt"
 cp "$user_ca" "$system_ca"
+
+# An anchor the generated bundle lacks isn't trusted yet: the bundle is generated again.
+system_bundle="$HOMELAB_CA_ROOT/etc/ca-certificates/extracted/tls-ca-bundle.pem"
+mkdir -p "$(dirname "$system_bundle")"
+printf '%s\n' 'another certificate' > "$system_bundle"
+: > "$COMMAND_LOG"
+_trust_homelab_ca_globally "$user_ca"
+grep -Fqx 'env PATH=/usr/bin:/usr/sbin:/bin:/sbin update-ca-trust' "$COMMAND_LOG" || {
+    echo "FAIL: an anchor missing from the bundle was taken as trusted" >&2
+    exit 1
+}
+
+cat "$user_ca" >> "$system_bundle"
 : > "$COMMAND_LOG"
 _trust_homelab_ca_globally "$user_ca"
 [[ ! -s $COMMAND_LOG ]] || {
@@ -87,7 +100,7 @@ grep -Fqx "install -D -m 0644 $user_ca $HOMELAB_CA_ROOT/etc/pki/ca-trust/source/
     exit 1
 }
 
-grep -Fqx 'update-ca-trust' "$COMMAND_LOG" || {
+grep -Fqx 'env PATH=/usr/bin:/usr/sbin:/bin:/sbin update-ca-trust' "$COMMAND_LOG" || {
     echo "FAIL: RHEL system trust store was not updated" >&2
     exit 1
 }

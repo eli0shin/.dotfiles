@@ -1,0 +1,696 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["recurring-ical-events>=3,<4"]
+# ///
+"""Read Thunderbird's mail and calendars from its own files, read-only.
+
+  tbird status [--json]                                what is stored, per account and calendar
+  tbird mail accounts [--json]
+  tbird mail search <query> [options] [--json]         newest first
+  tbird mail export <message-id> [--raw | --json]
+  tbird mail attachments <message-id> [--save <dir>]
+  tbird calendar calendars [--json]
+  tbird calendar events [--from <date>] [--days N | --to <date>] [--calendar <name>] [--search <text>] [--json]
+
+The Linux stand-in for `apple mail` and `apple calendar`, with their field names. It
+works with Thunderbird closed, but only a running Thunderbird fetches anything new.
+Nothing here writes to Thunderbird or to a server.
+
+Mail is Thunderbird's mbox files. A private index beside them (under
+${XDG_STATE_HOME:-~/.local/state}/tbird) holds each message's headers and place, and each
+call reads only what was added since. Thunderbird keeps its calendar databases locked, so
+they are read from a copy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import email
+import email.policy
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+from datetime import date, datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import unquote
+
+HOME = Path.home()
+SCHEMA = 1
+READ = 8 * 1024 * 1024
+HEADERS = 256 * 1024  # of a message, read for its headers
+EXPUNGED = 0x0008  # X-Mozilla-Status: deleted, waiting for the folder to be compacted
+SEPARATOR = re.compile(rb"(?:\A|(?<=\n))From (?:- [^\r\n]*)?\r?\n(?=[!-9;-~]+:)")
+LEFT_OUT = {"trash", "spam", "junk", "bulk mail", "bin", "outbox", "templates"}
+PREF = re.compile(r'^user_pref\("((?:[^"\\]|\\.)*)",\s*(.*)\);\s*$')
+
+
+class Fail(Exception):
+    pass
+
+
+# --- the profile ------------------------------------------------------------
+
+
+def profile_dir() -> Path:
+    if os.environ.get("TBIRD_PROFILE"):
+        return Path(os.environ["TBIRD_PROFILE"])
+    for root in (HOME / ".config/thunderbird", HOME / ".thunderbird", HOME / "Library/Thunderbird"):
+        if not (root / "profiles.ini").is_file():
+            continue
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read(root / "profiles.ini")
+        chosen = [ini[s]["Default"] for s in ini.sections() if s.startswith("Install") and "Default" in ini[s]]
+        chosen += [ini[s]["Path"] for s in ini.sections() if s.startswith("Profile") and ini[s].get("Default") == "1"]
+        for path in chosen:
+            if (root / path / "prefs.js").is_file():
+                return root / path
+    raise Fail("no Thunderbird profile found")
+
+
+def read_prefs(profile: Path) -> dict:
+    prefs = {}
+    for line in (profile / "prefs.js").read_text(errors="replace").splitlines():
+        match = PREF.match(line)
+        if match:
+            try:
+                prefs[match.group(1)] = json.loads(match.group(2))
+            except json.JSONDecodeError:
+                continue
+    return prefs
+
+
+def mail_accounts(profile: Path, prefs: dict) -> list[dict]:
+    found = []
+    for key in (prefs.get("mail.accountmanager.accounts") or "").split(","):
+        server = prefs.get(f"mail.account.{key}.server")
+        if not server or prefs.get(f"mail.server.{server}.type") not in ("imap", "pop3"):
+            continue
+        rel = str(prefs.get(f"mail.server.{server}.directory-rel") or "")
+        directory = profile / rel.removeprefix("[ProfD]") if rel.startswith("[ProfD]") else Path(prefs.get(f"mail.server.{server}.directory") or "")
+        identities = [i for i in (prefs.get(f"mail.account.{key}.identities") or "").split(",") if i]
+        addresses = [prefs[f"mail.identity.{i}.useremail"].lower() for i in identities if prefs.get(f"mail.identity.{i}.useremail")]
+        user = prefs.get(f"mail.server.{server}.userName") or ""
+        found.append({"name": prefs.get(f"mail.server.{server}.name") or user, "addresses": addresses or [user.lower()], "directory": directory})
+    return found
+
+
+# --- the mail index ---------------------------------------------------------
+
+
+def state_dir() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    path = Path(os.environ.get("TBIRD_STATE_DIR") or (Path(xdg) if xdg else HOME / ".local/state") / "tbird")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def open_index() -> sqlite3.Connection:
+    path = state_dir() / "mail.sqlite"
+    db = sqlite3.connect(path, timeout=60)
+    path.chmod(0o600)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA:
+        db.executescript(f"""
+            DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS messages;
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, account TEXT, mailbox TEXT, scanned INTEGER, mark TEXT);
+            CREATE TABLE messages (file INTEGER, offset INTEGER, length INTEGER, id TEXT, date INTEGER, sender TEXT, recipients TEXT,
+                                   subject TEXT, bulk INTEGER, unsubscribe INTEGER, attachments INTEGER, PRIMARY KEY (file, offset));
+            CREATE INDEX messages_date ON messages(date); CREATE INDEX messages_id ON messages(id);
+            PRAGMA user_version={SCHEMA};""")
+    return db
+
+
+def folders(directory: Path) -> list[tuple[Path, str]]:
+    """Each mbox under an account's directory with its mailbox name. Subfolders are in <name>.sbd."""
+    found = []
+    for path in sorted(directory.rglob("*")) if directory.is_dir() else []:
+        if path.is_file() and path.suffix not in (".msf", ".dat", ".html", ".json") and path.with_name(path.name + ".msf").exists():
+            parts = [p.removesuffix(".sbd") for p in path.relative_to(directory).parts]
+            found.append((path, "/".join(p for p in parts if p not in ("[Gmail]", "[Google Mail]"))))
+    return found
+
+
+def mark(handle, end: int) -> str:
+    """What the file holds just before `end`: when it changes, Thunderbird rewrote (compacted) the file."""
+    start = max(0, end - 512)
+    handle.seek(start)
+    return hashlib.sha1(handle.read(end - start)).hexdigest()
+
+
+def text_of(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+def headers_of(raw: bytes):
+    raw = raw[SEPARATOR.match(raw).end():] if SEPARATOR.match(raw) else raw
+    return email.message_from_bytes(raw, policy=email.policy.default)
+
+
+def header(message, name: str) -> str:
+    try:
+        return text_of(message.get(name))
+    except Exception:  # a header the parser can't read; the raw one is better than none
+        return text_of(next((v for k, v in message.raw_items() if k.lower() == name.lower()), ""))
+
+
+def received(message) -> int | None:
+    """When the server got it, as Mail reports it, else when it says it was sent."""
+    try:
+        hops = message.get_all("Received") or []
+    except Exception:
+        hops = []
+    for text in ([str(hops[0]).rsplit(";", 1)[-1]] if hops else []) + [header(message, "Date")]:
+        try:
+            moment = parsedate_to_datetime(re.sub(r"\([^)]*\)", "", text).strip())
+        except (TypeError, ValueError, IndexError):
+            continue
+        return int((moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp())
+    return None
+
+
+def row_of(file: int, offset: int, length: int, raw: bytes) -> tuple | None:
+    message = headers_of(raw)
+    status = header(message, "X-Mozilla-Status")
+    if re.fullmatch(r"[0-9a-fA-F]{4}", status) and int(status, 16) & EXPUNGED:
+        return None
+    when = received(message)
+    if when is None:
+        return None
+    ident = header(message, "Message-ID").strip("<>") or "tbird-" + hashlib.sha1(raw[:HEADERS]).hexdigest()
+    bulk = any(message.get(h) for h in ("List-Id", "List-Unsubscribe", "Feedback-ID", "X-SG-EID", "X-Campaign")) \
+        or header(message, "Precedence").lower() in ("bulk", "list", "junk") or header(message, "Auto-Submitted").lower() not in ("", "no")
+    return (file, offset, length, ident, when, header(message, "From"), ", ".join(filter(None, (header(message, "To"), header(message, "Cc")))),
+            header(message, "Subject"), int(bulk), int(bool(message.get("List-Unsubscribe"))), int(b"attachment" in raw.lower() and bool(
+                re.search(rb"content-disposition:\s*attachment", raw, re.IGNORECASE))))
+
+
+def index_file(db: sqlite3.Connection, path: Path, account: str, mailbox: str) -> None:
+    known = db.execute("SELECT * FROM files WHERE path = ?", (str(path),)).fetchone()
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        start = known["scanned"] if known else 0
+        if known and (size < start or mark(handle, start) != known["mark"]):
+            start = 0  # compacted: every place may have moved
+        if known and start and start == size:
+            return
+        if known:
+            file = known["id"]
+            # The last message was read up to the end of the file then, and may have been half written.
+            start = start and (db.execute("SELECT max(offset) FROM messages WHERE file = ?", (file,)).fetchone()[0] or 0)
+            db.execute("DELETE FROM messages WHERE file = ? AND offset >= ?", (file, start))
+            db.execute("UPDATE files SET account = ?, mailbox = ? WHERE id = ?", (account, mailbox, file))
+        else:
+            file = db.execute("INSERT INTO files (path, account, mailbox, scanned, mark) VALUES (?, ?, ?, 0, '')", (str(path), account, mailbox)).lastrowid
+        # Only up to the size seen above: Thunderbird may be appending now.
+        starts, position, tail = [], start, b""
+        handle.seek(start)
+        while position < size:
+            chunk = handle.read(min(READ, size - position))
+            if not chunk:
+                break
+            block, base = tail + chunk, position - len(tail)
+            position += len(chunk)
+            # A separator cut by the end of the block is found with the next one.
+            limit = len(block) if position >= size else len(block) - 1024
+            starts += [base + m.start() for m in SEPARATOR.finditer(block) if m.start() < limit and (m.start() or base == start)]
+            # One byte before the kept part too, so the pattern sees the newline ahead of a separator.
+            tail = block[limit - 1:] if position < size else b""
+        starts = sorted(set(starts))
+        for offset, end in zip(starts, starts[1:] + [position]):
+            handle.seek(offset)
+            row = row_of(file, offset, end - offset, handle.read(min(end - offset, HEADERS)))
+            if row:
+                db.execute("INSERT OR REPLACE INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+        db.execute("UPDATE files SET scanned = ?, mark = ? WHERE id = ?", (position, mark(handle, position), file))
+    db.commit()
+
+
+def indexed(profile: Path, accounts: list[dict]) -> sqlite3.Connection:
+    lock = (state_dir() / "lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # one call indexes; another waits and finds it done
+    try:
+        db = open_index()
+        present = set()
+        for account in accounts:
+            for path, mailbox in folders(account["directory"]):
+                present.add(str(path))
+                index_file(db, path, account["name"], mailbox)
+        for gone in [r for r in db.execute("SELECT id, path FROM files") if r["path"] not in present]:
+            db.execute("DELETE FROM messages WHERE file = ?", (gone["id"],))
+            db.execute("DELETE FROM files WHERE id = ?", (gone["id"],))
+        db.commit()
+        return db
+    finally:
+        lock.close()
+
+
+# --- mail commands ----------------------------------------------------------
+
+
+def left_out(mailbox: str) -> bool:
+    return bool(LEFT_OUT & {part.lower() for part in mailbox.split("/")})
+
+
+def raw_message(row) -> bytes:
+    with open(row["path"], "rb") as handle:
+        handle.seek(row["offset"])
+        raw = handle.read(row["length"])
+    found = SEPARATOR.match(raw)
+    if not found:
+        raise Fail("Thunderbird rewrote this folder while it was read; run the command again")
+    return re.sub(rb"(?m)^>(>*From )", rb"\1", raw[found.end():])
+
+
+def body_of(message) -> str:
+    try:
+        part = message.get_body(preferencelist=("plain", "html"))
+        content = part.get_content() if part else ""
+    except Exception:
+        part = next((p for p in message.walk() if p.get_content_maintype() == "text"), None)
+        content = (part.get_payload(decode=True) or b"").decode("utf-8", "replace") if part else ""
+    if part is not None and part.get_content_type() == "text/html":
+        content = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", " ", content)
+        content = re.sub(r"(?is)<a\b[^>]*href=[\"']?(https?://[^\"'\s>]+)[^>]*>(.*?)</a>", r"\2 <\1>", content)
+        content = re.sub(r"(?i)<(br|/p|/div|/tr|/li|/h\d)\b[^>]*>", "\n", content)
+        content = html.unescape(re.sub(r"<[^>]+>", " ", content))
+    lines = [" ".join(line.split()) for line in content.replace("\r", "").split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def attachments_of(message) -> list:
+    return [p for p in message.walk() if not p.is_multipart() and (p.get_filename() or p.get_content_disposition() == "attachment")]
+
+
+def moment(seconds: int) -> datetime:
+    return datetime.fromtimestamp(seconds, timezone.utc)
+
+
+def described(row) -> dict:
+    return {"id": row["id"], "account": row["account"], "mailbox": row["mailbox"], "date": moment(row["date"]).astimezone().strftime("%Y-%m-%d %H:%M"),
+            "date_iso": moment(row["date"]).strftime("%Y-%m-%dT%H:%M:%SZ"), "from": row["sender"], "to": row["recipients"], "subject": row["subject"],
+            "has_attachment": bool(row["attachments"]), "bulk": bool(row["bulk"]), "unsubscribe": bool(row["unsubscribe"])}
+
+
+ROWS = "SELECT m.*, f.path, f.account, f.mailbox FROM messages m JOIN files f ON f.id = m.file"
+
+
+def wide_first(row) -> tuple:
+    """Gmail files one message under several mailboxes: All Mail is the one all of them are in."""
+    return (left_out(row["mailbox"]), row["mailbox"] != "All Mail", row["mailbox"])
+
+
+def cmd_search(args, profile, accounts) -> int:
+    db = indexed(profile, accounts)
+    where, values = ["1"], []
+    now = datetime.now(timezone.utc)
+    for given, sign in ((args.since, ">="), (args.before, "<")):
+        if given is not None:
+            where.append(f"m.date {sign} ?")
+            values.append(int((now - timedelta(days=given)).timestamp()))
+    terms = [quoted or word for quoted, word in re.findall(r'"([^"]+)"|(\S+)', args.query)]
+    columns = {"subject": ["m.subject"], "sender": ["m.sender"], "all": ["m.subject", "m.sender"]}.get(args.field, [])
+    if args.field in ("subject", "sender"):
+        for term in terms:
+            where.append("(" + " OR ".join(f"instr(lower({c}), lower(?))" for c in columns) + ")")
+            values += [term] * len(columns)
+    found, seen = [], set()
+    rows = db.execute(f"{ROWS} WHERE {' AND '.join(where)} ORDER BY m.date DESC, m.id", values)
+    group: list = []
+
+    def settle() -> bool:
+        """Takes the copies of one message, and says whether there is room for more."""
+        if not group:
+            return True
+        copies = [r for r in group if (args.all or args.mailbox or not left_out(r["mailbox"]))
+                  and (not args.mailbox or r["mailbox"].lower() == args.mailbox.lower())
+                  and (not args.account or args.account.lower() in r["account"].lower())]
+        group.clear()
+        for account in sorted({r["account"] for r in copies}):
+            row = min((r for r in copies if r["account"] == account), key=wide_first)
+            key = (account, row["id"])
+            if key in seen:
+                continue
+            if args.has_attachment and not row["attachments"]:
+                continue
+            if args.field in ("content", "all") and terms:
+                text = body_of(email.message_from_bytes(raw_message(row), policy=email.policy.default))
+                hay = (text if args.field == "content" else " ".join((row["subject"], row["sender"], text))).lower()
+                if not all(term.lower() in hay for term in terms):
+                    continue
+            seen.add(key)
+            found.append(described(row))
+        return len(found) < args.limit
+
+    room = True
+    for row in rows:
+        if group and row["id"] != group[0]["id"]:
+            room = settle()
+            if not room:
+                break
+        group.append(row)
+    if room:
+        settle()
+    found = found[: args.limit]
+    if args.json:
+        print(json.dumps(found, indent=2, ensure_ascii=False))
+    else:
+        for m in found:
+            print(f"{m['date']}  {m['from']}  {m['subject']}\n    {m['id']}  [{m['account']} / {m['mailbox']}]")
+    return 0
+
+
+def find_message(db, ident: str):
+    rows = db.execute(f"{ROWS} WHERE m.id = ?", (ident.strip("<>"),)).fetchall()
+    if not rows:
+        raise Fail(f"no message {ident}")
+    return min(rows, key=wide_first)
+
+
+def cmd_export(args, profile, accounts) -> int:
+    row = find_message(indexed(profile, accounts), args.id)
+    raw = raw_message(row)
+    if args.raw:
+        sys.stdout.buffer.write(raw)
+        return 0
+    message = email.message_from_bytes(raw, policy=email.policy.default)
+    names = [p.get_filename() or p.get_content_type() for p in attachments_of(message)]
+    if args.json:
+        print(json.dumps({**described(row), "body": body_of(message), "attachments": names}, indent=2, ensure_ascii=False))
+        return 0
+    entry = described(row)
+    print(f"Subject: {entry['subject']}\nFrom: {entry['from']}\nDate: {entry['date']}\nTo: {entry['to']}\nAccount: {entry['account']}\nMailbox: {entry['mailbox']}")
+    if names:
+        print(f"Attachments: {', '.join(names)}")
+    print("\n" + body_of(message))
+    return 0
+
+
+def cmd_attachments(args, profile, accounts) -> int:
+    message = email.message_from_bytes(raw_message(find_message(indexed(profile, accounts), args.id)), policy=email.policy.default)
+    listed = []
+    for number, part in enumerate(attachments_of(message), 1):
+        data = part.get_payload(decode=True) or b""
+        name = Path((part.get_filename() or f"attachment-{number}").replace("\\", "/")).name.lstrip(".") or f"attachment-{number}"
+        entry = {"name": name, "type": part.get_content_type(), "size": len(data)}
+        if args.save:
+            target = Path(args.save).expanduser()
+            target.mkdir(parents=True, exist_ok=True)
+            path, copy = target / name, 2
+            while path.exists():
+                path, copy = target / f"{Path(name).stem}-{copy}{Path(name).suffix}", copy + 1
+            path.write_bytes(data)
+            entry["saved"] = str(path)
+        listed.append(entry)
+    print(json.dumps(listed, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_accounts(args, _profile, accounts) -> int:
+    print(json.dumps([{"name": a["name"], "addresses": a["addresses"]} for a in accounts], indent=2, ensure_ascii=False))
+    return 0
+
+
+# --- calendars --------------------------------------------------------------
+
+
+def calendars(prefs: dict) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    for key, value in prefs.items():
+        match = re.match(r"^calendar\.registry\.([^.]+)\.(name|type|uri|username|disabled|readOnly)$", key)
+        if match:
+            found.setdefault(match.group(1), {})[match.group(2)] = value
+    shown = {}
+    for ident, c in found.items():
+        if c.get("disabled") or not c.get("type"):
+            continue
+        # A Google calendar's address names it, where two accounts can each have a "Home".
+        google = re.search(r"/caldav/v2/([^/]+)/", str(c.get("uri") or ""))
+        shown[ident] = {"id": ident, "name": c.get("name") or ident, "account": c.get("username"), "type": c["type"],
+                        "address": unquote(google.group(1)) if google else None, "read_only": bool(c.get("readOnly"))}
+    return shown
+
+
+def calendar_copy(profile: Path, into: Path) -> list[Path]:
+    """Copies of the calendar databases: cache.sqlite holds the network calendars, local.sqlite the others."""
+    copies = []
+    for name in ("cache.sqlite", "local.sqlite"):
+        source = profile / "calendar-data" / name
+        if source.is_file():
+            for suffix in ("", "-wal"):
+                part = source.with_name(name + suffix)
+                if part.is_file():
+                    shutil.copyfile(part, into / (name + suffix))
+            copies.append(into / name)
+    return copies
+
+
+def named_zone(tz: str | None) -> str | None:
+    """The zone's name; a calendar can hold a whole VTIMEZONE instead of one."""
+    found = re.search(r"TZID:([^\r\n]+)", tz or "")
+    return found.group(1).strip() if found else tz
+
+
+def ical_time(name: str, micros: int, tz: str | None, all_day: bool) -> str:
+    at = datetime.fromtimestamp(0, timezone.utc) + timedelta(microseconds=micros)
+    zone = named_zone(tz)
+    if all_day:
+        return f"{name};VALUE=DATE:{at:%Y%m%d}"
+    if not zone or zone == "floating":
+        return f"{name}:{at:%Y%m%dT%H%M%S}"
+    from zoneinfo import ZoneInfo
+    try:
+        return f"{name};TZID={zone}:{at.astimezone(ZoneInfo(zone)):%Y%m%dT%H%M%S}" if zone.upper() != "UTC" else f"{name}:{at:%Y%m%dT%H%M%S}Z"
+    except Exception:  # a zone this machine doesn't know; the moment itself is still right
+        return f"{name}:{at:%Y%m%dT%H%M%S}Z"
+
+
+def ical_text(value) -> str:
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value or "")
+    return text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r", "").replace("\n", "\\n")
+
+
+ALL_DAY, KEPT = 8, ("LOCATION", "DESCRIPTION", "URL")
+
+
+def calendar_text(db: sqlite3.Connection, calendar: str) -> str:
+    """One calendar's stored events as iCalendar text, for the recurrence library to expand."""
+    def grouped(table: str, columns: str) -> dict:
+        rows: dict = {}
+        for row in db.execute(f"SELECT item_id, {columns} FROM {table} WHERE cal_id = ?", (calendar,)):
+            rows.setdefault(row[0], []).append(row[1:])
+        return rows
+
+    rules = grouped("cal_recurrence", "icalString")
+    people = grouped("cal_attendees", "recurrence_id, icalString")
+    properties = grouped("cal_properties", "recurrence_id, key, value")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//tbird//EN"]
+    for e in db.execute("SELECT * FROM cal_events WHERE cal_id = ? AND event_start IS NOT NULL", (calendar,)):
+        all_day, this = bool((e["flags"] or 0) & ALL_DAY), e["recurrence_id"]
+        lines += ["BEGIN:VEVENT", f"UID:{ical_text(e['id'])}", ical_time("DTSTART", e["event_start"], e["event_start_tz"], all_day), f"SUMMARY:{ical_text(e['title'])}"]
+        if e["event_end"] is not None:
+            lines.append(ical_time("DTEND", e["event_end"], e["event_end_tz"], all_day))
+        if e["ical_status"]:
+            lines.append(f"STATUS:{e['ical_status']}")
+        if this is not None:
+            lines.append(ical_time("RECURRENCE-ID", this, e["recurrence_id_tz"], all_day))
+        else:
+            lines += [line.strip() for (text,) in rules.get(e["id"], []) for line in re.sub(r"\r?\n[ \t]", "", text or "").splitlines() if line.strip()]
+        lines += [f"{key}:{ical_text(value)}" for at, key, value in properties.get(e["id"], []) if at == this and key in KEPT]
+        lines += [line for at, text in people.get(e["id"], []) if at == this for line in re.sub(r"\r?\n[ \t]", "", text or "").splitlines() if line.strip()]
+        lines.append("END:VEVENT")
+    return "\r\n".join([*lines, "END:VCALENDAR", ""])
+
+
+STATUSES = {"ACCEPTED": "accepted", "DECLINED": "declined", "TENTATIVE": "tentative", "NEEDS-ACTION": "pending"}
+
+
+def person(value) -> dict:
+    address = str(value).removeprefix("mailto:").removeprefix("MAILTO:")
+    return {"name": str(value.params.get("CN") or address), "email": address, "status": STATUSES.get(str(value.params.get("PARTSTAT") or "").upper())}
+
+
+def day_start(value: str) -> datetime:
+    today = datetime.now().astimezone().date()
+    day = {"today": today, "tomorrow": today + timedelta(days=1), "yesterday": today - timedelta(days=1)}.get(value)
+    try:
+        return datetime.combine(day or date.fromisoformat(value), time()).astimezone()
+    except ValueError:
+        raise Fail(f"{value} isn't a date such as 2026-12-28")
+
+
+def local(value) -> datetime:
+    if not isinstance(value, datetime):
+        return datetime.combine(value, time()).astimezone()
+    return value.astimezone()
+
+
+def stored_events(profile: Path, prefs: dict, start: datetime, end: datetime, only: list[str]) -> tuple[list[dict], set[str]]:
+    import icalendar
+    import recurring_ical_events
+
+    known, own = calendars(prefs), {a for account in mail_accounts(profile, prefs) for a in account["addresses"]}
+    found, stored = [], set()
+    with tempfile.TemporaryDirectory(prefix="tbird-") as scratch:
+        for path in calendar_copy(profile, Path(scratch)):
+            db = sqlite3.connect(path)
+            db.row_factory = sqlite3.Row
+            for ident in [r[0] for r in db.execute("SELECT DISTINCT cal_id FROM cal_events")]:
+                calendar = known.get(ident)
+                if not calendar:
+                    continue
+                stored.add(ident)
+                if only and not {calendar["name"].lower(), (calendar["address"] or "").lower()} & {o.lower() for o in only}:
+                    continue
+                series = {r[0] for r in db.execute("SELECT item_id FROM cal_recurrence WHERE cal_id = ?", (ident,))}
+                parsed = icalendar.Calendar.from_ical(calendar_text(db, ident))
+                for event in recurring_ical_events.of(parsed, skip_bad_series=True).between(start, end):
+                    if str(event.get("STATUS") or "").upper() == "CANCELLED":
+                        continue
+                    first = event["DTSTART"].dt
+                    last = event["DTEND"].dt if event.get("DTEND") else first
+                    guests = event.get("ATTENDEE") or []
+                    guests = [person(g) for g in (guests if isinstance(guests, list) else [guests])]
+                    uid = str(event["UID"])
+                    entry = {"id": f"{ident}:{uid}", "title": str(event.get("SUMMARY") or ""), "start": local(first).isoformat(), "end": local(last).isoformat(),
+                             "allDay": not isinstance(first, datetime), "calendar": calendar["name"], "calendar_address": calendar["address"],
+                             "account": calendar["account"], "recurring": uid in series,
+                             "location": str(event.get("LOCATION") or "") or None, "notes": str(event.get("DESCRIPTION") or "") or None,
+                             "my_status": next((g["status"] for g in guests if g["email"].lower() in own), None),
+                             "organizer": person(event["ORGANIZER"]) if event.get("ORGANIZER") else None, "attendees": guests}
+                    found.append({k: v for k, v in entry.items() if v not in (None, [])})
+            db.close()
+    found.sort(key=lambda e: (datetime.fromisoformat(e["start"]), e["title"]))
+    return found, stored
+
+
+def cmd_events(args, profile, prefs) -> int:
+    start = day_start(args.start)
+    end = day_start(args.to) + timedelta(days=1) if args.to else datetime.combine(start.date() + timedelta(days=args.days), time()).astimezone()
+    events, stored = stored_events(profile, prefs, start, end, args.calendar)
+    unstored = sorted(c["name"] for i, c in calendars(prefs).items() if i not in stored and c["type"] != "storage")
+    if not stored:
+        raise Fail("Thunderbird has stored no calendar: turn on Offline Support for each one, and let it sync")
+    if unstored:
+        print(f"note: no events stored for {', '.join(unstored)}", file=sys.stderr)
+    if args.search:
+        events = [e for e in events if args.search.lower() in " ".join((e["title"], e.get("location") or "", e.get("notes") or "")).lower()]
+    if args.json:
+        print(json.dumps(events, indent=2, ensure_ascii=False))
+    else:
+        for e in events:
+            at = e["start"][:10] + (" all day" if e["allDay"] else f" {e['start'][11:16]}–{e['end'][11:16]}")
+            print(f"{at}  {e['title']}  [{e['calendar']}]" + (f"  {e['location']}" if e.get("location") else ""))
+    return 0
+
+
+def cmd_calendars(_args, _profile, prefs) -> int:
+    print(json.dumps(list(calendars(prefs).values()), indent=2, ensure_ascii=False))
+    return 0
+
+
+# --- status -----------------------------------------------------------------
+
+
+def running(profile: Path) -> bool:
+    """Whether Thunderbird has this profile open. Its `lock` link names the process that does."""
+    try:
+        pid = int(os.readlink(profile / "lock").rsplit("+", 1)[-1])
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def cmd_status(args, profile, prefs) -> int:
+    accounts = mail_accounts(profile, prefs)
+    db = indexed(profile, accounts)
+    now = datetime.now().astimezone()
+    _, stored = stored_events(profile, prefs, now, now + timedelta(days=1), [])
+    mail = []
+    for account in accounts:
+        count, newest = db.execute("SELECT count(DISTINCT m.id), max(m.date) FROM messages m JOIN files f ON f.id = m.file WHERE f.account = ?", (account["name"],)).fetchone()
+        mail.append({"account": account["name"], "messages": count, "newest": moment(newest).strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None})
+    data = {"profile": str(profile), "running": running(profile), "mail": mail,
+            "calendars": [{**c, "stored": i in stored} for i, c in calendars(prefs).items()]}
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Thunderbird is {'running' if data['running'] else 'not running, so nothing new arrives'}")
+    for m in mail:
+        print(f"mail  {m['account']}: {m['messages']} messages, newest {m['newest'] or 'none'}")
+    for c in data["calendars"]:
+        print(f"calendar  {c['name']} ({c['account'] or c['type']}): {'stored' if c['stored'] else 'no events stored'}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="tbird", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="area", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    mail = sub.add_parser("mail").add_subparsers(dest="command", required=True)
+    p = mail.add_parser("accounts")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(mail=cmd_accounts)
+    p = mail.add_parser("search")
+    p.add_argument("query", help='terms that must all appear; "double quotes" keep words together; "" for every message')
+    p.add_argument("--field", choices=("subject", "sender", "content", "all"), default="subject")
+    p.add_argument("--since", type=float, metavar="DAYS", help="only messages newer than this")
+    p.add_argument("--before", type=float, metavar="DAYS", help="only messages older than this")
+    p.add_argument("--account")
+    p.add_argument("--mailbox")
+    p.add_argument("--has-attachment", action="store_true")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--all", action="store_true", help="trash and spam too")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(mail=cmd_search)
+    p = mail.add_parser("export")
+    p.add_argument("id")
+    p.add_argument("--raw", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(mail=cmd_export)
+    p = mail.add_parser("attachments")
+    p.add_argument("id")
+    p.add_argument("--save", metavar="DIR")
+    p.set_defaults(mail=cmd_attachments)
+    calendar = sub.add_parser("calendar").add_subparsers(dest="command", required=True)
+    p = calendar.add_parser("calendars")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(calendars=cmd_calendars)
+    p = calendar.add_parser("events")
+    p.add_argument("--from", dest="start", default="today", metavar="DATE")
+    p.add_argument("--to", metavar="DATE", help="the last day, included")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--calendar", action="append", default=[], help="a name or address; repeatable")
+    p.add_argument("--search")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(calendars=cmd_events)
+    args = parser.parse_args(argv)
+    try:
+        profile = profile_dir()
+        prefs = read_prefs(profile)
+        if args.area == "status":
+            return cmd_status(args, profile, prefs)
+        if args.area == "mail":
+            return args.mail(args, profile, mail_accounts(profile, prefs))
+        return args.calendars(args, profile, prefs)
+    except Fail as err:
+        print(f"tbird: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

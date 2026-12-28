@@ -75,7 +75,7 @@ elif tool == "slackcli":
         out = {**channel, "messages": [m for m in channel["messages"] if float(m["ts"]) > float(opt("--oldest"))]}
     elif args[:2] == ["conversations", "read"]:
         out = {"messages": fx["threads"].get(f"{args[2]}:{opt('--thread-ts')}", [])}
-elif tool == "apple":
+elif tool in ("apple", "tbird"):
     if args[:2] == ["mail", "search"]:
         # Gmail: no message is under inbox or sent. The newest is in a wide search too, unless that finds nothing.
         out = fx["newest"] if opt("--limit") == "1" else fx["mail"] and fx["mail"] + fx["newest"] if "--mailbox" not in args else []
@@ -95,6 +95,22 @@ elif tool == "apple":
     elif args[:2] == ["whatsapp", "export"]:
         found = sorted((m for c in fx["chats"] if str(c["id"]) == args[2] for m in c["messages"]), key=lambda m: m["date"])
         out = {"messages": found[-int(opt("--limit")):]}
+elif tool == "wacli":
+    if args[:2] != ["--read-only", "--json"]:
+        print("stub: wacli must be read-only", file=sys.stderr); sys.exit(9)
+    args, zero, wrap = args[2:], "0001-01-01T00:00:00Z", lambda data: {"success": True, "data": data, "error": None}
+    if args[:1] == ["doctor"]:
+        out = wrap({"authenticated": fx.get("linked", True)})
+    elif args[:2] == ["sync", "health"]:
+        if fx.get("sync_down"):
+            print("sync health requires a running, responsive sync --follow", file=sys.stderr); sys.exit(1)
+        out = wrap({"generation": 1})
+    elif args[:2] == ["chats", "list"]:
+        out = wrap([{"jid": f"{c['id']}@s.whatsapp.net", "kind": "dm", "name": c["title"], "archived": False,
+                     "last_message_ts": max((m["Timestamp"] for m in c["wacli"]), default=zero)} for c in fx["chats"]]
+                   + [{"jid": "555@g.us", "kind": "group", "name": "A group", "archived": False, "last_message_ts": "2026-12-18T15:00:00Z"}])
+    elif args[:2] == ["messages", "list"]:
+        out = wrap({"messages": sorted((m for c in fx["chats"] if f"{c['id']}@s.whatsapp.net" == opt("--chat") for m in c["wacli"]), key=lambda m: m["Timestamp"], reverse=True)})
 elif tool == "acli":
     if args[:3] == ["jira", "auth", "status"]:
         sys.stdout.write(fx.get("jira_status", "✓ Authenticated\n  Site: example.atlassian.net\n  Authentication Type: oauth\n")); sys.exit(0)
@@ -170,6 +186,7 @@ READS = [
     ("slackcli", "users", "info"), ("acli", "jira", "auth", "status"), ("acli", "jira", "workitem", "view"),
     ("apple", "mail", "search"), ("apple", "mail", "accounts"), ("apple", "mail", "status"), ("sqlite3", "-readonly"), ("apple", "calendar", "events"), ("apple", "reminders", "show-all"),
     ("apple", "whatsapp", "status"), ("apple", "whatsapp", "chats"), ("apple", "whatsapp", "export"),
+    ("tbird", "mail", "search"), ("tbird", "mail", "accounts"), ("tbird", "calendar", "events"), ("wacli", "--read-only", "--json"),
 ]
 
 
@@ -184,9 +201,10 @@ class DailyEvidenceTests(Harness):
         write(self.workbench / ".tickets/done/.keep", "")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "seed")
-        for tool in ("gh", "slackcli", "apple", "acli", "sqlite3"):
+        for tool in ("gh", "slackcli", "apple", "acli", "sqlite3", "tbird", "wacli"):
             write(self.bin / tool, STUB, 0o755)
         self.fixtures = copy.deepcopy(FIXTURES)
+        self.env["WORKBENCH_INTEL_APPS"] = "mac"  # wherever the tests run
         self.env.update({"FIXTURES": str(self.tmp / "fixtures.json"), "CALLS": str(self.tmp / "calls.log")})
 
     def refresh(self, now: str):
@@ -238,6 +256,52 @@ class DailyEvidenceTests(Harness):
         path.write_text(path.read_text() + line + "\n")
         self.git("commit", "-qam", "daily-evidence: correction")
         return path.read_text()
+
+    # --- on Linux -------------------------------------------------------
+
+    def test_on_linux_mail_calendar_and_whatsapp_come_from_thunderbird_and_wacli(self):
+        self.env["WORKBENCH_INTEL_APPS"] = "linux"
+        self.settings(whatsapp=True)
+        flags = lambda bulk, unsubscribe: {"bulk": bulk, "unsubscribe": unsubscribe}
+        self.fixtures["mail"] = [
+            {"id": "901", "date_iso": "2026-12-18T15:10:00Z", "from": "Sam Rivera <sam@example.com>", "subject": "Budget numbers", **flags(False, False)},
+            {"id": "905", "date_iso": "2026-12-18T15:11:00Z", "from": "Shop <deals@shop.example>", "subject": "Half off", **flags(True, True)},
+            {"id": "906", "date_iso": "2026-12-18T15:12:00Z", "from": "Bank <alerts@bank.example>", "subject": "Payment due", **flags(True, True)},
+            {"id": "907", "date_iso": "2026-12-18T15:13:00Z", "from": "New Shop <hello@new.example>", "subject": "Hello", **flags(True, True)},
+        ]
+        write(self.workbench / NAME / "mail-senders.json", json.dumps({"deals@shop.example": [40, 40, 39], "alerts@bank.example": [12, 12, 1]}))
+        say = lambda ident, at, text, mine=False, **more: {"MsgID": ident, "Timestamp": at, "FromMe": mine, "Text": text, "MediaType": "", **more}
+        chat = {"id": 7, "title": "Dana", "wacli": [say("A1", "2026-12-18T14:00:00Z", "are you coming?"), say("A2", "2026-12-18T14:01:00Z", "", ReactionToID="A0")]}
+        self.fixtures["chats"] = [chat]
+        # What the Mac recorded of its reminders has nothing here to close it.
+        write(self.workbench / NAME / "ledger.json", json.dumps({"version": 1, "events": [], "sources": {"reminders": {"state": "ok"}},
+              "items": {"reminder:old": {"kind": "reminder", "state": "open", "title": "Old", "facts": {}}}}))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "from the Mac")
+        result = self.refresh("2026-12-18T15:30:00Z")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("apple", {call[0] for call in self.calls()})
+        self.assertEqual({s["state"] for s in self.ledger()["sources"].values()}, {"ok"})
+        self.assertNotIn("reminders", self.ledger()["sources"])
+        titles = {i["title"] for i in self.ledger()["items"].values()}
+        self.assertTrue({"Mail from Sam Rivera: Budget numbers", "Mail from Bank: Payment due", "Mail from New Shop: Hello", "WhatsApp from Dana", "Standup"} <= titles, titles)
+        self.assertFalse({"Mail from Shop: Half off", "Old"} & titles)
+        kinds = {i["title"]: i["kind"] for i in self.ledger()["items"].values()}
+        self.assertEqual((kinds["Mail from Sam Rivera: Budget numbers"], kinds["Mail from Bank: Payment due"]), ("mail", "mail-notice"))
+
+        # One that synced late, behind the chat's last message, is still told, once.
+        chat["wacli"].insert(0, say("A9", "2026-12-18T13:59:00Z", "it's at 6"))
+        self.refresh("2026-12-18T16:00:00Z")
+        told = [e for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:00:00Z" and e["key"].startswith("whatsapp:")]
+        self.assertEqual(len(told), 1)
+        self.assertIn("it's at 6", json.dumps(told))
+        self.assertNotIn("are you coming", json.dumps(told))
+        self.refresh("2026-12-18T16:30:00Z")
+        self.assertFalse([e for e in self.ledger()["events"] if e["at"] == "2026-12-18T16:30:00Z"])
+
+        self.fixtures["sync_down"] = True
+        self.refresh("2026-12-18T17:00:00Z")
+        self.assertEqual(self.ledger()["sources"]["whatsapp"]["state"], "failed")
 
     # --- the first run --------------------------------------------------
 

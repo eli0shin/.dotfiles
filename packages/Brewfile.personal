@@ -37,6 +37,12 @@ if OS.mac?
 	cask "zoom"
 end
 
+# The Chief of Staff's WhatsApp on omarchy, where there is no WhatsApp Desktop
+if OS.linux? && File.exist?("/usr/share/omarchy")
+	tap "openclaw/tap", trusted: true
+	brew "openclaw/tap/wacli"
+end
+
 brew "mosh"
 brew "moshi-hook"
 brew "iperf3"

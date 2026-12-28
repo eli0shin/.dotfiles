@@ -3,7 +3,8 @@
 all day, outside any conversation (COLLECTORS.md).
 
 Trusted code only, no model. It reads the daily-update skill's sources with
-fixed read-only commands (gh, slackcli, apple) and the Workbench's own action
+fixed read-only commands (gh, slackcli, apple; on Linux, tbird and wacli in place
+of apple) and the Workbench's own action
 items (and WhatsApp, when its setting turns it on), reconciles them with what it recorded before, and writes, all under
 daily-evidence/:
 
@@ -56,6 +57,14 @@ MAX_SEARCH_PAGES = 5
 MAX_DEPLOYMENT_PAGES = 5  # of 100 deployments, per repo per run
 FINAL_STATUSES = {"success", "failure", "error", "inactive"}  # a deployment in any other status is read again
 COMMAND_TIMEOUT = 120
+
+# Which apps hold his mail, calendar and WhatsApp: the Mac's, read with `apple`, or on Linux
+# Thunderbird, read with `tbird`, and a linked WhatsApp device, read with `wacli`. Both are read
+# into the same shape. Linux has no Reminders, so there they are no source at all.
+MAC = os.environ.get("WORKBENCH_INTEL_APPS", "mac" if sys.platform == "darwin" else "linux") == "mac"
+MAIL_APP = "apple" if MAC else "tbird"
+MAIL_SENDERS = "mail-senders.json"
+PROMOTER = 0.7  # the share of a sender's mail Mail classed as promotions from which its bulk mail is left out
 
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 SLACK_LINK = re.compile(r"https://[\w.-]+\.slack\.com/archives/([CDG][A-Z0-9]+)/p(\d{10})(\d{6})(?:\?[^\s)>]*?thread_ts=(\d+\.\d+))?")
@@ -324,6 +333,13 @@ def read_follow(path: Path) -> tuple[dict, list[str]]:
         unread += [f"slack_channels `{workspace}`: `{n}` isn't a channel name" for n in names if n not in good]
         follow["slack_channels"][workspace] = good
     return follow, unread
+
+
+def drop_reminders(ledger: dict) -> None:
+    """Where reminders aren't a source, the ones another machine recorded leave the ledger: nothing here would ever close them."""
+    ledger["items"] = {k: i for k, i in (ledger.get("items") or {}).items() if i.get("kind") != "reminder"}
+    ledger["events"] = [e for e in ledger.get("events") or [] if e.get("kind") != "reminder"]
+    ledger["sources"] = {name: s for name, s in (ledger.get("sources") or {}).items() if name != "reminders"}
 
 
 def drop_retired(ledger: dict) -> None:
@@ -998,6 +1014,26 @@ def mail_classes(since: datetime) -> dict[str, dict]:
             for ident, automated, unwanted, listed in rows if ident}
 
 
+def sender_classes(workbench: Path, found: list[dict]) -> dict[str, dict]:
+    """mail_classes, where no Mail classes anything: from the message's own headers and what Mail made of
+    its sender's earlier mail. `mail-senders.json` holds that per address, as [messages, a machine's,
+    promotions]; it was counted on the Mac, over a year. Bulk mail from a sender it doesn't know is kept,
+    since a stray promotion costs less than a missed bill."""
+    try:
+        senders = json.loads((workbench / OUT / MAIL_SENDERS).read_text())
+    except FileNotFoundError:
+        senders = {}
+    except json.JSONDecodeError as err:
+        raise SourceError(f"{OUT}/{MAIL_SENDERS} isn't valid JSON ({err})")
+    classes = {}
+    for message in found:
+        address = re.sub(r"^.*<([^>]*)>.*$", r"\1", message.get("from") or "", flags=re.DOTALL).strip().lower()
+        count, machine, promotions = senders.get(address) or (0, 0, 0)
+        classes[message.get("id")] = {"automated": bool(message.get("bulk")) or bool(count and machine / count >= 0.5),
+                                      "unwanted": bool(count and promotions / count >= PROMOTER), "list": bool(message.get("unsubscribe"))}
+    return classes
+
+
 def collect_mail(run: Run) -> None:
     """Every mailbox but trash, junk and drafts, never the inbox alone: Mail keeps all of a Gmail account
     under All Mail, where a search by inbox or sent finds nothing, and what Eli needs is often not in his
@@ -1005,21 +1041,21 @@ def collect_mail(run: Run) -> None:
     open until he replies; a machine's (a bill, a shipment, a due date) is a notice, an observation kept
     for MAIL_NOTICE_DAYS, since no reply will ever close it. Every run reads the whole window again, so
     mail that Mail receives late, or an earlier run didn't see, is still found; keys make that harmless."""
-    newest = command(["apple", "mail", "search", "", "--limit", "1", "--json"])
+    newest = command([MAIL_APP, "mail", "search", "", "--limit", "1", "--json"])
     newest_at = parse(newest[0].get("date_iso")) if newest else None
     if not newest_at or run.now - newest_at > MAIL_STALE:
-        raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: Mail.app isn't syncing",
+        raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: {'Mail.app' if MAC else 'Thunderbird'} isn't syncing",
                           state="stale", since=iso(newest_at))
     since = run.now - FIRST_WINDOW
     days = str(math.ceil((FIRST_WINDOW + OVERLAP) / timedelta(days=1)))
-    own = {address.lower() for account in command(["apple", "mail", "accounts", "--json"]) for address in account.get("addresses") or []}
-    found = command(["apple", "mail", "search", "", "--since", days, "--limit", str(MAIL_READ), "--json"])
+    own = {address.lower() for account in command([MAIL_APP, "mail", "accounts", "--json"]) for address in account.get("addresses") or []}
+    found = command([MAIL_APP, "mail", "search", "", "--since", days, "--limit", str(MAIL_READ), "--json"])
     if newest[0].get("id") not in {message.get("id") for message in found}:
         raise SourceError(f"the search of the last {days} days left out the newest message, from {eastern(newest_at)}")
     if len(found) >= MAIL_READ:
         run.sources["mail"] = {"state": "incomplete", "through": iso(since),
                                "error": f"read only the newest {MAIL_READ} messages of the last {days} days"}
-    classes = mail_classes(since - OVERLAP)
+    classes = mail_classes(since - OVERLAP) if MAC else sender_classes(run.workbench, found)
     left_out_senders = mail_left_out()
     sent, received = [], []
     for message in found:
@@ -1054,7 +1090,7 @@ def collect_mail(run: Run) -> None:
             if expires > run.now:
                 run.updates.append({
                     "key": "mail-notice:" + hashlib.sha1(str(ident).encode()).hexdigest()[:12], "kind": "mail-notice", "state": "observed",
-                    "title": f"Mail from {name}: {subject}", "url": f"apple mail export {ident}",
+                    "title": f"Mail from {name}: {subject}", "url": f"{MAIL_APP} mail export {ident}",
                     "activity": iso(moment), "expires": iso(expires), "facts": {"id": ident, "from": name},
                 })
             continue
@@ -1063,7 +1099,7 @@ def collect_mail(run: Run) -> None:
         key = mail_key(thread)
         writers.setdefault(key, {})[name] = max(moment, writers.get(key, {}).get(name, moment))
         if key not in asks or moment > parse(asks[key]["activity"]):
-            asks[key] = {"key": key, "kind": "mail", "title": subject, "url": f"apple mail export {ident}",
+            asks[key] = {"key": key, "kind": "mail", "title": subject, "url": f"{MAIL_APP} mail export {ident}",
                          "activity": iso(moment), "facts": {"thread": thread, "id": ident, "from": name, "subject": subject}}
     # Threads whose mail to him is older than the window: the open ones, and those he wrote in again.
     for key, item in run.previous.items():
@@ -1109,17 +1145,51 @@ def whatsapp_key(jid: str) -> str:
     return "whatsapp:" + hashlib.sha1(jid.encode()).hexdigest()[:12]
 
 
+def whatsapp_newest() -> datetime | None:
+    """When the store's newest message was sent; a SourceError when the store isn't being kept."""
+    if MAC:
+        store = command(["apple", "whatsapp", "status", "--json"])
+        if not store.get("usable"):
+            raise SourceError(f"apple whatsapp status: {store.get('status') or 'not usable'}")
+        return parse(store.get("last_message"))
+    store = command(["wacli", "--read-only", "--json", "doctor"]).get("data") or {}
+    if not store.get("authenticated"):
+        raise SourceError("wacli isn't linked to Eli's phone (wacli auth)")
+    command(["wacli", "--read-only", "--json", "sync", "health"])  # fails unless the running sync has a live connection
+    return max((c["at"] for c in map(wacli_chat, command(["wacli", "--read-only", "--json", "chats", "list", "--limit", "100000"]).get("data") or []) if c["at"]), default=None)
+
+
+def wacli_chat(chat: dict) -> dict:
+    at = parse(chat.get("last_message_ts"))
+    return {"jid": chat.get("jid"), "id": chat.get("jid"), "type": "chat" if chat.get("kind") == "dm" else chat.get("kind"), "title": chat.get("name"),
+            "archived": chat.get("archived"), "date": chat.get("last_message_ts"), "at": at if at and at.year > 2000 else None}  # Go's zero time: no message
+
+
+def whatsapp_chats() -> list[dict]:
+    if MAC:
+        return command(["apple", "whatsapp", "chats", "--limit", "0", "--json"])
+    return [c for c in map(wacli_chat, command(["wacli", "--read-only", "--json", "chats", "list", "--limit", "100000"]).get("data") or []) if c["at"]]
+
+
+def whatsapp_messages(chat) -> list[dict]:
+    """A chat's newest messages. wacli's rows for reactions, deletions and system events say nothing, so they are none."""
+    if MAC:
+        return command(["apple", "whatsapp", "export", str(chat), "--limit", str(WHATSAPP_READ), "--json"]).get("messages") or []
+    found = (command(["wacli", "--read-only", "--json", "messages", "list", "--chat", str(chat), "--limit", str(WHATSAPP_READ)]).get("data") or {}).get("messages") or []
+    said = [{"id": m.get("MsgID"), "date": m.get("Timestamp"), "from_me": m.get("FromMe"), "kind": m.get("MediaType") or "text",
+             "text": m.get("Text") or m.get("MediaCaption")} for m in found
+            if not m.get("ReactionToID") and not m.get("Revoked") and not m.get("DeletedForMe") and (m.get("Text") or m.get("MediaType"))]
+    return sorted(said, key=lambda m: parse(m["date"]) or datetime.min.replace(tzinfo=timezone.utc))
+
+
 def collect_whatsapp(run: Run) -> None:
     """One-to-one chats, read from WhatsApp Desktop's store: a chat whose last message isn't Eli's
     is open, like a DM; his message after it is a reply. Every message not read before, his or theirs,
     is told in the run's one change to that chat, whether or not the chat's state moved. A group
     message isn't addressed to him, and the store can't tell when he is mentioned, so groups aren't read."""
-    store = command(["apple", "whatsapp", "status", "--json"])
-    if not store.get("usable"):
-        raise SourceError(f"apple whatsapp status: {store.get('status') or 'not usable'}")
-    newest_at = parse(store.get("last_message"))
+    newest_at = whatsapp_newest()
     if not newest_at or run.now - newest_at > WHATSAPP_STALE:
-        raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: WhatsApp Desktop isn't syncing",
+        raise SourceError(f"stale since {eastern(newest_at) if newest_at else 'never'}: {'WhatsApp Desktop' if MAC else 'wacli'} isn't syncing",
                           state="stale", since=iso(newest_at))
     # WhatsApp Desktop receives a backlog late (after sleep or time offline), and each message keeps
     # the time it was sent, so new chats are looked for over at least a day, however recent the last
@@ -1127,8 +1197,8 @@ def collect_whatsapp(run: Run) -> None:
     floor = min(run.window("whatsapp"), run.now - WHATSAPP_STALE) - OVERLAP
     # Until each is next read, a cursor an earlier collector left is the date alone.
     read_at = {key: c if isinstance(c, dict) else {"date": c} for key, c in (run.ledger.get("whatsapp_read") or {}).items()}
-    chats = {c["jid"]: c for c in command(["apple", "whatsapp", "chats", "--limit", "0", "--json"])
-             if c.get("type") == "chat" and WHATSAPP_JID.match(str(c.get("jid") or "")) and isinstance(c.get("id"), int)}
+    chats = {c["jid"]: c for c in whatsapp_chats()
+             if c.get("type") == "chat" and WHATSAPP_JID.match(str(c.get("jid") or "")) and (isinstance(c.get("id"), int) or not MAC)}
     known = run.open_previous("whatsapp")
     by_key = {whatsapp_key(jid): chat for jid, chat in chats.items()}
 
@@ -1137,7 +1207,10 @@ def collect_whatsapp(run: Run) -> None:
         synced late from before that): within the lookback, or after an open item's last activity however
         old, such as Eli's reply synced late from his phone."""
         last, cursor = parse(chat.get("date")), read_at.get(key) or {}
-        if not last or chat.get("archived") or (iso(last) == cursor.get("date") and chat.get("message_count") == cursor.get("count", chat.get("message_count"))):
+        if not last or chat.get("archived"):
+            return False
+        # wacli counts no messages, so what synced late behind a chat's last message shows only by reading it.
+        if (MAC or last <= floor) and (iso(last) == cursor.get("date") and chat.get("message_count") == cursor.get("count", chat.get("message_count"))):
             return False
         activity = parse((known.get(key) or {}).get("activity"))
         return last > floor or bool(activity and last > activity)
@@ -1151,12 +1224,13 @@ def collect_whatsapp(run: Run) -> None:
                                    "error": f"read {len(read)} of {len(fresh)} chats with new messages; the rest, from {eastern(start)}, are read next run"}
     pending = {key for key, _ in fresh[len(read):]}
     for key, chat in read:
-        found = command(["apple", "whatsapp", "export", str(chat["id"]), "--limit", str(WHATSAPP_READ), "--json"])
-        messages = [m for m in found.get("messages") or [] if parse(m.get("date"))]
+        messages = [m for m in whatsapp_messages(chat["id"]) if parse(m.get("date"))]
         previous, cursor = run.previous.get(key, {}), read_at.get(key) or {}
         rows = [m["id"] for m in messages if isinstance(m.get("id"), int)]
         run.whatsapp_reads[key] = {"date": iso(parse(chat["date"])), "count": chat.get("message_count"),
                                    "row": max(rows + [cursor.get("row") or 0])}
+        if not MAC:  # its messages have IDs but no order of arrival, so what was read is known by ID
+            run.whatsapp_reads[key]["seen"] = [m["id"] for m in messages]
         before = parse(previous.get("activity"))
 
         def unread(message: dict) -> bool:
@@ -1165,7 +1239,9 @@ def collect_whatsapp(run: Run) -> None:
             at = parse(message["date"])
             if not (at > floor or (before and at > before)):
                 return False
-            if cursor.get("row"):
+            if not MAC and "seen" in cursor:
+                return message["id"] not in cursor["seen"]
+            if MAC and cursor.get("row"):
                 return message.get("id", 0) > cursor["row"]
             return not cursor or at > parse(cursor["date"])
 
@@ -1179,7 +1255,7 @@ def collect_whatsapp(run: Run) -> None:
         activity = max(filter(None, [*incoming, before]), default=None)  # none in a chat only Eli has written in
         name = chat.get("title") or chat.get("handle") or "a WhatsApp chat"
         update = {
-            "key": key, "kind": "whatsapp", "title": f"WhatsApp from {name}", "url": f"apple whatsapp export {chat['id']}",
+            "key": key, "kind": "whatsapp", "title": f"WhatsApp from {name}", "url": f"apple whatsapp export {chat['id']}" if MAC else f"wacli --read-only messages list --chat {chat['jid']}",
             "activity": iso(activity), "state": "open",
             "facts": {"jid": chat["jid"], "chat_id": chat["id"], "from": name, "checked": iso(run.now)},
         }
@@ -1203,7 +1279,7 @@ def collect_whatsapp(run: Run) -> None:
         if key in run.whatsapp_reads or key in pending:
             continue
         if not chat:
-            run.updates.append({"key": key, "state": "gone", "resolution": "no longer on this Mac's WhatsApp"})
+            run.updates.append({"key": key, "state": "gone", "resolution": "no longer in this machine's WhatsApp"})
         elif chat.get("archived"):
             run.updates.append({"key": key, "state": "gone", "resolution": "archived in WhatsApp"})
         else:
@@ -1215,7 +1291,7 @@ def collect_whatsapp(run: Run) -> None:
 
 def collect_calendar(run: Run) -> None:
     today = run.now.astimezone(EASTERN).date()
-    events = command(["apple", "calendar", "events", "--from", today.isoformat(), "--days", "7", "--json"])
+    events = command([MAIL_APP, "calendar", "events", "--from", today.isoformat(), "--days", "7", "--json"])
     seen = set()
     for event in events:
         start, end = parse(event.get("start")), parse(event.get("end"))
@@ -1394,6 +1470,8 @@ def sources_for(run: Run) -> list:
     for name, collect in SOURCES:
         if name == "slack":
             sources += slack_sources(run)
+        elif name == "reminders" and not MAC:
+            continue
         elif name not in ("whatsapp", "jira") or getattr(run, name):
             sources.append((name, collect))
     return sources
@@ -1727,6 +1805,8 @@ def main() -> int:
     whatsapp = whatsapp_on()
     if not whatsapp:
         drop_whatsapp(ledger)
+    if not MAC:
+        drop_reminders(ledger)
     drop_retired(ledger)
     jira = jira_on()
     if not jira:

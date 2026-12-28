@@ -8,7 +8,7 @@ artifacts outside any Pi conversation, on an opt-in schedule or on demand.
   workbench-intel disable <collector>              take it off the schedule
   workbench-intel stop                             take every collector off and remove the schedule
   workbench-intel collectors                       list the collectors that exist
-  workbench-intel tick                             run the due collectors (the LaunchAgent calls this)
+  workbench-intel tick                             run the due collectors (the LaunchAgent, or on Linux the systemd timer, calls this)
 
 A collector is a directory under collectors/ holding collector.json and an
 executable `run`; COLLECTORS.md is the contract. Runs are serialized by one
@@ -42,6 +42,7 @@ PATH_DIRS = [
     str(HOME / ".pi/agent/bin"),
     str(HOME / ".local/bin"),
     "/opt/homebrew/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
     "/usr/local/bin",
     "/usr/bin",
     "/bin",
@@ -567,7 +568,7 @@ def execute(spec: dict, status: dict, running: dict) -> dict:
     tree = add_worktree(name, base)
     env = {
         **os.environ,
-        # The LaunchAgent's PATH is PATH_DIRS; a refresh keeps the caller's PATH first.
+        # The schedule's PATH is PATH_DIRS; a refresh keeps the caller's PATH first.
         "PATH": os.pathsep.join([p for p in os.environ.get("PATH", "").split(os.pathsep) if p] + PATH_DIRS),
         "WORKBENCH_DIR": str(tree),
         "WORKBENCH_INTEL_CHECKOUT": str(workbench_dir()),
@@ -734,7 +735,78 @@ def status_line(entry: dict, reference: datetime) -> str:
     return "; ".join(parts)
 
 
-# --- the LaunchAgent --------------------------------------------------------
+# --- the schedule: a LaunchAgent, or on Linux a systemd user timer ----------
+
+
+def on_systemd() -> bool:
+    return os.environ.get("WORKBENCH_INTEL_SCHEDULER", "systemd" if sys.platform.startswith("linux") else "launchd") == "systemd"
+
+
+def schedule_installed() -> bool:
+    return (unit_path("timer") if on_systemd() else plist_path()).exists()
+
+
+def install_schedule() -> None:
+    install_timer() if on_systemd() else install_launch_agent()
+
+
+def remove_schedule() -> bool:
+    return remove_timer() if on_systemd() else remove_launch_agent()
+
+
+def schedule_environment() -> dict[str, str]:
+    """What the scheduled tick runs with: neither launchd nor systemd gives it the login shell's environment."""
+    environment = {"PATH": os.pathsep.join(PATH_DIRS)}
+    for key in ("WORKBENCH_DIR", "WORKBENCH_INTEL_STATE_DIR", "WORKBENCH_INTEL_COLLECTORS_DIR"):
+        if os.environ.get(key):
+            environment[key] = os.environ[key]
+    return environment
+
+
+def unit_path(kind: str) -> Path:
+    config = os.environ.get("XDG_CONFIG_HOME")
+    units = env_path("WORKBENCH_INTEL_UNITS_DIR", (Path(config) if config else HOME / ".config") / "systemd/user")
+    return units / f"workbench-intel.{kind}"
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([os.environ.get("WORKBENCH_INTEL_SYSTEMCTL", "systemctl"), "--user", *args], capture_output=True, text=True)
+
+
+def install_timer() -> None:
+    # MISE_QUIET: Omarchy runs gh through `mise use`, which prints to stdout ahead of gh's own output.
+    environment = {**schedule_environment(), "MISE_QUIET": "1"}
+    lines = "".join(f'Environment="{key}={value}"\n' for key, value in environment.items())
+    units = {
+        "service": "[Unit]\nDescription=Run the Workbench collectors that are due\n\n"
+                   f"[Service]\nType=oneshot\n{lines}ExecStart={program_path()} tick\nNice=10\nIOSchedulingClass=idle\n",
+        "timer": "[Unit]\nDescription=Check for due Workbench collectors\n\n"
+                 f"[Timer]\nOnStartupSec=60\nOnUnitActiveSec={TICK_SECONDS}\nOnActiveSec=1\nAccuracySec=15\n\n"
+                 "[Install]\nWantedBy=timers.target\n",
+    }
+    changed = False
+    for kind, text in units.items():
+        path = unit_path(kind)
+        if not path.exists() or path.read_text() != text:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            changed = True
+    if not changed and systemctl("is-active", "workbench-intel.timer").returncode == 0:
+        return
+    for args in (["daemon-reload"], ["enable", "workbench-intel.timer"], ["restart", "workbench-intel.timer"]):
+        result = systemctl(*args)
+        if result.returncode != 0:
+            raise Fail(f"systemctl --user {' '.join(args)}: {result.stderr.strip()}")
+
+
+def remove_timer() -> bool:
+    if not unit_path("timer").exists():
+        return False
+    systemctl("disable", "--now", "workbench-intel.timer")
+    for kind in ("timer", "service"):
+        unit_path(kind).unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    return True
 
 
 def launch_agents_dir() -> Path:
@@ -754,7 +826,7 @@ def program_path() -> str:
     return os.environ.get("WORKBENCH_INTEL_PROGRAM") or str(stable if stable.exists() else Path(__file__).absolute())
 
 
-def install_schedule() -> None:
+def install_launch_agent() -> None:
     logs = HOME / "Library/Logs/dotfiles"
     plist = {
         "Label": LABEL,
@@ -764,13 +836,10 @@ def install_schedule() -> None:
         "ProcessType": "Background",
         "LowPriorityIO": True,
         "Nice": 10,
-        "EnvironmentVariables": {"PATH": os.pathsep.join(PATH_DIRS)},
+        "EnvironmentVariables": schedule_environment(),
         "StandardOutPath": str(logs / "workbench-intel.log"),
         "StandardErrorPath": str(logs / "workbench-intel.err.log"),
     }
-    for key in ("WORKBENCH_DIR", "WORKBENCH_INTEL_STATE_DIR", "WORKBENCH_INTEL_COLLECTORS_DIR"):
-        if os.environ.get(key):
-            plist["EnvironmentVariables"][key] = os.environ[key]
     path = plist_path()
     data = plistlib.dumps(plist, sort_keys=False)
     if path.exists() and path.read_bytes() == data:
@@ -785,7 +854,7 @@ def install_schedule() -> None:
         raise Fail(f"launchctl bootstrap {path}: {result.stderr.strip()}")
 
 
-def remove_schedule() -> bool:
+def remove_launch_agent() -> bool:
     path = plist_path()
     launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
     if path.exists():
@@ -802,7 +871,7 @@ def cmd_status(args) -> int:
     names = [args.collector] if args.collector else collector_names()
     entries = [describe(name, reference) for name in names]
     if args.json:
-        print(json.dumps({"now": iso(reference), "schedule_installed": plist_path().exists(), "collectors": entries}, indent=2))
+        print(json.dumps({"now": iso(reference), "schedule_installed": schedule_installed(), "collectors": entries}, indent=2))
     else:
         for entry in entries:
             print(status_line(entry, reference))

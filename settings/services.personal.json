@@ -5,5 +5,12 @@
   },
   {
     "name": "moshi-hook"
+  },
+  {
+    "name": "chief-sources",
+    "script": "scripts/services/chief-sources.sh",
+    "platforms": [
+      "linux"
+    ]
   }
 ]

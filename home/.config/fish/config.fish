@@ -48,8 +48,18 @@ if test -r "$HOME/.config/certs/homelab-local-ca.crt"
     set -gx NODE_EXTRA_CA_CERTS "$HOME/.config/certs/homelab-local-ca.crt"
 end
 
+if test (uname -s) = Linux
+    # Homebrew's curl and Python trust only Homebrew's own bundle, which lacks the homelab CA;
+    # the system's has it (lib/certificates.sh)
+    if test -r /etc/ssl/certs/ca-certificates.crt
+        set -gx SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt
+    end
+    # Omarchy wraps gh and other tools in `mise use`, which prints to stdout ahead of their output
+    set -gx MISE_QUIET 1
+end
+
 # slackcli's login-auto signs in through a Chrome with device-bound sessions off (see the wrapper)
-if test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+if test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; or command -q google-chrome-stable
     set -gx SLACKCLI_BROWSER "$HOME/.local/bin/slackcli-browser"
 end
 
