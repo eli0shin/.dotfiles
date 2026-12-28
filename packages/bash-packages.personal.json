@@ -17,5 +17,13 @@
         "update": "\"$DOTFILES_DIR/scripts/install-openwhispr-fork.sh\""
       }
     }
+  },
+  {
+    "command": "hex",
+    "platforms": {
+      "linux": {
+        "install": "if command -v hyprctl >/dev/null; then curl -fsSL https://anoma.ly/hex/install-linux.sh | sh; else echo 'Hex needs a desktop; not installing it here'; fi"
+      }
+    }
   }
 ]
