@@ -237,6 +237,9 @@ export function installLogicalLineCopy(tui: PiTui): () => void {
 }
 
 export default function logicalLineCopy(pi: ExtensionAPI): void {
+  // Pi copies to the clipboard of the machine it runs on. Also send the copy to the terminal (OSC 52), which puts it on
+  // the clipboard of the machine Eli is sitting at.
+  process.env.PI_CLIPBOARD_OSC52 ??= "1";
   let restore: (() => void) | undefined;
   pi.on("session_start", async (_event, ctx) => {
     restore?.();
