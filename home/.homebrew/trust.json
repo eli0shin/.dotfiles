@@ -23,6 +23,7 @@
     "fanatics-gaming/tap/fbg-platform-tools",
     "felixkratz/formulae/sketchybar",
     "hashicorp/tap/terraform",
+    "openclaw/tap/wacli",
     "osx-cross/avr/avr-binutils",
     "osx-cross/avr/avr-gcc@8",
     "plannotator/tap/plannotator-tui",
