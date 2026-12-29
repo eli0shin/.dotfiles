@@ -9,7 +9,7 @@ Agents sign in to homelab apps as Eli, with his Kanidm passkey, through browse i
 
 ## Sign in
 
-This works on Eli's Mac and on omarchy, which both have his Chrome with Bitwarden. Step 4 differs on omarchy.
+This works on Eli's Mac and on omarchy, which both have his Chrome with Bitwarden.
 
 1. Open the app with browse `navigate`. If it shows the app, you are already signed in. If the app shows its own login page first, pick its SSO button.
 2. On "Kanidm auth.home.arpa", submit the username with `eval`. Bitwarden's autofill menu opens when the field has focus and cuts browse off, so `fill` and `click` fail on this page:
@@ -26,7 +26,7 @@ This works on Eli's Mac and on omarchy, which both have his Chrome with Bitwarde
 
 3. Click **Use Passkey** with browse. Bitwarden opens a Chrome window of its own, titled "Bitwarden", which browse can't reach.
 4. Drive that window with agent-desktop: `agent-desktop snapshot --app "Google Chrome" -i`, check that the window is "Bitwarden", then `agent-desktop click` the ref of the button "Passkey Item - Kanidm auth.home.arpa".
-   On omarchy, agent-desktop can't see Chrome, and the window is black in screenshots because Eli's Hyprland config hides it. Use the keyboard: check that `hyprctl activewindow -j` shows class `chrome-nngceckbapebfimnlniiiahkandclblb-Default`, then run `wtype -k Tab; sleep 0.4; wtype -k Tab; sleep 0.4; wtype -k Return`. The first Tab lands on the scroll area, the second on the passkey. A third would reach a menu that can turn Bitwarden off for the site.
+   On omarchy the app is `chrome`: take the id of the "Bitwarden" window from `agent-desktop list-windows --app chrome` and pass it to `snapshot` as `--window-id`. If Chrome isn't in `agent-desktop list-apps`, its accessibility is off: it needs `--force-renderer-accessibility` in ~/.config/chrome-flags.conf and `ACCESSIBILITY_ENABLED=1` in ~/.config/systemd/user/omarchy-browser-prewarm.service.d/accessibility.conf, then `omarchy-restart-browser --force`.
 5. The window closes and the tab goes on to the app. Done when a fresh snapshot shows the app itself.
 
 If Bitwarden asks to be unlocked, only Eli can do that: use browse's `handoff`.
