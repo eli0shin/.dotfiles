@@ -12,5 +12,12 @@
     "platforms": [
       "linux"
     ]
+  },
+  {
+    "name": "texted-code",
+    "script": "scripts/services/texted-code.sh",
+    "platforms": [
+      "linux"
+    ]
   }
 ]

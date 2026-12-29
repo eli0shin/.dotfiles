@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Sign-in codes texted to Eli's iPhone, kept on omarchy for 4 hours.
+
+  texted-code latest                                   the newest text, and when it arrived
+  texted-code wait --since <when> [--timeout <seconds>]
+                                                       every text that arrived after <when>, newest
+                                                       first; waits for one if there is none yet
+  texted-code delete <id>                              delete a text, and any copies of it, by its id
+  texted-code serve                                    receive texts (texted-code.service)
+
+<when> is a time ago (90s, 2m), an epoch time (`date +%s`), or the id of a text, for what came
+after it. `latest` and `wait` exit 1 when there is nothing to show.
+
+An iPhone Shortcuts automation posts each text to `serve` as {"text": "<the text>"}. It listens
+on this machine's Tailscale address only, and takes a text from anyone who can reach that.
+
+Each text is a file in ${XDG_STATE_HOME:-~/.local/state}/texted-code, named after its id: when it
+arrived, in epoch seconds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from socketserver import TCPServer
+
+PORT = 8643
+KEEP = 4 * 60 * 60 * 1_000_000  # microseconds, as every time here
+MAX_BODY = 64 * 1024
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "texted-code"
+ID = re.compile(r"(\d{1,12})(?:\.(\d{6}))?")
+
+
+class Fail(Exception):
+    pass
+
+
+def now() -> int:
+    return time.time_ns() // 1000
+
+
+def parse_id(text: str) -> int | None:
+    match = ID.fullmatch(text)
+    return int(match[1]) * 1_000_000 + int(match[2] or 0) if match else None
+
+
+def format_id(arrived: int) -> str:
+    return f"{arrived // 1_000_000}.{arrived % 1_000_000:06d}"
+
+
+def path_of(arrived: int) -> Path:
+    return STATE / f"{format_id(arrived)}.txt"
+
+
+def held() -> list[int]:
+    """When each text still kept arrived, newest first. Deletes the ones past their time."""
+    times = []
+    for path in STATE.glob("*.t*"):  # .txt, and a .tmp that a crash left
+        arrived = parse_id(path.stem)
+        if arrived is None:
+            continue
+        if now() - arrived >= KEEP:
+            path.unlink(missing_ok=True)
+        elif path.suffix == ".txt":
+            times.append(arrived)
+    return sorted(times, reverse=True)
+
+
+def read(arrived: int) -> str | None:
+    try:
+        return path_of(arrived).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None  # deleted or expired since it was listed
+
+
+storing = threading.Lock()
+
+
+def store(text: str) -> None:
+    with storing:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        arrived = now()
+        while path_of(arrived).exists():
+            arrived += 1
+        partial = path_of(arrived).with_suffix(".tmp")
+        with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+            file.write(text.encode("utf-8", "replace"))  # JSON allows lone surrogates, UTF-8 doesn't
+        partial.rename(path_of(arrived))
+
+
+def delete(ident: str) -> None:
+    arrived = parse_id(ident)
+    text = None if arrived is None else read(arrived)
+    if text is None:
+        raise Fail(f"no text with id {ident}")
+    # Two automations on the phone can match one text and both post it.
+    for other in held():
+        if read(other) == text:
+            path_of(other).unlink(missing_ok=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15  # seconds a client may stall
+
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.answer(411, "Send a Content-Length.")
+        if not 0 <= length <= MAX_BODY:
+            return self.answer(413, f"Send at most {MAX_BODY} bytes.")
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, RecursionError):
+            body = None
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            return self.answer(400, 'Send JSON with the text in it: {"text": "..."}')
+        store(text)
+        self.answer(200, "Got it.")
+
+    def answer(self, status: int, message: str) -> None:
+        data = f"{message}\n".encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Server(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer's own looks this machine's name up in DNS, which can hang at boot.
+        TCPServer.server_bind(self)
+
+    def service_actions(self) -> None:  # after each request, and every poll_interval
+        held()
+
+
+def serve(address: str | None, port: int) -> None:
+    if address is None:
+        found = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=30)
+        address = found.stdout.strip()
+        if found.returncode or not address:
+            raise Fail(f"Tailscale has no address yet: {found.stderr.strip()}")
+    try:
+        server = Server((address, port), Handler)
+    except OSError as error:
+        raise Fail(f"cannot listen on port {port} of this machine's Tailscale address: {error}")
+    print("Receiving texts", flush=True)
+    server.serve_forever(poll_interval=5)
+
+
+def parse_since(text: str) -> int:
+    if match := re.fullmatch(r"(\d{1,6})([smh])", text):
+        since = now() - int(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]] * 1_000_000
+    elif (since := parse_id(text)) is None:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a time ago (90s, 2m), an epoch time or an id")
+    # A bare number of seconds would read as 1970 and take any old text for a new one.
+    if not now() - KEEP - 60_000_000 <= since <= now():
+        raise argparse.ArgumentTypeError(f"{text!r} is not within the last 4 hours")
+    return since
+
+
+def ago(arrived: int) -> str:
+    seconds = max(0, now() - arrived) // 1_000_000
+    age = f"{seconds} s" if seconds < 120 else f"{seconds // 60} min"
+    return f"{datetime.fromtimestamp(arrived / 1_000_000):%Y-%m-%d %H:%M:%S}, {age} ago"
+
+
+def show(times: list[int]) -> bool:
+    texts = [(arrived, text) for arrived in times if (text := read(arrived)) is not None]
+    print("\n\n".join(f"id: {format_id(arrived)}\narrived: {ago(arrived)}\n\n{text}" for arrived, text in texts), end="\n" if texts else "")
+    return bool(texts)
+
+
+def wait(since: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while not show([arrived for arrived in held() if arrived > since]):
+        if time.monotonic() >= deadline:
+            older = held()
+            raise Fail("no new text arrived" + (f"; the newest is from {ago(older[0])}" if older else ""))
+        time.sleep(0.5)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="texted-code", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("latest")
+    waiting = commands.add_parser("wait")
+    waiting.add_argument("--since", type=parse_since, required=True)
+    waiting.add_argument("--timeout", type=float, default=120)
+    commands.add_parser("delete").add_argument("id")
+    serving = commands.add_parser("serve")
+    serving.add_argument("--address", help="instead of this machine's Tailscale address")
+    serving.add_argument("--port", type=int, default=PORT)
+    args = parser.parse_args()
+
+    try:
+        if args.command == "serve":
+            serve(args.address, args.port)
+        elif args.command == "wait":
+            wait(args.since, args.timeout)
+        elif args.command == "latest":
+            if not show(held()[:1]):
+                raise Fail("no texts")
+        else:
+            delete(args.id)
+            print("Deleted")
+    except Fail as error:
+        print(f"texted-code: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
