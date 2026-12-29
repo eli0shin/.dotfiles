@@ -179,6 +179,26 @@ bash tests/quickshell-logs.sh   # Linux only
 journalctl --user -u dotfiles-quickshell-logs.service
 ```
 
+## Texted sign-in codes on Omarchy
+
+On Omarchy, `dot service start` installs `texted-code.service`, a systemd user
+service that receives the sign-in codes texted to an iPhone, so agents get them
+without a Mac. An iPhone Shortcuts automation posts each text over Tailscale:
+
+- **Address:** `http://<Tailscale IPv4 address>:8643/`, with the address
+  `tailscale ip -4` prints on the Omarchy machine
+- **Method:** `POST`, with a JSON body
+- **Field:** `text`, the whole text, as a string
+
+It listens on the Tailscale address only, and takes a text from anyone who can
+reach it there. Each text is deleted 4 hours after it arrived.
+
+```bash
+texted-code --help                    # read, wait for and delete texts
+journalctl --user -u texted-code      # what arrived when, without the texts
+python3 tests/texted-code.py
+```
+
 ## Daily dot update on Linux
 
 On Linux machines with systemd, `dot service start` installs the
