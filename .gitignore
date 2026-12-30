@@ -40,6 +40,7 @@ home/.pi/agent/AGENTS.md
 home/.config/opencode/opencode.json
 home/.config/opencode/otel.json
 home/.config/review/config.json
+home/.config/aerospace/app-workspaces.json
 settings/automounts.json
 settings/defaults.json
 settings/keyboard.json
