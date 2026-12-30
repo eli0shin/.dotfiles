@@ -1,4 +1,5 @@
 # Auth and secrets
+home/.config/opencode/service.json
 **/local_vars.fish
 **/local_functions/
 **/*-local.lua
@@ -53,6 +54,7 @@ settings/symbolic-hotkeys.json
 home/Library/LaunchAgents/com.elioshinsky.app-launcher.plist
 home/Library/LaunchAgents/com.elioshinsky.tap-touch.plist
 home/Library/LaunchAgents/com.dotfiles.herdr-core.plist
+home/Library/LaunchAgents/com.dotfiles.phone-servers.plist
 home/.local/libexec/app-launcher
 
 # Local config overrides

@@ -19,5 +19,9 @@
     "platforms": [
       "linux"
     ]
+  },
+  {
+    "name": "phone-servers",
+    "script": "scripts/services/phone-servers.sh"
   }
 ]

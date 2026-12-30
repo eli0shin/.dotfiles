@@ -15,5 +15,10 @@
         "install": "if command -v hyprctl >/dev/null; then curl -fsSL https://anoma.ly/hex/install-linux.sh | sh; else echo 'Hex needs a desktop; not installing it here'; fi"
       }
     }
+  },
+  {
+    "command": "t3",
+    "install": "curl -fsSL https://t3.codes/install.sh | sh",
+    "update": "t3 update --yes"
   }
 ]
