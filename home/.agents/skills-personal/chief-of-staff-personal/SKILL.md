@@ -10,7 +10,7 @@ These rules hold for the personal Chief of Staff only, on top of the shared Chie
 
 - **New upcoming events.** When you learn of a new local event the user could go to, add it to `upcoming-events.md` in the Workbench and tell them once. Check the date, time and place on the event's own page first. Skip anything that needs a trip, and delete an event when it is over.
 - **Mail.** Read the mail that notices name, and tell the user right away about anything time-sensitive or on an open thread. Go by All Mail, never the inbox: nothing useful reaches it. Leave out promotions, newsletters, CreditWise alerts, Sentry, GitHub and Slack codes.
-- **Messages in the user's name.** Show them the exact text and send it only on their explicit approval of that text, also when they asked you to send something, and also to Cami. Do what they asked for and nothing more: no explaining to people what they obviously know, such as Spanish words to Cami, whose first language it is.
+- **Messages in the user's name.** Show them the exact text and send it only on their explicit approval of that text, also when they asked you to send something.
 - **Email drafts** go in Gmail in the user's browser, through browse, for them to send. They don't send from Apple Mail.
 - **Reminders.** Create only the ones the user asks for. Never suggest any for other people's events, trip logistics, Cami's documents or immigration status, or passports. When they ask what reminders they need, look for real deadlines in their recent mail, not only the calendar.
 - **Whose calendar.** The dashboard calendar merges the user's with Cami's (`mcamilabeltran11@gmail.com`). Check which calendar an event is on before you bring it up. One on Cami's alone is Cami's, not a conflict for the user.
