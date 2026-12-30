@@ -1,0 +1,13 @@
+#!/bin/sh
+# herdr-core and hc for SSH sessions on the Mac (config.fish puts this directory first on PATH).
+#
+# herdr-core starts a stopped core directly when it sees these variables. That core runs outside
+# the desktop login, so nothing in its terminals can use the login keychain, and Claude Code is
+# signed out there. Another machine that keeps this one connected reaches it seconds after a
+# restart, before anything on the desktop starts the core. Without the variables, the core starts
+# in the desktop login. While no one is logged in there, a direct start keeps the Mac reachable,
+# and herdr-core-login moves that core into the desktop at the next login.
+if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+    unset SSH_CONNECTION SSH_CLIENT SSH_TTY
+fi
+exec "$HOME/.local/bin/$(basename "$0")" "$@"

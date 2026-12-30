@@ -234,6 +234,31 @@ installed before one of its dependencies. `brew bundle` can upgrade a
 dependency without upgrading all its dependents, which leaves those linked
 against the old version.
 
+## herdr-core starts at login on the MacBook
+
+The `com.dotfiles.herdr-core` LaunchAgent (`settings/launch-agents.personal.json`)
+starts herdr-core when Eli logs in, so its terminals belong to the desktop login
+and can use the login keychain. A core started over SSH can't, and Claude Code is
+signed out in its terminals.
+
+Other machines connect over SSH and can arrive first. So in SSH sessions
+`config.fish` puts `~/.local/libexec/herdr-ssh` first on `PATH`: its `herdr-core`
+and `hc` start a stopped core in the desktop login too. While no one is logged in
+there, they start it over SSH, so the Mac stays reachable, and the LaunchAgent
+moves that core into the desktop at the next login. Programs already running then
+keep running without the keychain; new terminals have it.
+
+After a restart, FileVault keeps SSH keys, Tailscale and herdr-core off until
+someone enters Eli's password, at the Mac or with `ssh` from the same network
+(`man apple_ssh_and_filevault`).
+
+`launchctl managername` prints `Aqua` in a terminal of the desktop login, and
+`Background` in one started over SSH.
+
+```bash
+bash tests/herdr-ssh.sh
+```
+
 ## Share work-Mac herdr-core through devbox
 
 On the Mac, keep this script running in a dedicated terminal/pane:

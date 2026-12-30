@@ -1,0 +1,9 @@
+[
+  {
+    "label": "com.dotfiles.herdr-core",
+    "script": "~/.local/bin/herdr-core-login",
+    "run_at_load": true,
+    "stdout_log": "~/Library/Logs/dotfiles/herdr-core.log",
+    "stderr_log": "~/Library/Logs/dotfiles/herdr-core.err.log"
+  }
+]

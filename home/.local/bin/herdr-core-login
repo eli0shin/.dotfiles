@@ -1,0 +1,20 @@
+#!/bin/sh
+# Start herdr-core at login on the Mac, without waiting for Horde or another machine to need it.
+# Run by the com.dotfiles.herdr-core LaunchAgent.
+#
+# Before anyone logs in, another machine can start the core over SSH, outside the desktop login
+# (libexec/herdr-ssh). Restarting such a core here moves it into the login: new terminals can use
+# the login keychain, and running programs go on as they are. That happens once per login, so
+# `dot`, which reloads this agent, never restarts a core in use.
+core="$HOME/.local/bin/herdr-core"
+moved="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/herdr-core-login"
+
+# Runs in the core's own session. Like any command, it starts a stopped core, in its own launchd
+# job and with the login shell's environment.
+[ "$("$core" exec launchctl managername)" = Background ] || exit 0
+
+login="$(sysctl -n kern.bootsessionuuid) $(launchctl print "gui/$(id -u)" | awk '$1 == "asid" { print $3; exit }')"
+[ "$(cat "$moved" 2>/dev/null)" != "$login" ] || exit 0
+"$core" server restart || exit
+mkdir -p "$(dirname "$moved")"
+echo "$login" > "$moved"

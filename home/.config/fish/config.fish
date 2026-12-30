@@ -110,3 +110,14 @@ fish_add_path $HOME/.sst/bin
 # opencode
 fish_add_path $HOME/.opencode/bin
 
+
+# Over SSH on the Mac, hc starts a stopped core in the desktop login (see the wrapper). Last, so
+# it comes ahead of ~/.local/bin.
+if set -q SSH_CONNECTION; and test -e "$HOME/Library/LaunchAgents/com.dotfiles.herdr-core.plist"
+    set -gx PATH "$HOME/.local/libexec/herdr-ssh" $PATH
+    # `hc machine update` on another machine restarts ~/.local/bin/herdr-core by its path, past the
+    # wrapper. A terminal keeps the variables: nvim picks its clipboard by them.
+    if not isatty stdin; and launchctl print "gui/"(id -u) >/dev/null 2>&1
+        set -e SSH_CONNECTION SSH_CLIENT SSH_TTY
+    end
+end
