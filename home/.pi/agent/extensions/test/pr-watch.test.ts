@@ -1889,6 +1889,23 @@ for (const restart of [true, false]) {
       const snapshot = await worker.readWorkerSnapshot("session-123", `paused-${restart}`);
       assert.deepEqual(snapshot.quotaWait, restart ? { failureId: wait.failureId, dueAt: wait.dueAt } : undefined);
       assert.equal(snapshot.latestSettlement?.response, restart ? undefined : "Usage limited");
+      if (!restart) return;
+
+      // Reopened too late to resume: usage-limit-resume drops the wait, and that is a stop.
+      const reopened = createHarness({ stateRoot: worker.stateRoot, sessionId: "paused-true" });
+      reopened.setCurrentBranch("ticket-one");
+      Object.assign(reopened.ctx, { model });
+      reopened.setBranchEntries(worker.ctx.sessionManager.getBranch());
+      try {
+        await reopened.startSession();
+        reopened.setBranchEntries([...worker.ctx.sessionManager.getBranch(), { type: "custom", customType: STATE_TYPE, data: null }]);
+        await reopened.runPoll();
+        const dropped = await reopened.readWorkerSnapshot("session-123", "paused-true");
+        assert.equal(dropped.quotaWait, undefined);
+        assert.equal(dropped.latestSettlement?.response, "Usage limited");
+      } finally {
+        await reopened.shutdown();
+      }
     } finally {
       delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
       if (terminal === undefined) delete process.env.HC_TERMINAL_ID;

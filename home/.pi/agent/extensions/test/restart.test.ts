@@ -791,6 +791,26 @@ for (const [name, { end, signal }] of Object.entries(endings)) {
   });
 }
 
+const DAY = 24 * 60 * 60_000;
+
+test("an assigned session reopened more than a day after its usage limit reset: the Chief hears once that it stopped", async (t) => {
+  const { start, open, reports } = await assignedMachine(t);
+  const model = "claude-bridge/fake";
+  const first = await start({ model });
+  await first.ask("limit");
+  await first.idle();
+  first.kill("SIGTERM");
+  await first.exited();
+  assert.deepEqual(await reports(), ["settled", "paused"]);
+  const second = await open({ session: first.session, model, later: DAY + 5 * 60_000 });
+  for (const end = Date.now() + 30_000; (await reports()).length < 3; await sleep(20)) assert.ok(Date.now() < end, "the stop is reported");
+  assert.deepEqual(second.events("request"), []);
+  // Its next run is reported as any other, and the stop isn't repeated.
+  await second.ask("go on");
+  for (const end = Date.now() + 30_000; (await reports()).length < 4; await sleep(20)) assert.ok(Date.now() < end, "the next run is reported");
+  assert.deepEqual(await reports(), ["settled", "paused", "stopped", "settled"]);
+});
+
 const stops: Record<string, { stop: (pi: Pi) => Promise<void> | void; variables?: NodeJS.ProcessEnv }> = {
   Esc: { stop: (pi) => void pi.type("\x1b") },
   "quitting mid-run": { stop: (pi) => pi.quit() },

@@ -23,7 +23,7 @@ import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
 import { continuesAfterRestart } from "../restart/record.ts";
-import { pendingQuotaWait, type QuotaWait } from "../usage-limit-resume/state.ts";
+import { MAX_OVERDUE_MS, pendingQuotaWait, type QuotaWait } from "../usage-limit-resume/state.ts";
 import { handsOnLabelPublisher, type HandsOnLabel } from "../hands-on/label.ts";
 import {
   addEvent,
@@ -526,6 +526,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // carried it on after a retry or a queued message: a report is about what
   // the run wrote after it.
   let runStart = 0;
+  // A usage-limit pause this session was reopened too late to resume from.
+  let expiredPause: QuotaWait | undefined;
 
   let queue: Promise<unknown> = Promise.resolve();
   const serialized = <T>(work: () => Promise<T>): Promise<T> => {
@@ -998,6 +1000,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (disposed || side !== "chief" || chiefRole(sessionId) !== "held") return;
         await serialized(() => deliverToChief(ctx));
       } else if (side === "peer") {
+        await serialized(reportExpiredPause);
         await serialized(() => deliverToPeer(ctx));
       }
     } catch (error) {
@@ -1805,8 +1808,23 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   // Its Pi is exiting while it owns assignments that report: the Chief hears
   // so. An orchestrator's exit is not reported, nor is a restart after
   // which the session continues by itself: it reports then.
-  async function reportStop(reason: string, ctx: ExtensionContext): Promise<void> {
-    if (side !== "peer" || !claimHeld || !sessionId || !peerLink || continuesAfterRestart(ctx)) return;
+  async function reportExit(reason: string, ctx: ExtensionContext): Promise<void> {
+    if (!continuesAfterRestart(ctx)) await reportStop(`This session's Pi exited (${reason})`);
+  }
+
+  // A restart during a usage-limit pause is not reported, because the session
+  // resumes by itself. usage-limit-resume drops a pause that is long overdue
+  // when the session reopens, so that one was a stop after all.
+  async function reportExpiredPause(): Promise<void> {
+    if (!expiredPause || !claimHeld || !sessionId) return;
+    const pause = expiredPause;
+    expiredPause = undefined;
+    if (!(await claimReport(rootOf(), sessionId, `expired:${pause.failureId}`))) return;
+    await reportStop(`This session's Pi exited during a usage-limit pause that was due to end at ${time(pause.dueAt)}, and reopened too late to resume on its own. It is open now and does nothing until it gets a message. It stopped`);
+  }
+
+  async function reportStop(what: string): Promise<void> {
+    if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
     const root = rootOf();
     for (const item of peerAssignments.filter(reportsNow)) {
       const direction = peerDirections[item.id];
@@ -1814,7 +1832,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         ? ` The user had been directing it here since ${directionTime(direction.since)} and had not handed it back.`
         : direction?.handoffOwed ? " Its handoff to you was still owed." : "";
       await queueToChief(root, sessionId, {
-        text: `This session's Pi exited (${reason}) while it owned assignment ${item.id}.${held}`,
+        text: `${what} while it owned assignment ${item.id}.${held}`,
         assignment: item.id,
         report: "stopped",
       }).catch(() => undefined);
@@ -2089,6 +2107,9 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     handsOnLabel.reset();
     labelTerminal = ctx.mode === "tui" ? process.env.HC_TERMINAL_ID || undefined : undefined;
     agentRunning = false;
+    // Read now: usage-limit-resume drops it later in this start.
+    const pause = pendingQuotaWait(ctx);
+    expiredPause = pause && Date.now() - pause.dueAt > MAX_OVERDUE_MS ? pause : undefined;
     sent.clear();
     lastContact.clear();
     unsubscribe?.();
@@ -2114,7 +2135,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       claimHeld = false;
       mailHolderTokens().delete(token);
     } else {
-      await serialized(() => reportStop(event.reason, ctx)).catch(() => undefined);
+      await serialized(() => reportExit(event.reason, ctx)).catch(() => undefined);
       await releaseClaim();
     }
     side = undefined;
