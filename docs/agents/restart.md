@@ -1,0 +1,49 @@
+# Restart: a cut-off run continues
+
+After a reboot or a lost terminal, an agent that was working carries on by itself once its terminal reopens (map 044, D1 to D3). The `restart` extension keeps a record of how each session ended, and after a restart sends the agent one message.
+
+Code: `home/.pi/agent/extensions/restart/` (`record.ts` is the record and what other extensions use, `index.ts` the extension). Tests: `node --test test/restart.test.ts` in `home/.pi/agent/extensions`, with real Pi processes, a fake model and scratch folders. `RESTART_TEST_PI=<path to pi>` runs them against another Pi, such as the installed one.
+
+## What counts as a restart
+
+| How it ended | During a run | While idle |
+|---|---|---|
+| SIGTERM, SIGHUP, or the terminal is gone | cut off | nothing to continue |
+| Pi died without warning: SIGKILL, power loss, a crash | cut off | nothing to continue |
+| The run finished or failed, or Esc stopped it | | nothing |
+| The user quit, or left with `/new`, `/resume` or `/fork` | nothing | nothing |
+
+A run lasts from its start until it settles, so retries and compaction in between belong to it.
+
+## What happens next
+
+- **Pi starts on the session in the same terminal** (`HC_TERMINAL_ID`): the message starts a turn.
+- **Anything else** (another terminal, `/resume`, no herdr-core): no turn starts by itself. The next turn carries the message, whoever starts it. Opening the session and leaving again doesn't use the message up.
+
+The message is a `<restart-notice>`. It says when Pi was cut off, that a run didn't finish, and which tool calls had no result yet, each of which may or may not have finished. Nothing is rerun.
+
+A fork has its own session ID, so it has no record and gets no message.
+
+## The record
+
+`${XDG_STATE_HOME:-~/.local/state}/pi/restart/<session id>.json` exists while a Pi has the session open, and after a restart ended that Pi. Quitting removes it. It holds the process, the terminal, whether a run is going and, after a signal or a lost terminal, the tool calls without a result. `session_shutdown` has the same reason for a signal and for quitting, so the extension listens for the signals and the terminal's errors itself.
+
+When Pi died without warning, the record still says that a run is going, but its process is gone. A record from before the machine started is never taken for a live process, whatever has its PID now.
+
+## For other extensions
+
+Import from `restart/record.ts`:
+
+- **`restartOf(ctx.sessionManager)`**: the restart that ended this session, or `undefined`. During a shutdown it answers for that shutdown, already when `agent_settled` arrives. At the next start it answers for the last one until the next run starts. `run` is set when it cut a run off, `terminal` is where the session was. An idle session's restart has no `run`.
+- **`addRestartLines(pi, (restart) => string[])`**: adds lines to the message, such as background work that ended. Register while loading or in `session_start`. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
+
+## Limits
+
+- **A message queued while the agent worked is lost** (checked on Pi 1.12.0, SIGTERM and SIGKILL). Pi keeps the queue in memory only.
+- **A new session is safe from its first prompt on.** Pi writes the session file with the first prompt, not the first answer (checked on 1.12.0). But Pi tells herdr-core how to resume only when the first reply starts, so a terminal lost before that comes back as a shell. `hc-pi-resume.fish` should resume the session there, since it goes by the label set when the session opened; that was not run.
+- A half-written answer is lost, and the agent writes it again.
+- Without warning, the time in the message is the last thing the session is known to have done.
+- When only Pi died, a command it was running can still be running.
+- For a codemode script, the message names the script, not the call it was making.
+- Only interactive, saved sessions are recorded.
+- herdr-core has to reopen the terminal: it must be kept (`hc keep`). Checked with an isolated hc 0.1.23, by killing the terminal's holder, and by killing the core, the holder and Pi together. A real reboot was not tried, and neither was macOS.

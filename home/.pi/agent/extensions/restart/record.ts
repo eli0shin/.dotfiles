@@ -1,0 +1,165 @@
+// How each interactive Pi session ended, and the one place to ask whether a
+// restart ended it (docs/agents/restart.md). The session file can't tell: it
+// ends a turn the same way for a shutdown and for Esc.
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, uptime } from "node:os";
+import { dirname, join } from "node:path";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+
+type Session = ExtensionContext["sessionManager"];
+
+// This process, told apart from an earlier one that had its PID.
+const PROCESS = `${process.pid}-${performance.timeOrigin}`;
+
+export type UnfinishedCall = { name: string; arguments: unknown };
+
+// A session has a record while a Pi has it open, and after a restart ended
+// that Pi. Quitting, and leaving for another session, remove it.
+type SessionRecord = {
+  process: string;
+  pid: number;
+  // When this was written.
+  at: number;
+  // The herdr-core terminal, whose ID survives a reboot.
+  terminal?: string;
+  // Whether a run was going.
+  running: boolean;
+  // Set by a shutdown signal or the loss of the terminal: the tool calls
+  // without a result at that moment.
+  ended?: { unfinished: UnfinishedCall[] };
+};
+
+export type Restart = {
+  // When it ended the session. Not exact when Pi died without warning: then
+  // this is the last thing the session is known to have done.
+  at: number;
+  exact: boolean;
+  // The herdr-core terminal the session was in.
+  terminal?: string;
+  // The run it cut off, with the tool calls that had no result yet. Undefined
+  // when the session was idle.
+  run?: { unfinished: UnfinishedCall[] };
+};
+
+function recordPath(session: Session): string {
+  const state = process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+  return join(state, "pi", "restart", `${session.getSessionId()}.json`);
+}
+
+function readRecord(session: Session): SessionRecord | undefined {
+  try {
+    return JSON.parse(readFileSync(recordPath(session), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function isLive(record: SessionRecord): boolean {
+  if (record.ended) return false;
+  if (record.pid === process.pid) return record.process === PROCESS;
+  // After a reboot, something else can have the PID.
+  if (record.at < Date.now() - uptime() * 1000) return false;
+  try {
+    process.kill(record.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+// Whether another live Pi, such as the one this copy was resumed from, has the session's record.
+function heldElsewhere(session: Session): boolean {
+  const record = readRecord(session);
+  return record !== undefined && record.pid !== process.pid && isLive(record);
+}
+
+function write(session: Session, state: Pick<SessionRecord, "running" | "ended">): void {
+  const path = recordPath(session);
+  const record: SessionRecord = { process: PROCESS, pid: process.pid, at: Date.now(), terminal: process.env.HC_TERMINAL_ID, ...state };
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(record), { mode: 0o600, flush: true });
+  renameSync(temporary, path);
+}
+
+export function recordIdle(session: Session): void {
+  if (!heldElsewhere(session)) write(session, { running: false });
+}
+
+export function recordRun(session: Session): void {
+  write(session, { running: true });
+}
+
+export function recordRestart(session: Session, running: boolean): void {
+  write(session, { running, ended: { unfinished: running ? unfinishedCalls(session.getBranch()) : [] } });
+}
+
+export function removeRecord(session: Session): void {
+  if (!heldElsewhere(session)) rmSync(recordPath(session), { force: true });
+}
+
+function unfinishedCalls(branch: readonly SessionEntry[]): UnfinishedCall[] {
+  const finished = new Set<string>();
+  for (const entry of [...branch].reverse()) {
+    if (entry.type !== "message") continue;
+    if (entry.message.role === "toolResult") finished.add(entry.message.toolCallId);
+    if (entry.message.role !== "assistant") continue;
+    // Calls in an answer that was itself cut off never started.
+    if (entry.message.stopReason !== "toolUse") return [];
+    return entry.message.content.flatMap((block) =>
+      block.type === "toolCall" && !finished.has(block.id) ? [{ name: block.name, arguments: block.arguments }] : []);
+  }
+  return [];
+}
+
+function lastMessageAt(branch: readonly SessionEntry[]): number {
+  const last = [...branch].reverse().find((entry) => entry.type === "message" || entry.type === "custom_message");
+  return last ? Date.parse(last.timestamp) : 0;
+}
+
+/**
+ * The restart that ended this session: a shutdown signal, the loss of its
+ * terminal, or Pi dying without warning. Undefined when the user quit, and
+ * while Pi runs normally.
+ *
+ * True to ask from any extension at any time. While Pi shuts down it answers
+ * for this shutdown, before any extension hears that the run settled. After
+ * the next start it answers for the last one, until the next run starts, or
+ * until startup is over when the agent has nothing to hear about it.
+ */
+export function restartOf(session: Session): Restart | undefined {
+  const record = readRecord(session);
+  if (!record || isLive(record)) return undefined;
+  const { terminal, running, ended } = record;
+  if (ended) return { at: record.at, exact: true, terminal, run: running ? ended : undefined };
+  const branch = session.getBranch();
+  return {
+    at: Math.max(record.at, lastMessageAt(branch)),
+    exact: false,
+    terminal,
+    run: running ? { unfinished: unfinishedCalls(branch) } : undefined,
+  };
+}
+
+const LINES_EVENT = "dotfiles.restart.lines";
+type LinesRequest = { restart: Restart; lines: string[] };
+
+/**
+ * Adds lines to the message an agent gets after a restart, such as the
+ * background work it ended. Register while the extension loads or in
+ * session_start. A line is enough for an idle session to get the message and
+ * start a turn. It can be asked more than once for one message, so it must
+ * return at once and change nothing.
+ */
+export function addRestartLines(pi: ExtensionAPI, lines: (restart: Restart) => string[]): void {
+  pi.events.on(LINES_EVENT, (request) => {
+    const { restart, lines: all } = request as LinesRequest;
+    all.push(...lines(restart));
+  });
+}
+
+export function restartLines(pi: ExtensionAPI, restart: Restart): string[] {
+  const lines: string[] = [];
+  pi.events.emit(LINES_EVENT, { restart, lines } satisfies LinesRequest);
+  return lines;
+}
