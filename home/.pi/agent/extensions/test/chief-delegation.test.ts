@@ -1185,6 +1185,51 @@ test("a restart during a usage-limit pause reaches the Chief as the pause alone,
   }
 });
 
+for (const resumed of [true, false]) {
+  test(`a session reopened long after its usage-limit pause ${resumed ? "by resume_assignment works on, and isn't reported as stopped" : "with nothing waiting for it is reported as stopped"}`, async () => {
+    const terminal = process.env.HC_TERMINAL_ID;
+    process.env.HC_TERMINAL_ID = "chief-delegation-test";
+    const root = machineRoot("late-pause");
+    const id = `late-peer-${resumed}`;
+    const { listing, roster } = liveRoster();
+    const { launcher } = fakeLauncher(root);
+    const chief = chiefSession(`chief-${id}`, root, { roster, launcher, newSessionId: () => id });
+    const peer = peerSession(id, root);
+    try {
+      await chief.start();
+      await chief.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", cwd: mkdtempSync(join(tempRoot, "late-folder-")) });
+      listing.sessions.push(rosterSession({ terminal: "t41", sessionId: id }));
+      await chief.tick();
+      await peer.start();
+      await peer.tick();
+      await peer.pause(Date.now() - 25 * 3_600_000);
+      markEnding({ getSessionId: () => id } as any);
+      await peer.shutdown();
+      await chief.tick();
+      listing.sessions = [];
+      if (resumed) {
+        await chief.call(RESUME_TOOL, { assignment: "a1" });
+        await chief.tick();
+      }
+
+      await peer.start();
+      await peer.tick();
+      await chief.tick();
+      await chief.tick();
+      const reports = chief.sent.map((item) => item.message.content as string).join("\n");
+      assert.equal(/reopened too late to resume on its own/.test(reports), !resumed);
+      assert.equal((await readAssignment(root, "a1"))?.status, resumed ? "working" : "stopped");
+    } finally {
+      await peer.shutdown();
+      await chief.shutdown();
+      setChiefRole(`chief-${id}`, undefined);
+      setPrWatchHolds(id, undefined);
+      if (terminal === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = terminal;
+    }
+  });
+}
+
 test("a reply that ends a turn reaches the Chief though a queued message carries the run on, and a background command's exit starts a run like any other", async () => {
   const root = machineRoot("carried-on");
   const { roster } = liveRoster([rosterSession({ terminal: "t7", sessionId: "carried-peer" })]);

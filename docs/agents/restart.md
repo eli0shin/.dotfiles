@@ -39,7 +39,7 @@ An agent that was cut off mid-run hears about its code reviews in the same messa
 
 ## What others hear
 
-A session that a restart ends and that continues by itself isn't stopped: its run was cut off, or it was waiting out a usage limit. PR Watch doesn't report the worker to its orchestrator, and Chief mail doesn't report that the session's Pi exited (docs/agents/chief-delegation.md). A usage-limit pause stays reported as a pause, unless the session reopens more than a day after it was due to resume. It doesn't resume then, and both hear that it stopped. The continued run is reported as any other. When the cut-off run had an orchestrator's message to answer, the continued run's report is the reply.
+A session that a restart ends and that continues by itself isn't stopped: its run was cut off, or it was waiting out a usage limit. PR Watch doesn't report the worker to its orchestrator, and Chief mail doesn't report that the session's Pi exited (docs/agents/chief-delegation.md). A usage-limit pause stays reported as a pause, unless the session reopens more than a day after it was due to resume. It doesn't resume then, and both hear that it stopped. The Chief doesn't when a message, such as the one `resume_assignment` sends, has the session working again. The continued run is reported as any other. When the cut-off run had an orchestrator's message to answer, the continued run's report is the reply.
 
 Everything else is reported as before: Esc, quitting, a restart while idle (also while waiting for a code review or a background terminal), and any restart outside herdr-core, which nothing reopens.
 

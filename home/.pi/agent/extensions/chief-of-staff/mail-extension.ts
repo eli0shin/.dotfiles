@@ -1000,8 +1000,8 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
         if (disposed || side !== "chief" || chiefRole(sessionId) !== "held") return;
         await serialized(() => deliverToChief(ctx));
       } else if (side === "peer") {
-        await serialized(reportExpiredPause);
         await serialized(() => deliverToPeer(ctx));
+        await serialized(reportExpiredPause);
       }
     } catch (error) {
       lastError = message(error);
@@ -1814,11 +1814,13 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
 
   // A restart during a usage-limit pause is not reported, because the session
   // resumes by itself. usage-limit-resume drops a pause that is long overdue
-  // when the session reopens, so that one was a stop after all.
+  // when the session reopens, so that one was a stop after all, unless a
+  // message, such as resume_assignment's, has it working again.
   async function reportExpiredPause(): Promise<void> {
     if (!expiredPause || !claimHeld || !sessionId) return;
     const pause = expiredPause;
     expiredPause = undefined;
+    if (agentRunning || sent.size > 0) return;
     if (!(await claimReport(rootOf(), sessionId, `expired:${pause.failureId}`))) return;
     await reportStop(`This session's Pi exited during a usage-limit pause that was due to end at ${time(pause.dueAt)}, and reopened too late to resume on its own. It is open now and does nothing until it gets a message. It stopped`);
   }
