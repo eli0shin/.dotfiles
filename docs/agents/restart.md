@@ -1,6 +1,6 @@
 # Restart: a cut-off run continues
 
-After a reboot or a lost terminal, an agent that was working carries on by itself once its terminal reopens (map 044, D1 to D3). The `restart` extension keeps a record of how each session ended, and after a restart sends the agent one message.
+After a reboot or a lost terminal, an agent that was working carries on by itself once its terminal reopens (map 044). The `restart` extension keeps a record of how each session ended, and after a restart sends the agent one message.
 
 Code: `home/.pi/agent/extensions/restart/` (`record.ts` is the record and what other extensions use, `index.ts` the extension). Tests: `node --test test/restart.test.ts` in `home/.pi/agent/extensions`, with real Pi processes, a fake model and scratch folders. `RESTART_TEST_PI=<path to pi>` runs them against another Pi, such as the installed one. `test/restart-hc.test.ts` does it with a herdr-core of its own.
 
@@ -37,6 +37,12 @@ What an idle agent was waiting for when the restart came:
 
 An agent that was cut off mid-run hears about its code reviews in the same message as the rest. herdr-core's note comes separately, right after it. Quitting Pi drops its code reviews and cancels the usage-limit resume.
 
+## What others hear
+
+A session that a restart ends and that continues by itself isn't stopped: its run was cut off, or it was waiting out a usage limit. PR Watch doesn't report the worker to its orchestrator, and Chief mail doesn't report that the session's Pi exited (docs/agents/chief-delegation.md). A usage-limit pause stays reported as a pause, unless the session reopens more than a day after it was due to resume. It doesn't resume then, and both hear that it stopped. The Chief doesn't when a message, such as the one `resume_assignment` sends, has the session working again. The continued run is reported as any other. When the cut-off run had an orchestrator's message to answer, the continued run's report is the reply.
+
+Everything else is reported as before: Esc, quitting, a restart while idle (also while waiting for a code review or a background terminal), and any restart outside herdr-core, which nothing reopens.
+
 ## The record
 
 `${XDG_STATE_HOME:-~/.local/state}/pi/restart/<session id>.json` exists while a Pi has the session open, and after a restart ended that Pi. Quitting removes it. It holds the process, the terminal, whether a run is going and, after a signal or a lost terminal, the tool calls without a result. `session_shutdown` has the same reason for a signal and for quitting, so the extension listens for the signals and the terminal's errors itself.
@@ -52,12 +58,14 @@ Import from `restart/record.ts`:
 - **`restartOf(ctx.sessionManager)`**: the restart that ended this session, or `undefined`. During a shutdown it answers for that shutdown, already when `agent_settled` arrives. At the next start it answers for the last one until the next run starts. `run` is set when it cut a run off, `terminal` is where the session was. An idle session's restart has no `run`.
 - **`restartIsEnding(ctx.sessionManager)`**: whether a restart is ending this Pi now, for what should survive it but not quitting.
 - **`addRestartLines(pi, (restart, session) => string[])`**: adds lines to the message, such as background work that ended. Register while the extension loads. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
+- **`continuesAfterRestart(ctx)`**: whether a restart is ending this Pi now and the session continues by itself once this terminal reopens. Ask it before reporting a stop, from `agent_settled` or `session_shutdown`. It is false when the user quits.
 
 ## Limits
 
 - **A message queued while the agent worked is lost** (checked on Pi 1.12.0, SIGTERM and SIGKILL). Pi keeps the queue in memory only.
 - **A new session the user starts is safe from its first prompt on.** Pi writes the session file with that prompt, not with the first answer (checked on 1.12.0).
 - **A new session that harness input starts isn't**, such as an errand, whose first input is Chief mail. Pi writes its file with the first assistant message, so a SIGKILL or power loss before that leaves nothing to reopen. A signal or a lost terminal does save it.
+- **A terminal closed for good during a run or a usage-limit pause looks the same as a restart.** Neither the orchestrator nor the Chief is told that the session stopped, and a pause stays reported as a pause. Nothing continues it until the session is opened again.
 - A half-written answer is lost, and the agent writes it again.
 - Without warning, the time in the message is the last thing the session is known to have done.
 - When only Pi died, a command it was running can still be running.

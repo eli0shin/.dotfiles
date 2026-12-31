@@ -30,6 +30,7 @@ import type { MailTransport } from "../chief-of-staff/courier.ts";
 import { recordSubscriptionLimit } from "../claude-bridge/src/rate-limit.ts";
 import { STATE_TYPE } from "../usage-limit-resume/state.ts";
 import { errandOwner, setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
+import { markEnding } from "../restart/record.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-delegation-tests-"));
 after(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -1107,7 +1108,7 @@ test("a usage-limit pause reaches the Chief once with its resume time, from an e
     await peer.emit("agent_settled", { aborted: false });
     await chief.tick();
     assert.equal(pauses().length, 1);
-    assert.match(pauses()[0]!, /Assignment: a1 · .* · now working[\s\S]*paused at its Claude usage limit and resumes on its own at 2027-01-04T15:02:00Z/);
+    assert.match(pauses()[0]!, /Assignment: a1 · .* · now working[\s\S]*paused at its Claude usage limit and resumes on its own at 2027-01-04T15:02:00Z, also after a restart\. Quitting its Pi cancels that\./);
     assert.equal((await readAssignment(root, "a1"))?.status, "working", "it resumes on its own, so it has not failed");
     assert.equal((await readAssignment(root, "a1"))?.events.at(-1)?.kind, "paused");
 
@@ -1147,6 +1148,87 @@ test("a usage-limit pause reaches the Chief once with its resume time, from an e
     setCoordinationRole("paused-orch", undefined);
   }
 });
+
+test("a restart during a usage-limit pause reaches the Chief as the pause alone, and quitting as an exit", async () => {
+  const terminal = process.env.HC_TERMINAL_ID;
+  process.env.HC_TERMINAL_ID = "chief-delegation-test";
+  try {
+    for (const restart of [true, false]) {
+      const root = machineRoot("paused-restart");
+      const id = `paused-peer-${restart}`;
+      const { roster } = liveRoster([rosterSession({ terminal: "t64", sessionId: id })]);
+      const chief = chiefSession(`chief-${id}`, root, { roster });
+      const peer = peerSession(id, root);
+      try {
+        await chief.start();
+        await chief.call(ASSIGN_TOOL, { session: id, title: "Paused work", task: "Check the synthetic config." });
+        await chief.tick();
+        await peer.start();
+        await peer.tick();
+        await peer.pause(Date.now() + 3_600_000);
+        if (restart) markEnding({ getSessionId: () => id } as any);
+        await peer.shutdown();
+        await chief.tick();
+        const reports = chief.sent.map((item) => item.message.content as string).join("\n");
+        assert.match(reports, /paused at its Claude usage limit/);
+        assert.equal(/Its Pi exited/.test(reports), !restart);
+        assert.equal((await readAssignment(root, "a1"))?.status, restart ? "working" : "stopped");
+      } finally {
+        await chief.shutdown();
+        setChiefRole(`chief-${id}`, undefined);
+        setPrWatchHolds(id, undefined);
+      }
+    }
+  } finally {
+    if (terminal === undefined) delete process.env.HC_TERMINAL_ID;
+    else process.env.HC_TERMINAL_ID = terminal;
+  }
+});
+
+for (const resumed of [true, false]) {
+  test(`a session reopened long after its usage-limit pause ${resumed ? "by resume_assignment works on, and isn't reported as stopped" : "with nothing waiting for it is reported as stopped"}`, async () => {
+    const terminal = process.env.HC_TERMINAL_ID;
+    process.env.HC_TERMINAL_ID = "chief-delegation-test";
+    const root = machineRoot("late-pause");
+    const id = `late-peer-${resumed}`;
+    const { listing, roster } = liveRoster();
+    const { launcher } = fakeLauncher(root);
+    const chief = chiefSession(`chief-${id}`, root, { roster, launcher, newSessionId: () => id });
+    const peer = peerSession(id, root);
+    try {
+      await chief.start();
+      await chief.call(ERRAND_TOOL, { title: "Gather links", task: "Collect the synthetic links.", cwd: mkdtempSync(join(tempRoot, "late-folder-")) });
+      listing.sessions.push(rosterSession({ terminal: "t41", sessionId: id }));
+      await chief.tick();
+      await peer.start();
+      await peer.tick();
+      await peer.pause(Date.now() - 25 * 3_600_000);
+      markEnding({ getSessionId: () => id } as any);
+      await peer.shutdown();
+      await chief.tick();
+      listing.sessions = [];
+      if (resumed) {
+        await chief.call(RESUME_TOOL, { assignment: "a1" });
+        await chief.tick();
+      }
+
+      await peer.start();
+      await peer.tick();
+      await chief.tick();
+      await chief.tick();
+      const reports = chief.sent.map((item) => item.message.content as string).join("\n");
+      assert.equal(/reopened too late to resume on its own/.test(reports), !resumed);
+      assert.equal((await readAssignment(root, "a1"))?.status, resumed ? "working" : "stopped");
+    } finally {
+      await peer.shutdown();
+      await chief.shutdown();
+      setChiefRole(`chief-${id}`, undefined);
+      setPrWatchHolds(id, undefined);
+      if (terminal === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = terminal;
+    }
+  });
+}
 
 test("a reply that ends a turn reaches the Chief though a queued message carries the run on, and a background command's exit starts a run like any other", async () => {
   const root = machineRoot("carried-on");

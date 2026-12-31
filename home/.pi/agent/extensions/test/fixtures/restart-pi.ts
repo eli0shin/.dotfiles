@@ -30,7 +30,8 @@ export default function restartPi(pi: ExtensionAPI): void {
       }));
       log("request", { messages });
       const last = messages.at(-1)!.text;
-      if (last === "hang") {
+      // Typed, or in a message another extension sent.
+      if (/^hang$/m.test(last)) {
         options?.signal?.addEventListener("abort", () =>
           stream.push({ type: "error", reason: "aborted", error: { ...answer, stopReason: "aborted", errorMessage: "Operation aborted" } }));
       } else if (last === "limit") {
