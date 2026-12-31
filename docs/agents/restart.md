@@ -48,4 +48,4 @@ Import from `restart/record.ts`:
 - When only Pi died, a command it was running can still be running.
 - For a codemode script, the message names the script, not the call it was making.
 - Only interactive, saved sessions are recorded.
-- herdr-core has to reopen the terminal: it must be kept (`hc keep`). Checked with an isolated hc 0.1.23, by killing the terminal's holder, and by killing the core, the holder and Pi together. A real reboot was not tried, and neither was macOS.
+- herdr-core has to reopen the terminal: it must be kept (`hc keep`). Checked with an isolated hc 0.1.23, by killing the terminal's holder, and by killing the core, the holder and Pi together. That was on Linux. A real reboot was not tried. The tests, which don't use herdr-core, pass on Linux and macOS with Pi 1.12.0.
