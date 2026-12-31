@@ -1720,7 +1720,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     if (!(await claimReport(root, sessionId, pause.failureId))) return;
     for (const item of peerAssignments) {
       await queueToChief(root, sessionId, {
-        text: `This session is paused at its Claude usage limit and resumes on its own at ${time(pause.dueAt)}, while its Pi keeps running.`,
+        text: `This session is paused at its Claude usage limit and resumes on its own at ${time(pause.dueAt)}, also after a restart. Quitting its Pi cancels that.`,
         assignment: item.id,
         report: "paused",
       });

@@ -52,8 +52,8 @@ function machine(t: TestContext) {
       return existsSync(directory) ? readdirSync(directory) : [];
     },
     /** Starts Pi in a terminal, on a new session or a saved one. */
-    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, slowPs, later, model = "fake/fake", args = [], variables = {} }:
-      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; slowPs?: boolean; later?: number; model?: string; args?: string[]; variables?: NodeJS.ProcessEnv } = {}) {
+    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, slowPs, later, model = "fake/fake", args = [], extensions = [], variables = {} }:
+      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; slowPs?: boolean; later?: number; model?: string; args?: string[]; extensions?: string[]; variables?: NodeJS.ProcessEnv } = {}) {
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HC|PI)_/.test(name)));
       Object.assign(env, {
         PI_CODING_AGENT_DIR: join(scratch, "agent"), PI_OFFLINE: "1", XDG_STATE_HOME: join(scratch, "state"),
@@ -74,7 +74,7 @@ function machine(t: TestContext) {
       const before = logged().length;
       const child = spawn("python3", [
         TERMINAL, signal ? "signal" : "no-signal", PI, "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
-        "--no-approve", "--session-dir", join(scratch, "sessions"), "--model", model, ...EXTENSIONS,
+        "--no-approve", "--session-dir", join(scratch, "sessions"), "--model", model, ...extensions, ...EXTENSIONS,
         ...(session ? ["--session", session] : []), ...args,
       ], { env, cwd: scratch, stdio: ["pipe", "pipe", "inherit"] });
       let output = "";
@@ -642,13 +642,13 @@ function reportingMachine(t: TestContext) {
   mkdirSync(bin);
   for (const name of ["gh", "ghp", "hc", "pi-roster"]) writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   execFileSync("git", ["init", "--quiet", "-b", "ticket-one"], { cwd: scratch });
-  // In the order Pi loads them.
+  // Pi loads extensions by name, so these before restart/ and usage-limit-resume/.
   const extensions = ["../chief-of-staff/index.ts", "../pr-watch.ts"].flatMap((path) => ["-e", resolve(import.meta.dirname, path)]);
   return {
     scratch,
-    open: ({ args = [], variables = {}, ...options }: Parameters<typeof open>[0] = {}) => open({
+    open: ({ variables = {}, ...options }: Parameters<typeof open>[0] = {}) => open({
       ...options,
-      args: [...extensions, ...args],
+      extensions,
       variables: { PATH: `${bin}:${process.env.PATH}`, PI_PR_WATCH_STATE_DIR: join(scratch, "pr-watch"), ...variables },
     }),
   };
@@ -660,7 +660,7 @@ function workerMachine(t: TestContext) {
   const session = randomUUID();
   const orchestration = join(scratch, "pr-watch", "parent");
   type Settlement = { assistantEntryId: string; response: string };
-  const snapshot = (): { latestSettlement?: Settlement; replies?: Settlement[] } | undefined => {
+  const snapshot = (): { latestSettlement?: Settlement; replies?: Settlement[]; quotaWait?: object } | undefined => {
     const path = join(orchestration, `${session}.json`);
     return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
   };
@@ -705,6 +705,26 @@ async function assignedMachine(t: TestContext) {
   };
 }
 
+/**
+ * Waits for an idle Pi to exit. Without a signal it only notices that its
+ * terminal is gone when it next writes to it, which can take a minute with
+ * these extensions. A resize makes it write.
+ */
+async function idleExited(pi: Pi) {
+  const resize = setInterval(() => {
+    try {
+      pi.kill("SIGWINCH");
+    } catch {
+      // It exited.
+    }
+  }, 100);
+  try {
+    await pi.exited();
+  } finally {
+    clearInterval(resize);
+  }
+}
+
 for (const [name, { end, signal }] of Object.entries(endings)) {
   test(`${name}: the orchestrator hears nothing of the cut-off, and the continued run answers its message`, async (t) => {
     const { start, open, snapshot, reported, orchestratorSays } = workerMachine(t);
@@ -736,6 +756,38 @@ for (const [name, { end, signal }] of Object.entries(endings)) {
     await second.settled(1);
     for (const end = Date.now() + 30_000; (await reports()).length < 2; await sleep(20)) assert.ok(Date.now() < end, "the continued run is reported");
     assert.deepEqual(await reports(), ["settled", "settled"]);
+  });
+
+  test(`${name} while a worker waits for its usage limit to reset: its orchestrator hears of the pause alone, then of the resumed run`, async (t) => {
+    const { start, open, snapshot, reported } = workerMachine(t);
+    const model = "claude-bridge/fake";
+    const first = await start({ signal, model });
+    await first.ask("limit");
+    const { quotaWait } = await until("the orchestrator hears of the pause", () => snapshot()?.quotaWait && snapshot()!);
+    await first.idle();
+    end(first);
+    await idleExited(first);
+    assert.deepEqual(snapshot()!.quotaWait, quotaWait);
+    assert.equal(snapshot()!.latestSettlement, undefined);
+
+    await open({ session: first.session, model, later: 5 * 60_000 });
+    assert.equal((await reported("answered")).quotaWait, undefined);
+  });
+
+  test(`${name} while an assigned session waits for its usage limit to reset: the Chief hears of the pause alone, then of the resumed run`, async (t) => {
+    const { start, open, reports } = await assignedMachine(t);
+    const model = "claude-bridge/fake";
+    const first = await start({ signal, model });
+    await first.ask("limit");
+    for (const end = Date.now() + 30_000; (await reports()).length < 2; await sleep(20)) assert.ok(Date.now() < end, "the pause is reported");
+    await first.idle();
+    end(first);
+    await idleExited(first);
+    assert.deepEqual(await reports(), ["settled", "paused"]);
+
+    await open({ session: first.session, model, later: 5 * 60_000 });
+    for (const end = Date.now() + 30_000; (await reports()).length < 3; await sleep(20)) assert.ok(Date.now() < end, "the resumed run is reported");
+    assert.deepEqual(await reports(), ["settled", "paused", "settled"]);
   });
 }
 

@@ -1108,7 +1108,7 @@ test("a usage-limit pause reaches the Chief once with its resume time, from an e
     await peer.emit("agent_settled", { aborted: false });
     await chief.tick();
     assert.equal(pauses().length, 1);
-    assert.match(pauses()[0]!, /Assignment: a1 · .* · now working[\s\S]*paused at its Claude usage limit and resumes on its own at 2027-01-04T15:02:00Z/);
+    assert.match(pauses()[0]!, /Assignment: a1 · .* · now working[\s\S]*paused at its Claude usage limit and resumes on its own at 2027-01-04T15:02:00Z, also after a restart\. Quitting its Pi cancels that\./);
     assert.equal((await readAssignment(root, "a1"))?.status, "working", "it resumes on its own, so it has not failed");
     assert.equal((await readAssignment(root, "a1"))?.events.at(-1)?.kind, "paused");
 
