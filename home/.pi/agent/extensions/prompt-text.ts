@@ -3,16 +3,20 @@ import type { Socket } from "node:net";
 import { CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Component, Terminal, TUI } from "@earendil-works/pi-tui";
 
-// Tells Horde what is around the cursor in Pi's prompt box, so an iPhone or iPad keyboard can correct words there and
-// nowhere else. Pi to Horde, whenever it changes:
-//   ESC ] 7173 ; pid=<pid>:focus=1:ack=<n>:raw=<0|1>:before=<base64>:after=<base64> ESC \
+// Tells Horde what is around the cursor in Pi's prompt box, so an iPhone or iPad keyboard can correct words and move the
+// cursor there and nowhere else. Pi to Horde, whenever it changes:
+//   ESC ] 7173 ; pid=<pid>:focus=1:ack=<n>:raw=<0|1>:before=<base64>:after=<base64>[:above=<base64>][:below=<base64>] ESC \
 //   ESC ] 7173 ; pid=<pid>:focus=0:ack=<n> ESC \
 // Horde to Pi, answered at once with ack=<n>:
 //   ESC ] 7173 ; ? <n> ESC \
+// before and after are the cursor's line. above is the lines before it, up to and with the line break that starts it, and
+// below is what follows it, from the line break that ends it. Each touches the cursor's line, so neither is sent past a
+// side of it that was cut short. Horde skips a field it doesn't know, and drops a message over 8,192 bytes.
 // <pid> is what herdr-core names as the terminal's foreground pid while Pi has it: the leader of Pi's process group.
 
 const WIDGET = "prompt-text";
 const REACH = 256;
+const LINES_REACH = 512;
 const QUESTION = /^\x1b\]7173;\?(\d+)(?:\x1b\\|\x07)$/;
 const TERMINAL_FOCUSED = "\x1b[I";
 // As Pi's own completion reads it: possibly quoted, possibly behind an opening bracket or backtick.
@@ -71,6 +75,20 @@ function reportDeath(group: number): () => void {
   return () => { helper.kill("SIGKILL"); };
 }
 
+/** The end of the lines above the cursor's, with the line break after them. */
+function linesAbove(lines: string[], line: number): string {
+  let text = "";
+  for (let i = line - 1; i >= 0 && text.length < LINES_REACH; i--) text = `${lines[i]}\n${text}`;
+  return text.slice(-LINES_REACH);
+}
+
+/** The start of the lines below the cursor's, with the line break before them. */
+function linesBelow(lines: string[], line: number): string {
+  let text = "";
+  for (let i = line + 1; i < lines.length && text.length < LINES_REACH; i++) text += `\n${lines[i]}`;
+  return text.slice(0, LINES_REACH);
+}
+
 function describe(tui: PiTui, group: number): string {
   const head = (focus: 0 | 1) => `pid=${group}:focus=${focus}:ack=${answered[ACK] ?? 0}`;
   const editor = tui.getFocusedComponent();
@@ -78,8 +96,11 @@ function describe(tui: PiTui, group: number): string {
   const { line, col } = editor.getCursor();
   const lines = editor.getLines();
   const text = lines[line]!;
+  const above = col <= REACH ? linesAbove(lines, line) : "";
+  const below = text.length - col <= REACH ? linesBelow(lines, line) : "";
   return `${head(1)}:raw=${isRaw(editor, lines, line, col) ? 1 : 0}` +
-    `:before=${encode(text.slice(Math.max(0, col - REACH), col))}:after=${encode(text.slice(col, col + REACH))}`;
+    `:before=${encode(text.slice(Math.max(0, col - REACH), col))}:after=${encode(text.slice(col, col + REACH))}` +
+    (above && `:above=${encode(above)}`) + (below && `:below=${encode(below)}`);
 }
 
 /** Calls `handingOver` before Pi gives its terminal to the external editor, or to the shell on Ctrl+Z or exit. */

@@ -15,7 +15,7 @@ after(() => {
   else process.env.HC_TERMINAL_ID = previousTerminal;
 });
 
-type Message = { pid: number; focus: number; ack: number; raw?: number; before?: string; after?: string };
+type Message = { pid: number; focus: number; ack: number; raw?: number; before?: string; after?: string; above?: string; below?: string };
 
 function messages(output: string): Message[] {
   return [...output.matchAll(/\x1b\]7173;([^\x1b]*)\x1b\\/g)].map(([, body]) => {
@@ -24,6 +24,8 @@ function messages(output: string): Message[] {
     return {
       pid: Number(fields.pid), focus: Number(fields.focus), ack: Number(fields.ack),
       ...("raw" in fields ? { raw: Number(fields.raw), before: text(fields.before!), after: text(fields.after!) } : {}),
+      ...("above" in fields ? { above: text(fields.above!) } : {}),
+      ...("below" in fields ? { below: text(fields.below!) } : {}),
     };
   });
 }
@@ -93,7 +95,69 @@ test("the text around the cursor is sent when it changes, and only then", (t) =>
   pi.input("\x1b[D");
   assert.deepEqual(withoutAck(pi.sent()), [prompt("héllo ", "👋")]);
   pi.editor.setText("first line\nsecond");
-  assert.deepEqual(withoutAck(pi.sent()), [prompt("second")]);
+  assert.deepEqual(withoutAck(pi.sent()), [{ ...prompt("second"), above: "first line\n" }]);
+});
+
+const LEFT = "\x1b[D";
+const LINE_START = "\x01";
+
+test("the lines around the cursor's are sent with the line breaks between, as Left passes them", (t) => {
+  const pi = session(t);
+  pi.emit("session_start");
+  pi.editor.setText("one\n\nthree 👋\nfour");
+  assert.deepEqual(withoutAck(pi.sent()), [{ ...prompt("four"), above: "one\n\nthree 👋\n" }]);
+  const text = pi.editor.getText();
+  let left = [...text].length;
+  while (left > 0) {
+    pi.input(LEFT);
+    left -= 1;
+    const { above = "", before, after, below = "" } = pi.sent().at(-1)!;
+    assert.equal(above + before, [...text].slice(0, left).join(""));
+    assert.equal(after + below, [...text].slice(left).join(""));
+  }
+});
+
+test("at most 512 characters of the other lines are sent each way, never half of one", (t) => {
+  const pi = session(t);
+  pi.emit("session_start");
+  const long = "👋".repeat(400);
+  pi.editor.setText(`${long}\nhere\n${long}`);
+  assert.equal(pi.sent().at(-1)!.above, undefined, "the cursor's line was cut short on that side");
+  pi.input(LINE_START);
+  const last = pi.sent().at(-1)!;
+  assert.equal(last.above, `${"👋".repeat(253)}\nhere\n`);
+  assert.equal(last.below, undefined);
+  pi.input(LEFT);
+  const middle = pi.sent().at(-1)!;
+  assert.deepEqual([middle.above, middle.before, middle.after, middle.below], [`${"👋".repeat(255)}\n`, "here", "", `\n${"👋".repeat(255)}`]);
+});
+
+test("a side of the cursor's line that was cut short has no lines past it", (t) => {
+  const pi = session(t);
+  pi.emit("session_start");
+  pi.editor.setText(`up\n${"x".repeat(257)}`);
+  assert.equal(state(pi).above, undefined);
+  pi.input(LEFT);
+  assert.equal(state(pi).above, "up\n");
+  pi.editor.setText(`${"x".repeat(257)}\ndown`);
+  pi.input(LINE_START);
+  pi.input(LEFT);
+  assert.equal(state(pi).below, "\ndown");
+  pi.input(LINE_START);
+  assert.equal(state(pi).below, undefined);
+});
+
+test("the longest message fits what Horde reads", (t) => {
+  const pi = session(t);
+  pi.emit("session_start");
+  pi.editor.setText([1000, 256, 256, 1000].map((length) => "界".repeat(length)).join("\n"));
+  pi.input(LINE_START);
+  pi.input(LEFT);
+  pi.input(LINE_START);
+  pi.sent();
+  pi.input("\x1b]7173;?4294967295\x1b\\");
+  const [message] = /\x1b\]7173;[^\x1b]*\x1b\\/.exec(pi.output())!;
+  assert.ok(message.length > 4000 && message.length < 8192, `${message.length} bytes`);
 });
 
 test("at most 256 characters are sent each side, never half of one", (t) => {
