@@ -2,7 +2,8 @@
 // Omp's fetch tool do, so the model doesn't curl raw HTML into its context.
 // Text and JSON come back as they are, images as images, PDFs as their text
 // (with pdftotext), and anything else is saved to a temp file for the other
-// tools to open. A page that comes back all but empty says why.
+// tools to open. A page the site won't serve, or one that comes back all but
+// empty, sends the agent to browse, which opens it in Eli's own browser.
 
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
@@ -32,6 +33,26 @@ const HONEST_USER_AGENT = "pi-web-fetch";
 function challenged(response: Response): boolean {
   return response.status === 403 && response.headers.get("cf-mitigated") === "challenge";
 }
+
+// The site turned the request away: a refusal, a rate limit, or a bot check,
+// which some sites serve with another status and a header saying so.
+function blocked(response: Response): boolean {
+  return (
+    [401, 403, 429].includes(response.status) ||
+    response.headers.has("cf-mitigated") ||
+    response.headers.has("x-vercel-mitigated")
+  );
+}
+
+// A bot check or a page drawn by JavaScript: a lot of HTML around little text, or
+// a small scripted page with at most a "Loading...". An error page is just short.
+function nearlyEmpty(response: Response, html: string, text: string): boolean {
+  return response.ok && (html.length > 5000 ? text.length < 200 : text.length < 20 && /<script\b/i.test(html));
+}
+
+const OPEN_WITH_BROWSE = "Open it in Eli's browser with the browse skill";
+const WHEN_UNREADABLE =
+  "When a site blocks web_fetch or a page comes back almost empty, open it in Eli's browser with the browse skill, without asking first.";
 
 const WebFetchParams = Type.Object({
   url: Type.String({ description: "The http(s) URL to fetch" }),
@@ -129,6 +150,8 @@ export default function (pi: ExtensionAPI) {
       "pass raw: true for the HTML). Text, JSON and other text formats come back as-is, images as images,",
       "PDFs as their text, and other files are saved to a temp file whose path is returned.",
       "It fetches a URL you already have; use web_search to search the web.",
+      // Said here as well as in the guidelines, which claude-bridge models don't get.
+      WHEN_UNREADABLE,
       `Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)};`,
       "the full text is then saved to a temp file whose path is given.",
     ].join(" "),
@@ -136,6 +159,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       "Use web_fetch instead of curl or wget in bash to read web pages, documentation and other URLs.",
       "For GitHub issues, pull requests and API data, prefer the gh CLI in bash over web_fetch when gh is available.",
+      WHEN_UNREADABLE,
     ],
     parameters: WebFetchParams,
 
@@ -200,6 +224,7 @@ export default function (pi: ExtensionAPI) {
         bytes: body.bytes.length,
       };
       const header = [`URL: ${finalUrl}`, `Status: ${response.status} ${response.statusText}`.trim()];
+      if (blocked(response)) header.push(`Note: the site blocked web_fetch. ${OPEN_WITH_BROWSE}.`);
 
       if (IMAGE_TYPES.has(mimeType) && body.complete && body.bytes.length <= MAX_IMAGE_BYTES && response.ok) {
         return {
@@ -239,12 +264,8 @@ export default function (pi: ExtensionAPI) {
         details.title = titleOf(html);
         text = htmlToMarkdown(html, finalUrl);
         if (details.title) header.push(`Title: ${details.title}`);
-        if (challenged(response)) {
-          header.push("Note: blocked by a Cloudflare bot check. Look for the same content elsewhere.");
-        } else if (text.length < 200 && html.length > 5000) {
-          header.push(
-            "Note: the page has almost no readable text. It probably renders with JavaScript; look for the same content elsewhere, such as a raw file, an API or the project's repository.",
-          );
+        if (!blocked(response) && nearlyEmpty(response, html, text)) {
+          header.push(`Note: the page has almost no readable text here. ${OPEN_WITH_BROWSE}.`);
         }
       }
       if (!body.complete) text += `\n\n[Response cut off at ${formatSize(MAX_RESPONSE_BYTES)}]`;

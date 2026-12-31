@@ -1,8 +1,10 @@
 // Web search client for Pi's web_search tool.
-// Uses Exa's hosted MCP search endpoint out of the box (no API key required),
-// or routes automatically when SEARXNG_URL, TAVILY_API_KEY, BRAVE_API_KEY, or
-// EXA_API_KEY is set. Imports nothing from Pi, so it runs under plain Node for
-// tests.
+// Searches with Exa's hosted MCP endpoint, on EXA_API_KEY's account when it is
+// set and on the free service otherwise. When Exa refuses because of a limit and
+// BRAVE_API_KEY is set, the same search runs on Brave. Imports nothing from Pi,
+// so it runs under plain Node for tests.
+
+import { setTimeout as sleep } from "node:timers/promises";
 
 export const DEFAULT_NUM_RESULTS = 8;
 export const MAX_NUM_RESULTS = 20;
@@ -11,14 +13,10 @@ export const MAX_TIMEOUT_SECONDS = 60;
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
-export const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
 export const BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
 export const USER_AGENT = "pi-web-search";
 
-export const BYOK_HINT =
-  "Set EXA_API_KEY, TAVILY_API_KEY, BRAVE_API_KEY, or SEARXNG_URL in your environment to use your own search backend.";
-
-export type BackendName = "searxng" | "tavily" | "brave" | "exa" | "exa-free";
+export type BackendName = "brave" | "exa" | "exa-free";
 
 export interface SearchOutcome {
   backend: BackendName;
@@ -33,7 +31,6 @@ export interface SearchOptions {
   env?: Record<string, string | undefined>;
   endpoints?: {
     exa?: string;
-    tavily?: string;
     brave?: string;
   };
 }
@@ -117,23 +114,6 @@ export function parseMcpResponse(raw: string, contentType: string): any {
   }
 }
 
-export function buildSearxngUrl(baseUrl: string, query: string): URL {
-  let base: URL;
-  try {
-    base = new URL(baseUrl);
-  } catch {
-    throw new Error(`SEARXNG_URL is not a valid URL: ${baseUrl}`);
-  }
-  if (base.protocol !== "http:" && base.protocol !== "https:") {
-    throw new Error(`SEARXNG_URL must use http or https, not ${base.protocol}`);
-  }
-  if (!base.pathname.endsWith("/")) base.pathname += "/";
-  const url = new URL("search", base);
-  url.searchParams.set("q", query);
-  url.searchParams.set("format", "json");
-  return url;
-}
-
 function formatEntries(
   items: Array<{ title?: string; url?: string; dateLabel?: string; date?: string; snippet?: string }>,
 ): string {
@@ -146,6 +126,17 @@ function formatEntries(
       return lines.join("\n");
     })
     .join("\n\n");
+}
+
+/** Exa refused the search because of a limit, not because the search was wrong. */
+class ExaLimitError extends Error {}
+
+// With a key, the hosted endpoint answers 200 and puts the API's own status in
+// the tool's error text: "web_search_exa error (402): ...".
+function exaError(message: string, status?: number): Error {
+  const code = status ?? Number(/error \((\d{3})\)/i.exec(message)?.[1]);
+  const limited = code === 402 || code === 429 || /rate limit/i.test(message);
+  return limited ? new ExaLimitError(message) : new Error(message);
 }
 
 async function searchExa(
@@ -183,21 +174,15 @@ async function searchExa(
 
   const raw = await readTextCapped(response, signal);
   if (!response.ok) {
-    const rateLimited = response.status === 429 || /rate limit/i.test(raw);
-    const detail = sanitizeError(raw.trim().slice(0, 300) || response.statusText, [apiKey]);
-    throw new Error(
-      rateLimited && !apiKey
-        ? `Exa free MCP rate limit hit (${response.status}): ${detail}\n${BYOK_HINT}`
-        : `Exa search failed (${response.status}): ${detail}`,
-    );
+    const detail = raw.trim().slice(0, 300) || response.statusText;
+    throw exaError(`Exa search failed (${response.status}): ${detail}`, response.status);
   }
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   const payload = parseMcpResponse(raw, contentType);
 
   if (payload?.error) {
-    const msg = sanitizeError(payload.error.message ?? JSON.stringify(payload.error), [apiKey]);
-    throw new Error(!apiKey && /rate limit/i.test(msg) ? `${msg}\n${BYOK_HINT}` : `Exa error: ${msg}`);
+    throw exaError(`Exa error: ${payload.error.message ?? JSON.stringify(payload.error)}`);
   }
 
   const parts: Array<{ type?: string; text?: string }> = payload?.result?.content ?? [];
@@ -208,8 +193,7 @@ async function searchExa(
     .join("\n\n");
 
   if (payload?.result?.isError) {
-    const msg = sanitizeError(text || "Exa search returned an error", [apiKey]);
-    throw new Error(!apiKey && /rate limit/i.test(msg) ? `${msg}\n${BYOK_HINT}` : msg);
+    throw exaError(text || "Exa search returned an error");
   }
 
   const resultCount = (text.match(/^Title:/gm) ?? []).length;
@@ -220,78 +204,16 @@ async function searchExa(
   };
 }
 
-async function searchSearxng(
-  baseUrl: string,
-  query: string,
-  numResults: number,
-  signal: AbortSignal,
-): Promise<SearchOutcome> {
-  const url = buildSearxngUrl(baseUrl, query);
-  const response = await fetch(url, {
-    signal,
-    headers: { Accept: "application/json", "User-Agent": USER_AGENT },
-  });
-  const raw = await readTextCapped(response, signal);
-  if (!response.ok) {
-    throw new Error(`SearXNG search failed (${response.status} ${response.statusText})`);
-  }
-
-  const data = JSON.parse(raw) as {
-    results?: Array<{ title?: string; url?: string; content?: string; publishedDate?: string }>;
-  };
-  const items = (data.results ?? []).slice(0, numResults);
-  const text = formatEntries(
-    items.map((item) => ({
-      title: item.title,
-      url: item.url,
-      dateLabel: "Published",
-      date: item.publishedDate,
-      snippet: item.content,
-    })),
-  );
-
-  return { backend: "searxng", text, resultCount: items.length };
-}
-
-async function searchTavily(
-  endpoint: string,
-  apiKey: string,
-  query: string,
-  numResults: number,
-  signal: AbortSignal,
-): Promise<SearchOutcome> {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    signal,
-    headers: { "Content-Type": "application/json", "User-Agent": USER_AGENT },
-    body: JSON.stringify({
-      api_key: apiKey,
-      query,
-      max_results: numResults,
-      include_answer: false,
-    }),
-  });
-  const raw = await readTextCapped(response, signal);
-  if (!response.ok) {
-    const detail = sanitizeError(raw.trim().slice(0, 300) || response.statusText, [apiKey]);
-    throw new Error(`Tavily search failed (${response.status}): ${detail}`);
-  }
-
-  const data = JSON.parse(raw) as {
-    results?: Array<{ title?: string; url?: string; content?: string; published_date?: string }>;
-  };
-  const items = (data.results ?? []).slice(0, numResults);
-  const text = formatEntries(
-    items.map((item) => ({
-      title: item.title,
-      url: item.url,
-      dateLabel: "Published",
-      date: item.published_date,
-      snippet: item.content,
-    })),
-  );
-
-  return { backend: "tavily", text, resultCount: items.length };
+// Brave's free plan allows one request a second, so searches that leave Exa
+// together would refuse each other. Returns how long to wait before the next
+// attempt, or undefined when the month's quota is what ran out. Both headers
+// list the per-second window first and the month last.
+function braveRetryDelay(response: Response): number | undefined {
+  if (response.status !== 429) return undefined;
+  const remaining = response.headers.get("x-ratelimit-remaining")?.split(",").map(Number) ?? [];
+  if (!(remaining.length > 1 && remaining[remaining.length - 1] > 0)) return undefined;
+  const reset = Number(response.headers.get("x-ratelimit-reset")?.split(",")[0]);
+  return (reset > 0 ? reset : 1) * 1000 + Math.random() * 500;
 }
 
 async function searchBrave(
@@ -305,14 +227,25 @@ async function searchBrave(
   url.searchParams.set("q", query);
   url.searchParams.set("count", String(numResults));
 
-  const response = await fetch(url, {
-    signal,
-    headers: {
-      Accept: "application/json",
-      "X-Subscription-Token": apiKey,
-      "User-Agent": USER_AGENT,
-    },
-  });
+  const request = () =>
+    fetch(url, {
+      signal,
+      headers: {
+        Accept: "application/json",
+        "X-Subscription-Token": apiKey,
+        "User-Agent": USER_AGENT,
+      },
+    });
+  let response = await request();
+  // Only the call's signal limits the attempts: the more searches wait together,
+  // the more turns each may lose.
+  while (true) {
+    const delay = braveRetryDelay(response);
+    if (delay === undefined) break;
+    await response.body?.cancel().catch(() => {});
+    await sleep(delay, undefined, { signal });
+    response = await request();
+  }
   const raw = await readTextCapped(response, signal);
   if (!response.ok) {
     const detail = sanitizeError(raw.trim().slice(0, 300) || response.statusText, [apiKey]);
@@ -343,26 +276,27 @@ export async function runSearch(options: SearchOptions): Promise<SearchOutcome> 
 
   const numResults = Math.min(Math.max(Math.round(options.numResults ?? DEFAULT_NUM_RESULTS), 1), MAX_NUM_RESULTS);
 
-  const searxngUrl = env.SEARXNG_URL?.trim();
-  const tavilyKey = env.TAVILY_API_KEY?.trim();
   const braveKey = env.BRAVE_API_KEY?.trim();
   const exaKey = env.EXA_API_KEY?.trim();
-  const secrets = [tavilyKey, braveKey, exaKey];
 
   try {
-    if (searxngUrl) return await searchSearxng(searxngUrl, query, numResults, options.signal);
-    if (tavilyKey) {
-      return await searchTavily(options.endpoints?.tavily ?? TAVILY_SEARCH_URL, tavilyKey, query, numResults, options.signal);
+    try {
+      return await searchExa(options.endpoints?.exa ?? EXA_MCP_URL, query, numResults, options.signal, exaKey);
+    } catch (error) {
+      if (!(error instanceof ExaLimitError)) throw error;
+      if (!braveKey) throw new Error(`${error.message}\nSet BRAVE_API_KEY to search with Brave when Exa refuses.`);
+      try {
+        return await searchBrave(options.endpoints?.brave ?? BRAVE_SEARCH_URL, braveKey, query, numResults, options.signal);
+      } catch (braveError) {
+        throw new Error(`${messageOf(error)}\n${messageOf(braveError)}`);
+      }
     }
-    if (braveKey) {
-      return await searchBrave(options.endpoints?.brave ?? BRAVE_SEARCH_URL, braveKey, query, numResults, options.signal);
-    }
-    return await searchExa(options.endpoints?.exa ?? EXA_MCP_URL, query, numResults, options.signal, exaKey);
   } catch (error) {
-    if (error instanceof Error) {
-      const cause = (error.cause as Error | undefined)?.message ?? error.message;
-      throw new Error(sanitizeError(cause, secrets));
-    }
-    throw new Error(sanitizeError(String(error), secrets));
+    throw new Error(sanitizeError(messageOf(error), [braveKey, exaKey]));
   }
+}
+
+function messageOf(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  return (error.cause as Error | undefined)?.message ?? error.message;
 }

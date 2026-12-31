@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
+import { DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   buildAdvisoryMessage,
   buildContinuedReviewPrompt,
@@ -14,7 +15,8 @@ import {
   findReviewSession,
   getFinalAssistantText,
   isReviewFailure,
-  providerExtensionPaths,
+  REVIEW_TOOLS,
+  reviewExtensionPaths,
   reviewSessionModel,
 } from "../code-review-runner.ts";
 import { eligibleModels, readRoles, resolveRoleModel } from "../role-models.ts";
@@ -228,7 +230,7 @@ test("isReviewFailure flags aborts and errors", () => {
   );
 });
 
-test("providerExtensionPaths loads the local bridge without consulting installed packages", async () => {
+test("reviewExtensionPaths loads the web tools and the local bridge without consulting installed packages", async () => {
   const root = await mkdtemp(join(tmpdir(), "code-review-providers-"));
   try {
     const agentDir = join(root, "agent");
@@ -238,12 +240,34 @@ test("providerExtensionPaths loads the local bridge without consulting installed
     // An obsolete package declaration must not cause an install or replace the local extension.
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ packages: ["git:github.com/unused/missing"] }));
 
-    assert.deepEqual(providerExtensionPaths("claude-bridge", agentDir), [join(bridge, "index.ts")]);
-    assert.deepEqual(providerExtensionPaths("openai-codex", agentDir), []);
-    assert.deepEqual(providerExtensionPaths(undefined, agentDir), []);
+    const webTools = join(agentDir, "extensions/web-tools/index.ts");
+    assert.deepEqual(reviewExtensionPaths("claude-bridge", agentDir), [webTools, join(bridge, "index.ts")]);
+    assert.deepEqual(reviewExtensionPaths("openai-codex", agentDir), [webTools]);
+    assert.deepEqual(reviewExtensionPaths(undefined, agentDir), [webTools]);
     await rm(bridge, { recursive: true });
-    assert.throws(() => providerExtensionPaths("claude-bridge", agentDir), /Claude bridge extension not found/);
+    assert.throws(() => reviewExtensionPaths("claude-bridge", agentDir), /Claude bridge extension not found/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a review session's extensions provide the web tools it allows", async () => {
+  const agentDir = fileURLToPath(new URL("../../..", import.meta.url));
+  const cwd = await mkdtemp(join(tmpdir(), "code-review-tools-"));
+  try {
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      noExtensions: true,
+      additionalExtensionPaths: reviewExtensionPaths(undefined, agentDir),
+    });
+    await loader.reload();
+    const { extensions, errors } = loader.getExtensions();
+    assert.deepEqual(errors, []);
+    const provided = extensions.flatMap((extension) => [...extension.tools.keys()]).sort();
+    assert.deepEqual(provided, ["web_fetch", "web_search"]);
+    assert.deepEqual(REVIEW_TOOLS.filter((tool) => tool.startsWith("web_")).sort(), provided);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 // web_search: search the web from pi with zero setup.
-// Uses Exa's hosted MCP search endpoint out of the box (no API key required),
-// or routes automatically to a configured backend when SEARXNG_URL,
-// TAVILY_API_KEY, BRAVE_API_KEY, or EXA_API_KEY is set in the environment.
+// Searches with Exa, using EXA_API_KEY when it is set and the free service
+// otherwise. When Exa refuses because of a limit and BRAVE_API_KEY is set, the
+// same call searches with Brave.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -122,7 +122,8 @@ export default function (pi: ExtensionAPI) {
           ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full results saved to: ${savedTo}]`;
       }
 
-      const header = `Query: ${query}\nBackend: ${outcome.backend}`;
+      const fallback = outcome.backend === "brave" ? " (Exa refused: over its limit)" : "";
+      const header = `Query: ${query}\nBackend: ${outcome.backend}${fallback}`;
       return {
         content: [{ type: "text" as const, text: `${header}\n\n${output}` }],
         details,
