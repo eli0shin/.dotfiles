@@ -27,6 +27,8 @@ function isolatedCore(t: TestContext) {
   execFileSync("hc", ["server", "start"], { env, stdio: "ignore" });
   const connection = spawn("hc", ["connect"], { env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => {
+    // Output still in the pipe would be answered with credit, on a connection that is gone.
+    connection.stdout.destroy();
     connection.kill();
     execFileSync("hc", ["server", "stop"], { env, stdio: "ignore" });
     rmSync(scratch, { recursive: true, force: true });
