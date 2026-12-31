@@ -86,25 +86,33 @@ export default function restart(pi: ExtensionAPI): void {
     };
   }
 
-  pi.on("session_start", (event, ctx) => {
-    if (ctx.mode !== "tui" || !ctx.sessionManager.getSessionFile()) return;
+  // Extensions hear session_start one after another, and one before this can
+  // start a run there, as Chief mail does. So whichever event comes first opens the session.
+  function open(ctx: ExtensionContext): void {
+    if (opened || ctx.mode !== "tui" || !ctx.sessionManager.getSessionFile()) return;
     opened = true;
     untold = restartOf(ctx.sessionManager);
     if (!untold) recordIdle(ctx.sessionManager);
-    reopened = event.reason === "startup" && untold?.terminal !== undefined && untold.terminal === process.env.HC_TERMINAL_ID;
     listen(ctx);
+  }
+
+  // An idle session hears about the restart only when an extension has lines about it.
+  function forgetIfNothingToTell(ctx: ExtensionContext): void {
+    if (!untold || untold.run || restartLines(pi, untold).length > 0) return;
+    untold = undefined;
+    recordIdle(ctx.sessionManager);
+  }
+
+  pi.on("session_start", (event, ctx) => {
+    open(ctx);
+    reopened = event.reason === "startup" && untold?.terminal !== undefined && untold.terminal === process.env.HC_TERMINAL_ID;
   });
 
   // Pi asks for this once every extension's session_start is done, so each had
-  // the chance to ask about the restart and to register its lines.
+  // the chance to ask about the restart.
   pi.on("resources_discover", (_event, ctx) => {
-    if (!untold) return;
-    if (!untold.run && restartLines(pi, untold).length === 0) {
-      untold = undefined;
-      recordIdle(ctx.sessionManager);
-      return;
-    }
-    if (!reopened) return;
+    forgetIfNothingToTell(ctx);
+    if (!untold || !reopened) return;
     // Pi draws the saved conversation right after this event. The turn comes after that.
     timer = setTimeout(() => {
       // A run that something else started carries the message instead.
@@ -112,12 +120,15 @@ export default function restart(pi: ExtensionAPI): void {
     }, 0);
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    open(ctx);
+    forgetIfNothingToTell(ctx);
     if (!untold || (event.messageType === "custom" && event.message.customType === MESSAGE_TYPE)) return;
     return { message: message(untold, false) };
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    open(ctx);
     clearInterval(settling);
     if (!opened || running || ending) return;
     running = true;

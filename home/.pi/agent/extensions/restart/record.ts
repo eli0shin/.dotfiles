@@ -148,8 +148,8 @@ type LinesRequest = { restart: Restart; lines: string[] };
 
 /**
  * Adds lines to the message an agent gets after a restart, such as the
- * background work it ended. Register while the extension loads or in
- * session_start. A line is enough for an idle session to get the message and
+ * background work it ended. Register while the extension loads: a run
+ * can start before its session_start. A line is enough for an idle session to get the message and
  * start a turn. It can be asked more than once for one message, so it must
  * return at once and change nothing.
  */

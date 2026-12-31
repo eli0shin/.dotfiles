@@ -50,14 +50,15 @@ function machine(t: TestContext) {
       return existsSync(directory) ? readdirSync(directory) : [];
     },
     /** Starts Pi in a terminal, on a new session or a saved one. */
-    async open({ session, terminal = "t1", signal = true, lines, slowSettle, args = [] }:
-      { session?: string; terminal?: string; signal?: boolean; lines?: string; slowSettle?: boolean; args?: string[] } = {}) {
+    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, args = [] }:
+      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; args?: string[] } = {}) {
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HC|PI)_/.test(name)));
       Object.assign(env, {
         PI_CODING_AGENT_DIR: join(scratch, "agent"), PI_OFFLINE: "1", XDG_STATE_HOME: join(scratch, "state"),
         HC_TERMINAL_ID: terminal, RESTART_TEST_LOG: log,
       });
       if (lines) env.RESTART_TEST_LINES = lines;
+      if (starts) env.RESTART_TEST_STARTS = starts;
       if (slowSettle) env.RESTART_TEST_SLOW_SETTLE = "1";
       const before = logged().length;
       const child = spawn("python3", [
@@ -255,6 +256,42 @@ for (const end of ["SIGTERM", "SIGKILL"] as const) {
     await assertQuiet(await open({ session: first.session }));
   });
 }
+
+test("a run that another extension starts while Pi starts up continues too", async (t) => {
+  const { open } = machine(t);
+  const first = await open({ starts: "hang" });
+  await first.requests(1);
+  first.kill("SIGTERM");
+  await first.exited();
+  const second = await open({ session: first.session });
+  assert.equal(notices((await second.requests(1))[0].messages!).length, 1);
+});
+
+test("a run that another extension starts while Pi starts up carries the message", async (t) => {
+  const { open } = machine(t);
+  const first = await open();
+  await first.ask("hang");
+  first.kill("SIGKILL");
+  await first.exited();
+  const second = await open({ session: first.session, starts: "mail" });
+  const [{ messages }] = await second.requests(1);
+  assert.equal(messages!.at(-2)!.text, "mail");
+  assert.equal(notices([messages!.at(-1)!]).length, 1);
+  await second.settled(1);
+  assert.equal(notices(await second.ask("and now?")).length, 1);
+  assert.equal(second.events("request").length, 2);
+});
+
+test("a run that another extension starts in a session that was idle carries nothing", async (t) => {
+  const { open } = machine(t);
+  const first = await open();
+  await first.ask("hello");
+  await first.idle();
+  first.kill("SIGTERM");
+  await first.exited();
+  const second = await open({ session: first.session, starts: "mail" });
+  assert.equal((await second.requests(1))[0].messages!.at(-1)!.text, "mail");
+});
 
 test("a run cut off again continues again", async (t) => {
   const { open } = machine(t);

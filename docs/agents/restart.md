@@ -28,19 +28,21 @@ A fork has its own session ID, so it has no record and gets no message.
 
 `${XDG_STATE_HOME:-~/.local/state}/pi/restart/<session id>.json` exists while a Pi has the session open, and after a restart ended that Pi. Quitting removes it. It holds the process, the terminal, whether a run is going and, after a signal or a lost terminal, the tool calls without a result. `session_shutdown` has the same reason for a signal and for quitting, so the extension listens for the signals and the terminal's errors itself.
 
-When Pi died without warning, the record still says that a run is going, but its process is gone. A record from before the machine started is never taken for a live process, whatever has its PID now.
+When Pi died without warning, the record still says that a run is going, but its process is gone. Something else can have its PID by then, after a reboot or a restart of the container Pi was in (devbox), so the PID only counts when its process is older than the record.
 
 ## For other extensions
 
 Import from `restart/record.ts`:
 
 - **`restartOf(ctx.sessionManager)`**: the restart that ended this session, or `undefined`. During a shutdown it answers for that shutdown, already when `agent_settled` arrives. At the next start it answers for the last one until the next run starts. `run` is set when it cut a run off, `terminal` is where the session was. An idle session's restart has no `run`.
-- **`addRestartLines(pi, (restart) => string[])`**: adds lines to the message, such as background work that ended. Register while loading or in `session_start`. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
+- **`addRestartLines(pi, (restart) => string[])`**: adds lines to the message, such as background work that ended. Register while the extension loads. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
 
 ## Limits
 
 - **A message queued while the agent worked is lost** (checked on Pi 1.12.0, SIGTERM and SIGKILL). Pi keeps the queue in memory only.
-- **A new session is safe from its first prompt on.** Pi writes the session file with the first prompt, not the first answer (checked on 1.12.0). But Pi tells herdr-core how to resume only when the first reply starts, so a terminal lost before that comes back as a shell. `hc-pi-resume.fish` should resume the session there, since it goes by the label set when the session opened; that was not run.
+- **A new session the user starts is safe from its first prompt on.** Pi writes the session file with that prompt, not with the first answer (checked on 1.12.0).
+- **A new session that harness input starts isn't**, such as an errand, whose first input is Chief mail. Pi writes its file with the first assistant message, so a SIGKILL or power loss before that leaves nothing to reopen. A signal or a lost terminal does save it.
+- **A lost terminal in the first moments comes back as a shell.** Pi tells herdr-core how to resume only when the first reply starts. `hc-pi-resume.fish` should resume the session there, since it goes by the label set when the session opened; that was not run.
 - A half-written answer is lost, and the agent writes it again.
 - Without warning, the time in the message is the last thing the session is known to have done.
 - When only Pi died, a command it was running can still be running.

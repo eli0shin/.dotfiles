@@ -42,10 +42,17 @@ export default function restartPi(pi: ExtensionAPI): void {
     },
   });
 
+  // Loaded before restart/, this starts a run before restart/ hears session_start.
+  const start = process.env.RESTART_TEST_STARTS;
+  const running = new Promise<void>((resolve) => pi.on("message_end", () => resolve()));
   const lines = process.env.RESTART_TEST_LINES;
   if (lines) addRestartLines(pi, () => [lines]);
-  pi.on("session_start", (event, ctx) =>
-    log("start", { reason: event.reason, session: ctx.sessionManager.getSessionId(), restart: restartOf(ctx.sessionManager) }));
+  pi.on("session_start", async (event, ctx) => {
+    log("start", { reason: event.reason, session: ctx.sessionManager.getSessionId(), restart: restartOf(ctx.sessionManager) });
+    if (!start) return;
+    pi.sendMessage({ customType: "mail", content: start, display: true }, { triggerTurn: true });
+    await running;
+  });
   pi.on("agent_settled", async (_event, ctx) => {
     log("settled", { restart: restartOf(ctx.sessionManager) });
     if (process.env.RESTART_TEST_SLOW_SETTLE) await new Promise((resolve) => setTimeout(resolve, 60_000));
