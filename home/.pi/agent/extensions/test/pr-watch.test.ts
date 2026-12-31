@@ -32,6 +32,7 @@ import prWatch, {
   terminalLabelValue,
   userAnswerMessage,
 } from "../pr-watch.ts";
+import { markEnding } from "../restart/record.ts";
 
 // git's fsmonitor daemon outlives the repo it watches, so the test repos must not start one.
 const gitConfigIndex = Number(process.env.GIT_CONFIG_COUNT ?? 0);
@@ -1832,6 +1833,69 @@ test("a quota-paused worker is not reported stopped and its parent hears when it
     }, { stateRoot: worker.stateRoot });
   });
 });
+
+test("a worker cut off in the run after its quota pause is not reported stopped by the limit", async () => {
+  await withWorker(async (worker) => {
+    const model = { provider: "claude-bridge", id: "claude-test" };
+    const resetAt = Date.now() + 3_600_000;
+    const wait = planQuotaWait("limited", { window: "five_hour", resetAt }, undefined, Date.now(), 0)!;
+    Object.assign(worker.ctx, { model });
+    const failure = { type: "message", id: "limited", message: {
+      role: "assistant", provider: model.provider, model: model.id, stopReason: "error", errorMessage: "Usage limited",
+      content: [], diagnostics: [{ type: "claude_bridge_subscription_limit", details: { window: "five_hour", resetAt } }],
+    } };
+    worker.setBranchEntries([failure, { type: "custom", customType: STATE_TYPE, data: wait }]);
+    await worker.settleAgent();
+    // Something other than the scheduled resume starts it again, and Pi dies during that run.
+    const branch = [failure, { type: "custom", customType: STATE_TYPE, data: null },
+      { type: "message", id: "typed", message: { role: "user", content: "Go on." } }];
+    worker.setBranchEntries(branch);
+    await worker.startAgent();
+    await worker.shutdown();
+
+    const reopened = createHarness({ stateRoot: worker.stateRoot });
+    reopened.setCurrentBranch("ticket-one");
+    reopened.setBranchEntries(branch);
+    try {
+      await reopened.startSession();
+      assert.equal((await reopened.readWorkerSnapshot("session-123", "worker-session")).latestSettlement, undefined);
+    } finally {
+      await reopened.shutdown();
+    }
+  });
+});
+
+for (const restart of [true, false]) {
+  test(`${restart ? "a restart" : "quitting"} during a quota pause ${restart ? "leaves the worker paused" : "is reported as a stop"} to its orchestrator`, async () => {
+    const terminal = process.env.HC_TERMINAL_ID;
+    // Only a session in a herdr-core terminal continues by itself.
+    process.env.HC_TERMINAL_ID = "pr-watch-test";
+    try {
+      const worker = createHarness({ sessionId: `paused-${restart}` });
+      process.env.PI_PARENT_ORCHESTRATION_SESSION_ID = "session-123";
+      worker.setCurrentBranch("ticket-one");
+      await worker.startSession();
+      const model = { provider: "claude-bridge", id: "claude-test" };
+      const resetAt = Date.now() + 3_600_000;
+      const wait = planQuotaWait("limited", { window: "five_hour", resetAt }, undefined, Date.now(), 0)!;
+      Object.assign(worker.ctx, { model });
+      worker.setBranchEntries([{ type: "message", id: "limited", message: {
+        role: "assistant", provider: model.provider, model: model.id, stopReason: "error", errorMessage: "Usage limited",
+        content: [], diagnostics: [{ type: "claude_bridge_subscription_limit", details: { window: "five_hour", resetAt } }],
+      } }, { type: "custom", customType: STATE_TYPE, data: wait }]);
+      await worker.settleAgent();
+      if (restart) markEnding(worker.ctx.sessionManager as any);
+      await worker.shutdown();
+      const snapshot = await worker.readWorkerSnapshot("session-123", `paused-${restart}`);
+      assert.deepEqual(snapshot.quotaWait, restart ? { failureId: wait.failureId, dueAt: wait.dueAt } : undefined);
+      assert.equal(snapshot.latestSettlement?.response, restart ? undefined : "Usage limited");
+    } finally {
+      delete process.env.PI_PARENT_ORCHESTRATION_SESSION_ID;
+      if (terminal === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = terminal;
+    }
+  });
+}
 
 test("an orchestrator message wakes a worker before its quota reset", async () => {
   await withWorker(async (worker) => {

@@ -28,6 +28,7 @@ import {
   writeQuestion,
   type Question,
 } from "./questions/store.ts";
+import { continuesAfterRestart } from "./restart/record.ts";
 import { latestQuotaContinuation, pendingQuotaWait } from "./usage-limit-resume/state.ts";
 import { chiefRole, errandOwner, onRoleChange, refreshChiefRole, setCoordinationRole, setPrWatchHolds } from "./chief-of-staff/registry.ts";
 import { handsOnLabelPublisher } from "./hands-on/label.ts";
@@ -2072,6 +2073,9 @@ export default function prWatch(pi: ExtensionAPI): void {
       `Assistant stopped with reason: ${entry.message.stopReason}.`;
 
     const pausedForQuota = !aborted && Boolean(pendingQuotaWait(ctx));
+    // A run that a restart cut off continues by itself, and the orchestrator
+    // hears how that run ends. A message it waits on stays unanswered until then.
+    if (!pausedForQuota && continuesAfterRestart(ctx)) return;
     // Handed back in the orchestrator's conversation, a run that ends without
     // sending the handoff sends the reply it ended with as the handoff, so
     // the hold never outlives a forgetful model.
@@ -4348,7 +4352,7 @@ export default function prWatch(pi: ExtensionAPI): void {
     sessionGeneration += 1;
     stopPolling();
     stopInboxPolling();
-    if (event.reason !== "reload" && state.workerOrchestrationSessionId && pendingQuotaWait(ctx)) {
+    if (event.reason !== "reload" && state.workerOrchestrationSessionId && pendingQuotaWait(ctx) && !continuesAfterRestart(ctx)) {
       await publishWorkerSnapshot(ctx, true, true);
     }
     await releaseRole({ keepClaim: event.reason === "reload" });
@@ -4388,6 +4392,12 @@ export default function prWatch(pi: ExtensionAPI): void {
 
   pi.on("agent_start", async (_event, ctx) => {
     agentRunning = true;
+    // The worker runs again, so its quota pause is over and can't become a
+    // stop, also when a restart cuts this run off.
+    if (!standby && state.latestWorkerSettlement?.pausedForQuota) {
+      state.latestWorkerSettlement = undefined;
+      save();
+    }
     flushPending(ctx);
   });
 

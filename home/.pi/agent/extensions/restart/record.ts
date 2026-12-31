@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { pendingQuotaWait } from "../usage-limit-resume/state.ts";
 
 type Session = ExtensionContext["sessionManager"];
 
@@ -156,6 +157,19 @@ export function markEnding(session: Session): void {
  */
 export function restartIsEnding(session: Session): boolean {
   return ending().has(session.getSessionId());
+}
+
+/**
+ * Whether a restart is ending this Pi now and the session continues by itself
+ * once this terminal reopens: its run was cut off here, or it is waiting out a
+ * usage limit. Then it isn't a stop to report.
+ */
+export function continuesAfterRestart(ctx: ExtensionContext): boolean {
+  const terminal = process.env.HC_TERMINAL_ID;
+  if (!terminal || !restartIsEnding(ctx.sessionManager)) return false;
+  if (pendingQuotaWait(ctx)) return true;
+  const restart = restartOf(ctx.sessionManager);
+  return restart?.run !== undefined && restart.terminal === terminal;
 }
 
 function restartFrom({ at, terminal, running, ended }: SessionRecord, session: Session): Restart {

@@ -30,6 +30,7 @@ import type { MailTransport } from "../chief-of-staff/courier.ts";
 import { recordSubscriptionLimit } from "../claude-bridge/src/rate-limit.ts";
 import { STATE_TYPE } from "../usage-limit-resume/state.ts";
 import { errandOwner, setChiefRole, setCoordinationRole, setPrWatchHolds } from "../chief-of-staff/registry.ts";
+import { markEnding } from "../restart/record.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "chief-delegation-tests-"));
 after(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -1145,6 +1146,42 @@ test("a usage-limit pause reaches the Chief once with its resume time, from an e
     setPrWatchHolds("paused-peer", undefined);
     setPrWatchHolds("paused-orch", undefined);
     setCoordinationRole("paused-orch", undefined);
+  }
+});
+
+test("a restart during a usage-limit pause reaches the Chief as the pause alone, and quitting as an exit", async () => {
+  const terminal = process.env.HC_TERMINAL_ID;
+  process.env.HC_TERMINAL_ID = "chief-delegation-test";
+  try {
+    for (const restart of [true, false]) {
+      const root = machineRoot("paused-restart");
+      const id = `paused-peer-${restart}`;
+      const { roster } = liveRoster([rosterSession({ terminal: "t64", sessionId: id })]);
+      const chief = chiefSession(`chief-${id}`, root, { roster });
+      const peer = peerSession(id, root);
+      try {
+        await chief.start();
+        await chief.call(ASSIGN_TOOL, { session: id, title: "Paused work", task: "Check the synthetic config." });
+        await chief.tick();
+        await peer.start();
+        await peer.tick();
+        await peer.pause(Date.now() + 3_600_000);
+        if (restart) markEnding({ getSessionId: () => id } as any);
+        await peer.shutdown();
+        await chief.tick();
+        const reports = chief.sent.map((item) => item.message.content as string).join("\n");
+        assert.match(reports, /paused at its Claude usage limit/);
+        assert.equal(/Its Pi exited/.test(reports), !restart);
+        assert.equal((await readAssignment(root, "a1"))?.status, restart ? "working" : "stopped");
+      } finally {
+        await chief.shutdown();
+        setChiefRole(`chief-${id}`, undefined);
+        setPrWatchHolds(id, undefined);
+      }
+    }
+  } finally {
+    if (terminal === undefined) delete process.env.HC_TERMINAL_ID;
+    else process.env.HC_TERMINAL_ID = terminal;
   }
 });
 

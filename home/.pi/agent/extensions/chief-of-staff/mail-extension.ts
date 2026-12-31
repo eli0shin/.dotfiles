@@ -22,6 +22,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
+import { continuesAfterRestart } from "../restart/record.ts";
 import { pendingQuotaWait, type QuotaWait } from "../usage-limit-resume/state.ts";
 import { handsOnLabelPublisher, type HandsOnLabel } from "../hands-on/label.ts";
 import {
@@ -1802,9 +1803,10 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
   }
 
   // Its Pi is exiting while it owns assignments that report: the Chief hears
-  // so. An orchestrator's exit is not reported.
-  async function reportStop(reason: string): Promise<void> {
-    if (side !== "peer" || !claimHeld || !sessionId || !peerLink) return;
+  // so. An orchestrator's exit is not reported, nor is a restart after
+  // which the session continues by itself: it reports then.
+  async function reportStop(reason: string, ctx: ExtensionContext): Promise<void> {
+    if (side !== "peer" || !claimHeld || !sessionId || !peerLink || continuesAfterRestart(ctx)) return;
     const root = rootOf();
     for (const item of peerAssignments.filter(reportsNow)) {
       const direction = peerDirections[item.id];
@@ -2100,7 +2102,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     await tick();
   });
 
-  pi.on("session_shutdown", async (event) => {
+  pi.on("session_shutdown", async (event, ctx) => {
     disposed = true;
     if (interval) clearInterval(interval);
     interval = undefined;
@@ -2112,7 +2114,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
       claimHeld = false;
       mailHolderTokens().delete(token);
     } else {
-      await serialized(() => reportStop(event.reason)).catch(() => undefined);
+      await serialized(() => reportStop(event.reason, ctx)).catch(() => undefined);
       await releaseClaim();
     }
     side = undefined;
