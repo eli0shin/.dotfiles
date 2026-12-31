@@ -42,10 +42,18 @@ Import from `restart/record.ts`:
 - **A message queued while the agent worked is lost** (checked on Pi 1.12.0, SIGTERM and SIGKILL). Pi keeps the queue in memory only.
 - **A new session the user starts is safe from its first prompt on.** Pi writes the session file with that prompt, not with the first answer (checked on 1.12.0).
 - **A new session that harness input starts isn't**, such as an errand, whose first input is Chief mail. Pi writes its file with the first assistant message, so a SIGKILL or power loss before that leaves nothing to reopen. A signal or a lost terminal does save it.
-- **A lost terminal in the first moments comes back as a shell.** Pi tells herdr-core how to resume only when the first reply starts. `hc-pi-resume.fish` should resume the session there, since it goes by the label set when the session opened; that was not run.
 - A half-written answer is lost, and the agent writes it again.
 - Without warning, the time in the message is the last thing the session is known to have done.
 - When only Pi died, a command it was running can still be running.
 - For a codemode script, the message names the script, not the call it was making.
 - Only interactive, saved sessions are recorded.
-- herdr-core has to reopen the terminal: it must be kept (`hc keep`). Checked with an isolated hc 0.1.23, by killing the terminal's holder, and by killing the core, the holder and Pi together. That was on Linux. A real reboot was not tried. The tests, which don't use herdr-core, pass on Linux and macOS with Pi 1.12.0.
+- **herdr-core has to reopen the terminal** (`hc keep`), and it doesn't always bring Pi back itself. It opens a shell instead when Pi was killed outright, or before Pi's first reply. `hc-pi-resume.fish` then resumes the session from that shell, so don't remove it.
+
+What was checked with an isolated hc 0.1.23 on Linux, with a run going:
+
+| Killed | What came back |
+|---|---|
+| the terminal's holder, or the core and the holder | Pi, which continued |
+| the core, the holder and Pi together, with SIGKILL | usually a shell; with `hc-pi-resume.fish`, Pi, which continued |
+
+A real reboot or power cut was not tried. The tests, which don't use herdr-core, pass on Linux and macOS with Pi 1.12.0.
