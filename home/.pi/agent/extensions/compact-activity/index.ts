@@ -11,6 +11,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   Box,
   Container,
+  Image,
   MouseRegion,
   Spacer,
   Text,
@@ -23,8 +24,9 @@ import {
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { CompactToolView, type ToolState } from "./tool-view.ts";
-import { trackCellSize } from "./display-image.ts";
+import { nativeColumns, trackCellSize } from "./display-image.ts";
 import { ImageGrid } from "./image-grid.ts";
+import { PictureFiles, clickPicture, onPictureClick } from "./open-picture.ts";
 import { ActivityTrace } from "./trace.ts";
 
 // Pi has per-tool renderers, but no transcript-grouping hook. Keep the 1.4 adapter
@@ -579,6 +581,19 @@ export class ActivityView extends Container {
     return super.render(width);
   }
 
+  /** Every picture in the transcript, in order. */
+  pictures(): Image[] {
+    return this.source.children.flatMap((child) => child instanceof ToolExecutionComponent
+      ? ((child as unknown as ToolState).imageComponents ?? []).filter((image) => image instanceof Image) : []);
+  }
+
+  /** Pi's own pictures take clicks too, for `/activity full`. A reload leaves the last copy of this module's handler. */
+  makeNativePicturesClickable(): void {
+    for (const image of this.pictures() as (Image & Component)[]) {
+      image.handleMouse = (event) => clickPicture(image, event, nativeColumns(image, event.width));
+    }
+  }
+
   private latestGroup(): ActivityGroup | undefined {
     return this.children.filter((child) => child instanceof ActivityGroup).at(-1);
   }
@@ -638,7 +653,9 @@ export function installActivityView(
       if (signature !== lastRenderState) trace.record("view-render", state);
       lastRenderState = signature;
     }
-    return view.enabled ? view.render(width) : render.call(chat, width);
+    if (view.enabled) return view.render(width);
+    view.makeNativePicturesClickable();
+    return render.call(chat, width);
   };
   chat.handleMouse = (event) => view.enabled ? view.handleMouse(event) : handleMouse.call(chat, event);
   chat.invalidate = () => { invalidate.call(chat); view.invalidate(); };
@@ -710,7 +727,9 @@ export default function compactActivity(pi: ExtensionAPI): void {
   let trace: ActivityTrace | undefined;
   let removeInputListener: (() => void) | undefined;
   let stopCellTracking: (() => void) | undefined;
+  let stopPictures: (() => void) | undefined;
   const cleanup = () => {
+    stopPictures?.(); stopPictures = undefined;
     removeInputListener?.(); removeInputListener = undefined;
     stopCellTracking?.(); stopCellTracking = undefined;
     installed?.restore(); installed = undefined;
@@ -734,6 +753,18 @@ export default function compactActivity(pi: ExtensionAPI): void {
           (text) => ctx.ui.theme.fg("error", text), sessionTrace);
         removeInputListener = observeActivityInput(tui, sessionTrace);
         stopCellTracking = trackCellSize(tui);
+        const terminal = process.env.HC_TERMINAL_ID;
+        if (terminal) {
+          const { view } = installed;
+          const files = new PictureFiles(terminal);
+          let ended = false;
+          const stopClicks = onPictureClick((image) => {
+            files.open(image, view.pictures()).catch((error: unknown) => {
+              if (!ended) ctx.ui.notify(`Couldn't open the picture: ${error instanceof Error ? error.message : String(error)}`, "error");
+            });
+          });
+          stopPictures = () => { ended = true; stopClicks(); files.remove(); };
+        }
       }
       done();
       return new Container();

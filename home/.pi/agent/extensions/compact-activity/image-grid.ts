@@ -1,13 +1,15 @@
-import { Container, Image, Spacer, getCapabilities, getCellDimensions, type Component } from "@earendil-works/pi-tui";
+import { Container, Image, Spacer, getCapabilities, getCellDimensions, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   cellImage, decodeOriented, displayImage, encodePng, getProcessor, imageState,
   type Dimensions, type ImageState, type PixelImage, type Processor,
 } from "./display-image.ts";
+import { clickPicture } from "./open-picture.ts";
 
 // Original components remain untouched; they are still used, at display size,
 // individually when the group expands or only one image fits on a row.
 type Tile = { image: Image; columns: number; widthPx: number; heightPx: number };
 type Thumbnail = { key: string; pixels: Uint8Array };
+type Shown = { tile: Tile; x: number; y: number; rows: number };
 type RowCache = { key: string; images: Image[]; sheet?: Image };
 const GAP = 2;
 
@@ -16,6 +18,8 @@ export class ImageGrid extends Container {
   private thumbnails = new WeakMap<Image, Thumbnail>();
   private rows = new WeakMap<Image, RowCache>();
   private orientedDimensions = new WeakMap<Image, Dimensions>();
+  /** Where the pictures merged into one per row are, in cells. */
+  private shown: Shown[] = [];
 
   private dimensions(image: Image, state: ImageState): Dimensions | undefined {
     if (state.mimeType !== "image/jpeg" && state.mimeType !== "image/webp") return state.dimensions;
@@ -104,6 +108,12 @@ export class ImageGrid extends Container {
 
   render(width: number): readonly string[] {
     this.children = [];
+    this.shown = [];
+    let y = 0;
+    const add = (image: Component) => {
+      this.children.push(new Spacer(1), image);
+      y += 1 + image.render(width).length;
+    };
     const cell = getCellDimensions();
     const cellWidth = Math.max(1, Math.round(cell.widthPx));
     const cellHeight = Math.max(1, Math.round(cell.heightPx));
@@ -116,8 +126,14 @@ export class ImageGrid extends Container {
       // a cached PNG strip per row so scrolling, clipping, and both protocols
       // remain native, instead of concatenating unsupported image sequences.
       const sheet = tiles.length > 1 ? this.sheet(tiles, cellWidth, cellHeight) : undefined;
-      if (sheet) this.children.push(new Spacer(1), sheet);
-      else for (const tile of tiles) this.children.push(new Spacer(1), displayImage(tile.image));
+      if (sheet) {
+        let x = 0;
+        for (const tile of tiles) {
+          this.shown.push({ tile, x, y: y + 1, rows: Math.ceil(tile.heightPx / cellHeight) });
+          x += tile.columns + GAP;
+        }
+        add(sheet);
+      } else for (const tile of tiles) add(displayImage(tile.image));
       tiles = [];
       used = 0;
     };
@@ -125,7 +141,7 @@ export class ImageGrid extends Container {
       const tile = image instanceof Image ? this.tile(image, available, cellWidth, cellHeight) : undefined;
       if (!tile) {
         flush();
-        this.children.push(new Spacer(1), displayImage(image));
+        add(displayImage(image));
         continue;
       }
       const nextWidth = used + (tiles.length ? GAP : 0) + tile.columns;
@@ -135,5 +151,14 @@ export class ImageGrid extends Container {
     }
     flush();
     return super.render(width);
+  }
+
+  handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+    const hit = this.shown.find(({ tile, x, y, rows }) =>
+      event.x >= x && event.x < x + tile.columns && event.y >= y && event.y < y + rows);
+    if (!hit) return super.handleMouse(event);
+    if (!clickPicture(hit.tile.image, { ...event, x: event.x - hit.x }, hit.tile.columns)) return undefined;
+    return { handled: true, target: { component: this,
+      originX: event.screenX - event.x, originY: event.screenY - event.y, width: event.width, height: event.height } };
   }
 }

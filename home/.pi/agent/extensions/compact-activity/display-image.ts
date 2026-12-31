@@ -1,7 +1,8 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { Image, getCapabilities, getCellDimensions, type Component, type TUI } from "@earendil-works/pi-tui";
+import { Image, getCapabilities, getCellDimensions, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { clickPicture } from "./open-picture.ts";
 
 export type PixelImage = {
   get_width(): number;
@@ -148,6 +149,21 @@ export function cellBox(image: Dimensions, maxColumns: number, maxRows: number, 
   return { columns, rows };
 }
 
+function limits(state: ImageState, width: number, cell: Dimensions) {
+  const maxColumns = Math.max(1, Math.min(width - 2, state.options.maxWidthCells ?? 60));
+  const maxRows = state.options.maxHeightCells ?? Math.max(1, Math.ceil(maxColumns * cell.widthPx / cell.heightPx));
+  return { maxColumns, maxRows };
+}
+
+/** The columns Pi's own image component covers in a transcript of `width` columns. */
+export function nativeColumns(image: Image, width: number): number {
+  const state = imageState(image);
+  if (!state) return 0;
+  const cell = getCellDimensions();
+  const { maxColumns, maxRows } = limits(state, width, cell);
+  return cellBox(state.dimensions, maxColumns, maxRows, cell, getCapabilities().images === "kitty").columns;
+}
+
 /**
  * Renders a Pi image at the pixel size it occupies in the terminal: its cells
  * times getCellDimensions(), which terminals report in device pixels, so
@@ -168,8 +184,7 @@ export class DisplayImage implements Component {
     const state = imageState(this.source);
     if (!protocol || !state) return undefined;
     const cell = getCellDimensions();
-    const maxColumns = Math.max(1, Math.min(width - 2, state.options.maxWidthCells ?? 60));
-    const maxRows = state.options.maxHeightCells ?? Math.max(1, Math.ceil(maxColumns * cell.widthPx / cell.heightPx));
+    const { maxColumns, maxRows } = limits(state, width, cell);
     const key = `${protocol}:${cell.widthPx}:${cell.heightPx}:${maxColumns}:${maxRows}`;
     if (key === this.key) return this.scaled;
     this.key = key;
@@ -217,6 +232,10 @@ export class DisplayImage implements Component {
 
   render(width: number): readonly string[] {
     return (this.target(width) ?? this.source).render(width);
+  }
+
+  handleMouse(event: TuiMouseEvent): ReturnType<typeof clickPicture> {
+    return clickPicture(this.source, event, nativeColumns(this.target(event.width) ?? this.source, event.width));
   }
 
   invalidate(): void {
