@@ -1,8 +1,9 @@
 // How each interactive Pi session ended, and the one place to ask whether a
 // restart ended it (docs/agents/restart.md). The session file can't tell: it
 // ends a turn the same way for a shutdown and for Esc.
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, uptime } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -54,17 +55,18 @@ function readRecord(session: Session): SessionRecord | undefined {
   }
 }
 
+// NaN when no process has the PID.
+function startedAt(pid: number): number {
+  const { stdout } = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+  return Date.parse(stdout);
+}
+
 function isLive(record: SessionRecord): boolean {
   if (record.ended) return false;
   if (record.pid === process.pid) return record.process === PROCESS;
-  // After a reboot, something else can have the PID.
-  if (record.at < Date.now() - uptime() * 1000) return false;
-  try {
-    process.kill(record.pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+  // After a reboot, or a restart of the container it was in, something else
+  // can have the PID. It started after this was written; ps can be a second off.
+  return startedAt(record.pid) < record.at + 1000;
 }
 
 // Whether another live Pi, such as the one this copy was resumed from, has the session's record.

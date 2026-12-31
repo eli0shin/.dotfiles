@@ -46,6 +46,9 @@ export default function restartPi(pi: ExtensionAPI): void {
   if (lines) addRestartLines(pi, () => [lines]);
   pi.on("session_start", (event, ctx) =>
     log("start", { reason: event.reason, session: ctx.sessionManager.getSessionId(), restart: restartOf(ctx.sessionManager) }));
-  pi.on("agent_settled", (_event, ctx) => log("settled", { restart: restartOf(ctx.sessionManager) }));
+  pi.on("agent_settled", async (_event, ctx) => {
+    log("settled", { restart: restartOf(ctx.sessionManager) });
+    if (process.env.RESTART_TEST_SLOW_SETTLE) await new Promise((resolve) => setTimeout(resolve, 60_000));
+  });
   pi.on("session_shutdown", (event, ctx) => log("shutdown", { reason: event.reason, restart: restartOf(ctx.sessionManager) }));
 }

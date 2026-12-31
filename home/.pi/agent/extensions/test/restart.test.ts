@@ -50,14 +50,15 @@ function machine(t: TestContext) {
       return existsSync(directory) ? readdirSync(directory) : [];
     },
     /** Starts Pi in a terminal, on a new session or a saved one. */
-    async open({ session, terminal = "t1", signal = true, lines, args = [] }:
-      { session?: string; terminal?: string; signal?: boolean; lines?: string; args?: string[] } = {}) {
+    async open({ session, terminal = "t1", signal = true, lines, slowSettle, args = [] }:
+      { session?: string; terminal?: string; signal?: boolean; lines?: string; slowSettle?: boolean; args?: string[] } = {}) {
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HC|PI)_/.test(name)));
       Object.assign(env, {
         PI_CODING_AGENT_DIR: join(scratch, "agent"), PI_OFFLINE: "1", XDG_STATE_HOME: join(scratch, "state"),
         HC_TERMINAL_ID: terminal, RESTART_TEST_LOG: log,
       });
       if (lines) env.RESTART_TEST_LINES = lines;
+      if (slowSettle) env.RESTART_TEST_SLOW_SETTLE = "1";
       const before = logged().length;
       const child = spawn("python3", [
         TERMINAL, signal ? "signal" : "no-signal", PI, "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
@@ -94,6 +95,12 @@ function machine(t: TestContext) {
         exited: () => until("Pi exits", () => !alive()),
         requests: (count: number) => until(`request ${count}`, () => events("request").length >= count && events("request")),
         settled: (count: number) => until(`run ${count} settles`, () => events("settled").length >= count && events("settled")),
+        /** The run is over and the record says so, which can be a moment after extensions hear it. */
+        async idle() {
+          await pi.settled(1);
+          const record = join(scratch, "state", "pi", "restart", `${pi.session}.json`);
+          await until("the record says the run is over", () => JSON.parse(readFileSync(record, "utf8")).running === false);
+        },
         /** Asks for something and returns what the model received. */
         async ask(prompt: string) {
           const earlier = events("request").length;
@@ -185,7 +192,7 @@ for (const [name, { end, signal, graceful }] of Object.entries(endings)) {
     const { open } = machine(t);
     const first = await open({ signal });
     await first.ask("hello");
-    await first.settled(1);
+    await first.idle();
     end(first);
     await first.exited();
     await assertQuiet(await open({ session: first.session }));
@@ -196,7 +203,7 @@ for (const [name, { end, signal, graceful }] of Object.entries(endings)) {
     const first = await open({ signal });
     await first.ask("hang");
     first.type("\x1b");
-    await first.settled(1);
+    await first.idle();
     end(first);
     await first.exited();
     await assertQuiet(await open({ session: first.session }));
@@ -237,6 +244,18 @@ for (const [name, prompt] of [["answering", "hang"], ["running a command", "run 
   });
 }
 
+for (const end of ["SIGTERM", "SIGKILL"] as const) {
+  test(`${end} after the run finished, while another extension still handles that: nothing happens`, async (t) => {
+    const { open } = machine(t);
+    const first = await open({ slowSettle: true });
+    await first.ask("hello");
+    await first.idle();
+    first.kill(end);
+    await first.exited();
+    await assertQuiet(await open({ session: first.session }));
+  });
+}
+
 test("a run cut off again continues again", async (t) => {
   const { open } = machine(t);
   const first = await open();
@@ -264,7 +283,7 @@ test("a copy opened while the session's Pi still works doesn't take it for cut o
   assert.ok((await open({ session: first.session })).restart?.run);
 });
 
-test("a PID that something else has after a reboot doesn't pass for the session's Pi", async (t) => {
+test("a PID that something else has after the restart doesn't pass for the session's Pi", async (t) => {
   const { open, scratch, records } = machine(t);
   const first = await open();
   await first.ask("hang");
@@ -273,8 +292,8 @@ test("a PID that something else has after a reboot doesn't pass for the session'
   const [name] = records();
   const path = join(scratch, "state", "pi", "restart", name);
   const record = JSON.parse(readFileSync(path, "utf8"));
-  // This test's own PID, in a record from before the machine started.
-  writeFileSync(path, JSON.stringify({ ...record, pid: process.pid, at: 1 }));
+  // This test's own PID, in a record from before this test started.
+  writeFileSync(path, JSON.stringify({ ...record, pid: process.pid, at: performance.timeOrigin - 5000 }));
   const second = await open({ session: first.session });
   assert.equal(notices((await second.requests(1))[0].messages!).length, 1);
 });

@@ -45,6 +45,7 @@ export default function restart(pi: ExtensionAPI): void {
   // Whether Pi itself was started on this session, in the terminal it was cut off in.
   let reopened = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settling: ReturnType<typeof setInterval> | undefined;
   let stopListening = () => {};
 
   pi.registerMessageRenderer(MESSAGE_TYPE, (message, { expanded, outputPad }, theme) => {
@@ -69,6 +70,7 @@ export default function restart(pi: ExtensionAPI): void {
     const end = () => {
       if (ending) return;
       ending = true;
+      if (ctx.isIdle()) running = false;
       if (!untold) recordRestart(ctx.sessionManager, running);
     };
     const lost = (error: NodeJS.ErrnoException) => {
@@ -116,20 +118,35 @@ export default function restart(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    clearInterval(settling);
     if (!opened || running || ending) return;
     running = true;
     untold = undefined;
     recordRun(ctx.sessionManager);
   });
 
-  pi.on("agent_settled", (_event, ctx) => {
+  function settle(ctx: ExtensionContext): void {
+    if (!ctx.isIdle()) return;
+    clearInterval(settling);
     if (!running || ending) return;
     running = false;
     recordIdle(ctx.sessionManager);
+  }
+
+  // Extensions hear agent_settled one after another, and one before this can
+  // take seconds, as PR Watch does for a worker. The run is over before that,
+  // so this watches for it from the last sign of the run: a retry, compaction
+  // or continuation can still follow agent_end.
+  pi.on("agent_end", (_event, ctx) => {
+    clearInterval(settling);
+    if (running && !ending) settling = setInterval(() => settle(ctx), 20);
   });
+
+  pi.on("agent_settled", (_event, ctx) => settle(ctx));
 
   pi.on("session_shutdown", (event, ctx) => {
     clearTimeout(timer);
+    clearInterval(settling);
     stopListening();
     if (opened && !ending && !untold && event.reason !== "reload") removeRecord(ctx.sessionManager);
   });
