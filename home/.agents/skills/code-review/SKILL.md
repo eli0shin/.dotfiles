@@ -37,7 +37,7 @@ The ticket states the required outcome; its origin states the problem. When the 
 
 Repository verification runs out of band. Assume automated repository checks pass. Do not run tests, lint, formatting, builds, type checks, or other repository verification commands.
 
-Inspect test code when it helps explain a contract or changed path. Execute code only to test a specific hypothesis found during review. Use a focused reproduction for that hypothesis, not the repository's existing test suite. A reproduction supplies review evidence; it does not duplicate CI. Make it something small that runs by itself, such as a script that models the logic in question. Never compile the repository or its dependencies, for a reproduction or to see whether it builds.
+Inspect test code when it helps explain a contract or changed path. Execute code only to test a specific hypothesis found during review. Use a focused reproduction for that hypothesis, not the repository's existing test suite. A reproduction supplies review evidence; it does not duplicate CI.
 
 ## Direction
 
