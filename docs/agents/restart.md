@@ -49,7 +49,7 @@ Import from `restart/record.ts`:
 - When only Pi died, a command it was running can still be running.
 - For a codemode script, the message names the script, not the call it was making.
 - Only interactive, saved sessions are recorded.
-- A session has one record. When two Pis run it at the same time, only the run that started last is sure to continue.
+- A session has one record. When two Pis run it at the same time, only one run continues: the last to write the record, which in a shutdown is the last one cut off.
 - **herdr-core has to reopen the terminal** (`hc keep`), and it doesn't always bring Pi back itself. It opens a shell instead when Pi was killed outright, or before Pi's first reply. `hc-pi-resume.fish` then resumes the session from that shell, so don't remove it.
 
 What was checked with an isolated hc 0.1.23 on Linux, with a run going:
