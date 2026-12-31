@@ -28,6 +28,8 @@ A fork has its own session ID, so it has no record and gets no message.
 
 `${XDG_STATE_HOME:-~/.local/state}/pi/restart/<session id>.json` exists while a Pi has the session open, and after a restart ended that Pi. Quitting removes it. It holds the process, the terminal, whether a run is going and, after a signal or a lost terminal, the tool calls without a result. `session_shutdown` has the same reason for a signal and for quitting, so the extension listens for the signals and the terminal's errors itself.
 
+Two Pis can have one session open, such as an orchestrator and its standby copy. The one with a run going writes the record. One without leaves a record that another process wrote alone, so an idle copy that ends or quits doesn't erase a cut-off run.
+
 When Pi died without warning, the record still says that a run is going, but its process is gone. Something else can have its PID by then, after a reboot or a restart of the container Pi was in (devbox), so the PID only counts when its process is older than the record.
 
 ## For other extensions
@@ -47,6 +49,7 @@ Import from `restart/record.ts`:
 - When only Pi died, a command it was running can still be running.
 - For a codemode script, the message names the script, not the call it was making.
 - Only interactive, saved sessions are recorded.
+- A session has one record. When two Pis run it at the same time, only the run that started last is sure to continue.
 - **herdr-core has to reopen the terminal** (`hc keep`), and it doesn't always bring Pi back itself. It opens a shell instead when Pi was killed outright, or before Pi's first reply. `hc-pi-resume.fish` then resumes the session from that shell, so don't remove it.
 
 What was checked with an isolated hc 0.1.23 on Linux, with a run going:

@@ -84,8 +84,20 @@ function write(session: Session, state: Pick<SessionRecord, "running" | "ended">
   renameSync(temporary, path);
 }
 
-export function recordIdle(session: Session): void {
+// Whether another process wrote the record. It can be about a run that was cut
+// off, so a Pi without a run of its own, such as an idle copy, leaves it alone.
+function isAnothers(session: Session): boolean {
+  const record = readRecord(session);
+  return record !== undefined && record.process !== PROCESS;
+}
+
+// This Pi has the session now, and nothing is left to tell about the last one.
+export function recordOpened(session: Session): void {
   if (!heldElsewhere(session)) write(session, { running: false });
+}
+
+export function recordIdle(session: Session): void {
+  if (!isAnothers(session)) write(session, { running: false });
 }
 
 export function recordRun(session: Session): void {
@@ -93,11 +105,12 @@ export function recordRun(session: Session): void {
 }
 
 export function recordRestart(session: Session, running: boolean): void {
+  if (!running && isAnothers(session)) return;
   write(session, { running, ended: { unfinished: running ? unfinishedCalls(session.getBranch()) : [] } });
 }
 
 export function removeRecord(session: Session): void {
-  if (!heldElsewhere(session)) rmSync(recordPath(session), { force: true });
+  if (!isAnothers(session)) rmSync(recordPath(session), { force: true });
 }
 
 function unfinishedCalls(branch: readonly SessionEntry[]): UnfinishedCall[] {

@@ -320,6 +320,60 @@ test("a copy opened while the session's Pi still works doesn't take it for cut o
   assert.ok((await open({ session: first.session })).restart?.run);
 });
 
+// Two Pis can have one session, such as an orchestrator and its standby copy.
+const withCopy: Record<string, (working: Pi, copy: Pi) => Promise<void>> = {
+  "its idle copy gets SIGHUP, then it gets SIGKILL": async (working, copy) => {
+    copy.kill("SIGHUP");
+    await copy.exited();
+    working.kill("SIGKILL");
+    await working.exited();
+  },
+  "it gets SIGTERM, then the user quits its idle copy": async (working, copy) => {
+    working.kill("SIGTERM");
+    await working.exited();
+    await copy.quit();
+  },
+  "both get SIGTERM, the idle copy last": async (working, copy) => {
+    working.kill("SIGTERM");
+    await working.exited();
+    copy.kill("SIGTERM");
+    await copy.exited();
+  },
+  "it gets SIGKILL, then its idle copy gets SIGTERM": async (working, copy) => {
+    working.kill("SIGKILL");
+    await working.exited();
+    copy.kill("SIGTERM");
+    await copy.exited();
+  },
+};
+for (const [name, end] of Object.entries(withCopy)) {
+  test(`${name}: the run continues`, async (t) => {
+    const { open } = machine(t);
+    const working = await open();
+    await working.ask("hang");
+    await end(working, await open({ session: working.session, terminal: "t2" }));
+    const again = await open({ session: working.session });
+    assert.equal(notices((await again.requests(1))[0].messages!).length, 1);
+  });
+}
+
+test("a copy whose own run ends after the session's Pi was killed leaves that run to continue", async (t) => {
+  const { open } = machine(t);
+  const working = await open();
+  await working.ask("hello");
+  await working.idle();
+  const copy = await open({ session: working.session, terminal: "t2" });
+  await copy.ask("hang");
+  await working.ask("hang");
+  working.kill("SIGKILL");
+  await working.exited();
+  copy.type("\x1b");
+  await copy.settled(1);
+  await copy.quit();
+  const again = await open({ session: working.session });
+  assert.equal(notices((await again.requests(1))[0].messages!).length, 1);
+});
+
 test("a PID that something else has after the restart doesn't pass for the session's Pi", async (t) => {
   const { open, scratch, records } = machine(t);
   const first = await open();
