@@ -31,7 +31,7 @@ What an idle agent was waiting for when the restart came:
 | Waiting for | After the restart |
 |---|---|
 | A code review | It ended. The `<restart-notice>` names it, and starts a turn in the same terminal. |
-| A background terminal (`hc run --bg`) | herdr-core tells the agent itself, idle or not: `<hc>t2 build exited (stopped_by_restart)…</hc>`. |
+| A background terminal (`hc run --bg`) | herdr-core tells the agent itself, idle or not: `<hc>t2 build exited (stopped_by_restart)…</hc>`. It says nothing if the agent has looked the terminal up first, as with `hc get`. |
 | Its usage limit to reset | `usage-limit-resume` still resumes the session when it is due, or at once when that time has passed. It does so in whichever terminal the session is open. |
 | PRs, Slack, answers to `ask_user`, Chief mail | Watching goes on. These keep their state on disk. |
 
@@ -84,4 +84,4 @@ What was checked with an isolated hc 0.1.23 on Linux, with a run going:
 | the terminal's holder, or the core and the holder | Pi, which continued |
 | the core, the holder and Pi together, with SIGKILL | usually a shell; with `hc-pi-resume.fish`, Pi, which continued |
 
-A real reboot or power cut was not tried. The tests pass on Linux and macOS with Pi 1.12.0. On macOS, herdr-core was checked only by `test/restart-hc.test.ts`: the core, its holder and the programs in it got SIGTERM while the agent was idle.
+A real reboot of omarchy was tried on 2026-12-30, with hc 0.1.23 and Pi 1.12.0. Runs cut off in the middle of a command and of an answer continued by themselves, an idle agent was told its background terminal had ended, and finished and stopped sessions stayed quiet. A power cut was not tried, nor a real restart of a Mac. The tests pass on Linux and macOS with Pi 1.12.0. On macOS, herdr-core was checked only by `test/restart-hc.test.ts`: the core, its holder and the programs in it got SIGTERM while the agent was idle.
