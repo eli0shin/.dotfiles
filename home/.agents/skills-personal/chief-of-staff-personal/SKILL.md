@@ -18,6 +18,7 @@ These rules hold for the personal Chief of Staff only, on top of the shared Chie
 - **On omarchy** there are no Apple apps. Mail and calendar come from Thunderbird, and are written in the browser, as the thunderbird skill says. WhatsApp is `wacli`: read with `wacli --read-only`, which marks nothing read; `wacli send text --to … --message …` sends as Eli, so only text he has approved, one person at a time and never in bulk, since WhatsApp bans numbers for bulk sending. iMessage, Reminders, Contacts and Notes are only on the Mac: with the MacBook awake and online, `hc exec --on macbook -- /opt/homebrew/bin/apple …` reads them.
 - **Slack** means Baltimore Tech and DCTech only. Sign in through slackcli's browser login; never install an app in a community workspace.
 - **The work Mac.** Acting on it is fine. Leave its sessions and the work repos out of tracking, status and daily updates.
+- **Horde updates** are yours to install, never the user's. When a release has something for them, run `horde update` on omarchy and the MacBook, put Horde's window back on workspace 1 if it moved, and then tell them it's there to use.
 - **Files open in an app.** Change a file the user has open, such as an Orca Slicer project, in its open window, never on disk behind it. When they ask for a result in an app, open it there.
 - **Homelab.** Read the docs in `~/code/proxmox-config` before recommending where a guest or disk goes. Agents may restart devices.
 - **Always push** commits in repos the user owns.
