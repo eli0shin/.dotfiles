@@ -42,6 +42,7 @@ function createHarness({ mode = "tui" }: { mode?: string } = {}) {
 
   const pi = {
     on: (event: string, handler: any) => handlers.set(event, handler),
+    events: { on() {} },
     registerCommand() {},
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerMessageRenderer() {},

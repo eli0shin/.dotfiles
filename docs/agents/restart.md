@@ -2,7 +2,7 @@
 
 After a reboot or a lost terminal, an agent that was working carries on by itself once its terminal reopens (map 044, D1 to D3). The `restart` extension keeps a record of how each session ended, and after a restart sends the agent one message.
 
-Code: `home/.pi/agent/extensions/restart/` (`record.ts` is the record and what other extensions use, `index.ts` the extension). Tests: `node --test test/restart.test.ts` in `home/.pi/agent/extensions`, with real Pi processes, a fake model and scratch folders. `RESTART_TEST_PI=<path to pi>` runs them against another Pi, such as the installed one.
+Code: `home/.pi/agent/extensions/restart/` (`record.ts` is the record and what other extensions use, `index.ts` the extension). Tests: `node --test test/restart.test.ts` in `home/.pi/agent/extensions`, with real Pi processes, a fake model and scratch folders. `RESTART_TEST_PI=<path to pi>` runs them against another Pi, such as the installed one. `test/restart-hc.test.ts` does it with a herdr-core of its own.
 
 ## What counts as a restart
 
@@ -24,6 +24,19 @@ The message is a `<restart-notice>`. It says when Pi was cut off, that a run did
 
 A fork has its own session ID, so it has no record and gets no message.
 
+## Background work
+
+What an idle agent was waiting for when the restart came:
+
+| Waiting for | After the restart |
+|---|---|
+| A code review | It ended. The `<restart-notice>` names it, and starts a turn in the same terminal. |
+| A background terminal (`hc run --bg`) | herdr-core tells the agent itself, idle or not: `<hc>t2 build exited (stopped_by_restart)…</hc>`. |
+| Its usage limit to reset | `usage-limit-resume` still resumes the session when it is due, or at once when that time has passed. It does so in whichever terminal the session is open. |
+| PRs, Slack, answers to `ask_user`, Chief mail | Watching goes on. These keep their state on disk. |
+
+An agent that was cut off mid-run hears about its code reviews in the same message as the rest. herdr-core's note comes separately, right after it. Quitting Pi drops its code reviews and cancels the usage-limit resume.
+
 ## The record
 
 `${XDG_STATE_HOME:-~/.local/state}/pi/restart/<session id>.json` exists while a Pi has the session open, and after a restart ended that Pi. Quitting removes it. It holds the process, the terminal, whether a run is going and, after a signal or a lost terminal, the tool calls without a result. `session_shutdown` has the same reason for a signal and for quitting, so the extension listens for the signals and the terminal's errors itself.
@@ -37,7 +50,8 @@ When Pi died without warning, the record still says that a run is going, but its
 Import from `restart/record.ts`:
 
 - **`restartOf(ctx.sessionManager)`**: the restart that ended this session, or `undefined`. During a shutdown it answers for that shutdown, already when `agent_settled` arrives. At the next start it answers for the last one until the next run starts. `run` is set when it cut a run off, `terminal` is where the session was. An idle session's restart has no `run`.
-- **`addRestartLines(pi, (restart) => string[])`**: adds lines to the message, such as background work that ended. Register while the extension loads. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
+- **`restartIsEnding(ctx.sessionManager)`**: whether a restart is ending this Pi now, for what should survive it but not quitting.
+- **`addRestartLines(pi, (restart, session) => string[])`**: adds lines to the message, such as background work that ended. Register while the extension loads. One line is enough for an idle session to get the message and, in the same terminal, start a turn.
 
 ## Limits
 
@@ -49,6 +63,9 @@ Import from `restart/record.ts`:
 - When only Pi died, a command it was running can still be running.
 - For a codemode script, the message names the script, not the call it was making.
 - Only interactive, saved sessions are recorded.
+- A usage-limit resume that is more than a day overdue when Pi starts is dropped, as it is after a long sleep.
+- A program started with `hc run --keep` comes back as a shell, and its parent isn't told that the program ended.
+- After `hc server stop`, which isn't a restart, herdr-core 0.1.23 tells the parent about its ended terminals only once the core has started twice.
 - A session has one record. When two Pis run it at the same time, at most one run continues: the last to write the record, which in a shutdown is the last one cut off. If that Pi finishes its run and the other then dies without warning, neither does, because the record says idle.
 - **herdr-core has to reopen the terminal** (`hc keep`), and it doesn't always bring Pi back itself. It opens a shell instead when Pi was killed outright, or before Pi's first reply. `hc-pi-resume.fish` then resumes the session from that shell, so don't remove it.
 
@@ -59,4 +76,4 @@ What was checked with an isolated hc 0.1.23 on Linux, with a run going:
 | the terminal's holder, or the core and the holder | Pi, which continued |
 | the core, the holder and Pi together, with SIGKILL | usually a shell; with `hc-pi-resume.fish`, Pi, which continued |
 
-A real reboot or power cut was not tried. The tests, which don't use herdr-core, pass on Linux and macOS with Pi 1.12.0.
+A real reboot or power cut was not tried. The tests pass on Linux and macOS with Pi 1.12.0. On macOS, herdr-core was checked only by `test/restart-hc.test.ts`: the core, its holder and the programs in it got SIGTERM while the agent was idle.

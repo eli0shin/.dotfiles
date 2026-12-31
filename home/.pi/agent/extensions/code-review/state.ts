@@ -29,7 +29,8 @@ function isActiveReview(value: unknown): value is ActiveReview {
 /**
  * The background reviews recorded as active on this branch: started and not yet
  * delivered to the transcript. A review that stopped without delivering is
- * cleared when its session next starts.
+ * cleared when its session next starts or, when a restart ended it, when the
+ * run that tells the agent starts.
  */
 export function activeCodeReviews(branch: readonly SessionEntry[]): ActiveReview[] {
   for (let i = branch.length - 1; i >= 0; i--) {

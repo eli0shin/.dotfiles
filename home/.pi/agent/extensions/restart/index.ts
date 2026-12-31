@@ -2,7 +2,7 @@
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import {
-  forgetRestart, openSession, recordIdle, recordRestart, recordRun, removeRecord, restartLines, type Restart, type UnfinishedCall,
+  forgetRestart, markEnding, openSession, recordIdle, recordRestart, recordRun, removeRecord, restartLines, type Restart, type UnfinishedCall,
 } from "./record.ts";
 
 const MESSAGE_TYPE = "restart-notice";
@@ -59,8 +59,8 @@ export default function restart(pi: ExtensionAPI): void {
     return box;
   });
 
-  function message(restart: Restart, startsTurn: boolean) {
-    return { customType: MESSAGE_TYPE, content: notice(restart, restartLines(pi, restart), startsTurn), display: true };
+  function message(ctx: ExtensionContext, restart: Restart, startsTurn: boolean) {
+    return { customType: MESSAGE_TYPE, content: notice(restart, restartLines(pi, restart, ctx.sessionManager), startsTurn), display: true };
   }
 
   // session_shutdown has the same reason for a signal and for quitting, so
@@ -72,6 +72,7 @@ export default function restart(pi: ExtensionAPI): void {
       ending = true;
       if (ctx.isIdle()) running = false;
       if (!untold) recordRestart(ctx.sessionManager, running);
+      markEnding(ctx.sessionManager);
     };
     const lost = (error: NodeJS.ErrnoException) => {
       if (LOST_TERMINAL.has(error.code ?? "")) end();
@@ -97,7 +98,7 @@ export default function restart(pi: ExtensionAPI): void {
 
   // An idle session hears about the restart only when an extension has lines about it.
   function forgetIfNothingToTell(ctx: ExtensionContext): void {
-    if (!untold || untold.run || restartLines(pi, untold).length > 0) return;
+    if (!untold || untold.run || restartLines(pi, untold, ctx.sessionManager).length > 0) return;
     untold = undefined;
     forgetRestart(ctx.sessionManager);
   }
@@ -115,7 +116,7 @@ export default function restart(pi: ExtensionAPI): void {
     // Pi draws the saved conversation right after this event. The turn comes after that.
     timer = setTimeout(() => {
       // A run that something else started carries the message instead.
-      if (untold && ctx.isIdle()) pi.sendMessage(message(untold, true), { triggerTurn: true });
+      if (untold && ctx.isIdle()) pi.sendMessage(message(ctx, untold, true), { triggerTurn: true });
     }, 0);
   });
 
@@ -123,7 +124,7 @@ export default function restart(pi: ExtensionAPI): void {
     open(ctx);
     forgetIfNothingToTell(ctx);
     if (!untold || (event.messageType === "custom" && event.message.customType === MESSAGE_TYPE)) return;
-    return { message: message(untold, false) };
+    return { message: message(ctx, untold, false) };
   });
 
   pi.on("agent_start", (_event, ctx) => {

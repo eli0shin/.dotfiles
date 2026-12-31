@@ -136,6 +136,28 @@ export function restartOf(session: Session): Restart | undefined {
   return record && !isLive(record) ? restartFrom(record, session) : undefined;
 }
 
+// The sessions a shutdown signal or a lost terminal is ending in this Pi. On
+// globalThis, because Pi loads this file again for each extension.
+const ENDING = Symbol.for("dotfiles.restart.ending");
+
+function ending(): Set<string> {
+  const globals = globalThis as typeof globalThis & { [ENDING]?: Set<string> };
+  return (globals[ENDING] ??= new Set());
+}
+
+export function markEnding(session: Session): void {
+  ending().add(session.getSessionId());
+}
+
+/**
+ * Whether a restart is ending this Pi now, for what should survive it but not
+ * quitting. Unlike restartOf, it is false when the user quits while the agent
+ * hasn't heard about an earlier restart yet.
+ */
+export function restartIsEnding(session: Session): boolean {
+  return ending().has(session.getSessionId());
+}
+
 function restartFrom({ at, terminal, running, ended }: SessionRecord, session: Session): Restart {
   if (ended) return { at, exact: true, terminal, run: running ? ended : undefined };
   const branch = session.getBranch();
@@ -166,24 +188,25 @@ export function forgetRestart(session: Session): void {
 }
 
 const LINES_EVENT = "dotfiles.restart.lines";
-type LinesRequest = { restart: Restart; lines: string[] };
+type LinesRequest = { restart: Restart; session: Session; lines: string[] };
 
 /**
  * Adds lines to the message an agent gets after a restart, such as the
- * background work it ended. Register while the extension loads: a run
- * can start before its session_start. A line is enough for an idle session to get the message and
- * start a turn. It can be asked more than once for one message, so it must
- * return at once and change nothing.
+ * background work it ended. Register while the extension loads: a run can
+ * start before its session_start, which is why it is given the session. A line
+ * is enough for an idle session to get the message and start a turn. It can be
+ * asked more than once for one message, so it must return at once and change
+ * nothing.
  */
-export function addRestartLines(pi: ExtensionAPI, lines: (restart: Restart) => string[]): void {
+export function addRestartLines(pi: ExtensionAPI, lines: (restart: Restart, session: Session) => string[]): void {
   pi.events.on(LINES_EVENT, (request) => {
-    const { restart, lines: all } = request as LinesRequest;
-    all.push(...lines(restart));
+    const { restart, session, lines: all } = request as LinesRequest;
+    all.push(...lines(restart, session));
   });
 }
 
-export function restartLines(pi: ExtensionAPI, restart: Restart): string[] {
+export function restartLines(pi: ExtensionAPI, restart: Restart, session: Session): string[] {
   const lines: string[] = [];
-  pi.events.emit(LINES_EVENT, { restart, lines } satisfies LinesRequest);
+  pi.events.emit(LINES_EVENT, { restart, session, lines } satisfies LinesRequest);
   return lines;
 }

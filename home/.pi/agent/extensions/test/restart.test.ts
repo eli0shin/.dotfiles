@@ -9,7 +9,7 @@ import type { Restart } from "../restart/record.ts";
 
 // RESTART_TEST_PI runs these against another Pi, such as the installed one.
 const PI = process.env.RESTART_TEST_PI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi");
-const EXTENSIONS = ["fixtures/restart-pi.ts", "../restart/index.ts"].flatMap((path) => ["-e", resolve(import.meta.dirname, path)]);
+const EXTENSIONS = ["fixtures/restart-pi.ts", "fixtures/restart-waits.ts", "../restart/index.ts"].flatMap((path) => ["-e", resolve(import.meta.dirname, path)]);
 const TERMINAL = resolve(import.meta.dirname, "fixtures/terminal.py");
 
 type Logged = {
@@ -50,8 +50,8 @@ function machine(t: TestContext) {
       return existsSync(directory) ? readdirSync(directory) : [];
     },
     /** Starts Pi in a terminal, on a new session or a saved one. */
-    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, slowPs, args = [] }:
-      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; slowPs?: boolean; args?: string[] } = {}) {
+    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, slowPs, later, model = "fake/fake", args = [] }:
+      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; slowPs?: boolean; later?: number; model?: string; args?: string[] } = {}) {
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HC|PI)_/.test(name)));
       Object.assign(env, {
         PI_CODING_AGENT_DIR: join(scratch, "agent"), PI_OFFLINE: "1", XDG_STATE_HOME: join(scratch, "state"),
@@ -59,6 +59,7 @@ function machine(t: TestContext) {
       });
       if (lines) env.RESTART_TEST_LINES = lines;
       if (starts) env.RESTART_TEST_STARTS = starts;
+      if (later) env.RESTART_TEST_LATER = String(later);
       if (slowSettle) env.RESTART_TEST_SLOW_SETTLE = "1";
       if (slowPs) {
         // Answers at once and takes a second to exit.
@@ -70,7 +71,7 @@ function machine(t: TestContext) {
       const before = logged().length;
       const child = spawn("python3", [
         TERMINAL, signal ? "signal" : "no-signal", PI, "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
-        "--no-approve", "--session-dir", join(scratch, "sessions"), "--model", "fake/fake", ...EXTENSIONS,
+        "--no-approve", "--session-dir", join(scratch, "sessions"), "--model", model, ...EXTENSIONS,
         ...(session ? ["--session", session] : []), ...args,
       ], { env, cwd: scratch, stdio: ["pipe", "pipe", "inherit"] });
       let output = "";
@@ -501,3 +502,132 @@ for (const end of ["SIGTERM", "SIGKILL"] as const) {
     assert.equal((await second.requests(1))[0].messages![0].text, "hang");
   });
 }
+
+const REVIEW_ENDED = /\n\nThese background code reviews you started ended with it, before their findings reached you\. Start a new review with run_code_review if one is still needed:\n- Review session ID: review-1 · Reviewer model: fake\/reviewer · Task context: PR 12\n/;
+
+/** The run that started the review is over, and the agent waits for its findings. */
+async function waitForReview(pi: Pi) {
+  await pi.ask("review PR 12");
+  await pi.requests(2);
+  await pi.idle();
+}
+
+for (const [name, { end, signal }] of Object.entries(endings)) {
+  test(`${name} while the agent waits for a code review: it hears once that the review ended`, async (t) => {
+    const { open } = machine(t);
+    const first = await open({ signal });
+    await waitForReview(first);
+    end(first);
+    await first.exited();
+
+    const second = await open({ session: first.session });
+    const [{ messages }] = await second.requests(1);
+    const [notice] = notices([messages!.at(-1)!]);
+    assert.match(notice, REVIEW_ENDED);
+    assert.doesNotMatch(notice, /did not finish|Continue\./);
+    await second.idle();
+    second.kill("SIGTERM");
+    await second.exited();
+
+    const third = await open({ session: first.session });
+    assert.equal(notices(await third.ask("anything new?")).length, 1);
+    assert.equal(third.events("request").length, 1);
+  });
+
+  test(`${name} while the agent waits for its usage limit to reset: it still resumes then, once`, async (t) => {
+    const { open } = machine(t);
+    const model = "claude-bridge/fake";
+    const first = await open({ signal, model });
+    await first.ask("limit");
+    await first.idle();
+    end(first);
+    await first.exited();
+
+    // Not due yet, and it survives another restart.
+    const second = await open({ session: first.session, signal, model });
+    await sleep(500);
+    end(second);
+    await second.exited();
+    assert.deepEqual(second.events("request"), []);
+
+    const third = await open({ session: first.session, model, later: 5 * 60_000 });
+    const [{ messages }] = await third.requests(1);
+    assert.equal(messages!.at(-1)!.text, "Continue.");
+    assert.deepEqual(notices(messages!), []);
+    await third.idle();
+    third.kill("SIGTERM");
+    await third.exited();
+    await assertQuiet(await open({ session: first.session, model, later: 10 * 60_000 }));
+  });
+}
+
+test("a run cut off while a code review was running: one message says both", async (t) => {
+  const { open } = machine(t);
+  const first = await open();
+  await waitForReview(first);
+  await first.ask("hang");
+  first.kill("SIGTERM");
+  await first.exited();
+  const second = await open({ session: first.session });
+  const [{ messages }] = await second.requests(1);
+  const found = notices(messages!);
+  assert.equal(found.length, 1);
+  assert.match(found[0], /did not finish\./);
+  assert.match(found[0], REVIEW_ENDED);
+  assert.match(found[0], /\n\nContinue\.\n/);
+});
+
+test("a code review that ended, then opened in another terminal: the next turn says so", async (t) => {
+  const { open } = machine(t);
+  const first = await open();
+  await waitForReview(first);
+  first.kill("SIGTERM");
+  await first.exited();
+  // Looking and leaving doesn't use the message up.
+  const look = await open({ session: first.session, terminal: "t2" });
+  await sleep(500);
+  await look.quit();
+  assert.deepEqual(look.events("request"), []);
+  const second = await open({ session: first.session, terminal: "t2" });
+  assert.match(notices(await second.ask("what happened?"))[0], REVIEW_ENDED);
+  assert.equal(second.events("request").length, 1);
+});
+
+test("a run that another extension starts while Pi starts up says which code review ended", async (t) => {
+  const { open } = machine(t);
+  const first = await open();
+  await waitForReview(first);
+  first.kill("SIGKILL");
+  await first.exited();
+  const second = await open({ session: first.session, starts: "mail" });
+  const [{ messages }] = await second.requests(1);
+  assert.equal(messages!.at(-2)!.text, "mail");
+  assert.match(notices([messages!.at(-1)!])[0], REVIEW_ENDED);
+});
+
+test("quitting while the agent waits: the code review is dropped and the usage limit doesn't resume", async (t) => {
+  const { open } = machine(t);
+  const model = "claude-bridge/fake";
+  const first = await open({ model });
+  await waitForReview(first);
+  await first.ask("limit");
+  await first.settled(2);
+  await first.quit();
+  await assertQuiet(await open({ session: first.session, model, later: 5 * 60_000 }));
+});
+
+test("quitting before the agent heard about a restart cancels the usage-limit resume too", async (t) => {
+  const { open } = machine(t);
+  const model = "claude-bridge/fake";
+  const first = await open({ model });
+  await waitForReview(first);
+  await first.ask("limit");
+  await first.settled(2);
+  first.kill("SIGTERM");
+  await first.exited();
+  const look = await open({ session: first.session, terminal: "t2", model });
+  await look.quit();
+  const second = await open({ session: first.session, terminal: "t2", model, later: 5 * 60_000 });
+  await sleep(500);
+  assert.deepEqual(second.events("request"), []);
+});
