@@ -96,6 +96,17 @@ export function buildFailureMessage(error: string, sessionId: string, model?: st
   ].join("\n");
 }
 
+/** Lines for the message an agent gets after a restart: the background reviews it ended. */
+export function buildEndedByRestartLines(
+  reviews: readonly { reviewSessionId: string; model?: string; taskContext?: string }[],
+): string[] {
+  if (reviews.length === 0) return [];
+  return [
+    "These background code reviews you started ended with it, before their findings reached you. Start a new review with run_code_review if one is still needed:",
+    ...reviews.map(({ reviewSessionId, model, taskContext }) => `- ${reviewIdentity(reviewSessionId, model, taskContext).join(" · ")}`),
+  ];
+}
+
 /** Wrap the findings as an advisory user message for the main agent. */
 export function buildAdvisoryMessage(findings: string, sessionId?: string, model?: string): string {
   return [

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { restartIsEnding } from "../restart/record.ts";
 import {
   CONTINUATION_TYPE, MAX_OVERDUE_MS, STATE_TYPE, lastConversationEntry, pendingQuotaWait,
   planQuotaWait, quotaFailure, type QuotaWait,
@@ -38,6 +39,13 @@ export default function usageLimitResume(pi: ExtensionAPI): void {
     timer = undefined;
   }
 
+  // Not a reason for a Pi whose terminal is gone to stay: it would resume here
+  // as well as where the session is reopened.
+  function setTimer(wake: () => void, delay: number): void {
+    timer = setTimeout(wake, delay);
+    timer.unref();
+  }
+
   function disarm(ctx: ExtensionContext, persist: boolean): void {
     if (!armed && (!persist || !pendingQuotaWait(ctx))) return;
     if (persist) pi.appendEntry(STATE_TYPE, null);
@@ -60,7 +68,7 @@ export default function usageLimitResume(pi: ExtensionAPI): void {
       }
       // Recompute against the wall clock after wake/sleep or a clock adjustment.
       if (now < wait.dueAt || !ctx.isIdle() || waitingForUser) {
-        timer = setTimeout(wake, Math.max(RETRY_BUSY_MS, wait.dueAt - now));
+        setTimer(wake, Math.max(RETRY_BUSY_MS, wait.dueAt - now));
         return;
       }
       // Consume the reservation before dispatch. On ambiguous crash/dispatch failure,
@@ -74,7 +82,7 @@ export default function usageLimitResume(pi: ExtensionAPI): void {
         ctx.ui.notify(`Usage-limit resume did not start: ${error instanceof Error ? error.message : error}`, "warning");
       }
     };
-    timer = setTimeout(wake, Math.max(0, wait.dueAt - Date.now()));
+    setTimer(wake, Math.max(0, wait.dueAt - Date.now()));
   }
 
   pi.registerMessageRenderer(CONTINUATION_TYPE, (_message, _options, theme) =>
@@ -99,7 +107,9 @@ export default function usageLimitResume(pi: ExtensionAPI): void {
     if (wait && enabled(ctx) && Date.now() - wait.dueAt <= MAX_OVERDUE_MS) schedule(ctx, wait);
     else if (wait) disarm(ctx, true);
   });
-  pi.on("session_shutdown", (event, ctx) => disarm(ctx, event.reason !== "reload"));
+  // A restart leaves the wait in the session, and the next session_start
+  // schedules it again. Quitting cancels it.
+  pi.on("session_shutdown", (event, ctx) => disarm(ctx, event.reason !== "reload" && !restartIsEnding(ctx.sessionManager)));
   pi.on("session_before_tree", (_event, ctx) => disarm(ctx, true));
   pi.on("model_select", (_event, ctx) => disarm(ctx, true));
   pi.on("ui_prompt_start", () => { waitingForUser = true; });

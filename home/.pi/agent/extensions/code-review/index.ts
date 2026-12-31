@@ -11,6 +11,9 @@
  *     tool waits and returns the findings.
  *   - `continue_code_review` tool: reuses that review session for a re-review.
  *
+ * A review that a restart ended is named in the message the agent gets after it
+ * (docs/agents/restart.md).
+ *
  * While background reviews run, the session's `code-review-state` entry lists
  * them (PR Watch reads it) and the footer shows "reviewing" from 39 rows up.
  *
@@ -34,11 +37,13 @@ import { Type } from "typebox";
 import {
   buildAdvisoryMessage,
   buildContinuedReviewPrompt,
+  buildEndedByRestartLines,
   buildFailureMessage,
   buildResultMessage,
   buildReviewPrompt,
   buildStartedMessage,
 } from "./code-review-message.ts";
+import { addRestartLines, restartOf } from "../restart/record.ts";
 import { isReviewFailure, reviewSessionModel, runReview, startReview } from "./code-review-runner.ts";
 import { presentReview } from "./code-review-ui.ts";
 import { findRunningJob, jobsFor, type ReviewJob, reviewJobs, trackReviewJob } from "./review-jobs.ts";
@@ -226,6 +231,23 @@ export function registerCodeReview(
     currentCtx.ui.setStatus(STATUS_KEY, running ? currentCtx.ui.theme.fg("warning", "reviewing") : undefined);
   }
 
+  /** Reviews the session was waiting for that ended with an earlier Pi. */
+  function endedReviews(session: ExtensionContext["sessionManager"]): ActiveReview[] {
+    const branch = session.getBranch();
+    const running = new Set(jobsFor(session.getSessionId()).map((job) => job.runId));
+    return activeCodeReviews(branch).filter(({ runId }) => !running.has(runId) && !hasDeliveredResult(branch, runId));
+  }
+
+  // The message about a restart names the reviews it ended (docs/agents/restart.md).
+  addRestartLines(pi, (_restart, session) => buildEndedByRestartLines(endedReviews(session)));
+
+  // The run that starts carries that message, so they are no longer active.
+  pi.on("agent_start", async (_event, ctx) => {
+    const ended = new Set(endedReviews(ctx.sessionManager).map((review) => review.runId));
+    if (ended.size === 0) return;
+    saveState(activeCodeReviews(ctx.sessionManager.getBranch()).filter((review) => !ended.has(review.runId)));
+  });
+
   /** The result reached the transcript, so the review is no longer active. */
   function settle(runId: string): void {
     reviewJobs().jobs.delete(runId);
@@ -274,8 +296,9 @@ export function registerCodeReview(
 
   /**
    * Make this branch record exactly the reviews still active in this process.
-   * That drops reviews that stopped without delivering, such as after Pi quit
-   * or crashed, and restores running reviews a /tree target branch predates.
+   * That drops reviews that stopped without delivering, such as after Pi quit,
+   * and restores running reviews a /tree target branch predates. Reviews that a
+   * restart ended stay until the agent has heard about them.
    * Then send finished results that have not reached the transcript and that
    * `retry` selects.
    */
@@ -283,7 +306,10 @@ export function registerCodeReview(
     if (!currentCtx || !currentSessionId) return;
     const branch = currentCtx.sessionManager.getBranch();
     const jobs = jobsFor(currentSessionId);
-    const desired = jobs.filter((job) => !hasDeliveredResult(branch, job.runId)).map(toActiveReview);
+    const desired = [
+      ...(restartOf(currentCtx.sessionManager) ? endedReviews(currentCtx.sessionManager) : []),
+      ...jobs.filter((job) => !hasDeliveredResult(branch, job.runId)).map(toActiveReview),
+    ];
     const recorded = activeCodeReviews(branch).map((review) => review.runId).sort().join("\n");
     if (desired.map((review) => review.runId).sort().join("\n") !== recorded) saveState(desired);
 

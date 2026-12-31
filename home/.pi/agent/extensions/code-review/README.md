@@ -94,9 +94,12 @@ Pi's message queue, so a result queued behind a running turn can be dropped; it
 is resent when that run settles, and after Escape it is added to the transcript
 without starting a turn. Quitting Pi aborts running reviews. On session start
 and tree navigation, the branch's state is reset to the reviews still running in
-this process: a review that stopped without delivering (after a quit or crash)
+this process: a review that stopped without delivering (after a quit)
 is cleared so it cannot suppress settlements, and a running review that a `/tree`
-target predates is restored.
+target predates is restored. A review that a restart, a lost terminal or a crash
+ended stays listed until the agent hears about it: the message it gets after the
+restart names the review, and starts a turn when the agent is idle
+(`docs/agents/restart.md`).
 There is no cancel command, and the turn's Escape does not stop a background
 review. `continue_code_review` rejects a review session that is still running.
 
