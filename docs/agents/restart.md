@@ -65,7 +65,7 @@ Import from `restart/record.ts`:
 - **A message queued while the agent worked is lost** (checked on Pi 1.12.0, SIGTERM and SIGKILL). Pi keeps the queue in memory only.
 - **A new session the user starts is safe from its first prompt on.** Pi writes the session file with that prompt, not with the first answer (checked on 1.12.0).
 - **A new session that harness input starts isn't**, such as an errand, whose first input is Chief mail. Pi writes its file with the first assistant message, so a SIGKILL or power loss before that leaves nothing to reopen. A signal or a lost terminal does save it.
-- **A terminal closed for good during a run looks the same as a restart.** Neither the orchestrator nor the Chief is told that the run stopped, and nothing continues it until the session is opened again.
+- **A terminal closed for good during a run or a usage-limit pause looks the same as a restart.** Neither the orchestrator nor the Chief is told that the session stopped, and a pause stays reported as a pause. Nothing continues it until the session is opened again.
 - A half-written answer is lost, and the agent writes it again.
 - Without warning, the time in the message is the last thing the session is known to have done.
 - When only Pi died, a command it was running can still be running.
