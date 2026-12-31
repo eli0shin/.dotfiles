@@ -53,6 +53,7 @@ export default function restartPi(pi: ExtensionAPI): void {
     pi.sendMessage({ customType: "mail", content: start, display: true }, { triggerTurn: true });
     await running;
   });
+  pi.on("resources_discover", () => log("opened"));
   pi.on("agent_settled", async (_event, ctx) => {
     log("settled", { restart: restartOf(ctx.sessionManager) });
     if (process.env.RESTART_TEST_SLOW_SETTLE) await new Promise((resolve) => setTimeout(resolve, 60_000));

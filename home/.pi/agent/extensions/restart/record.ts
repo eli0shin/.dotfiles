@@ -69,12 +69,6 @@ function isLive(record: SessionRecord): boolean {
   return startedAt(record.pid) < record.at + 1000;
 }
 
-// Whether another live Pi, such as the one this copy was resumed from, has the session's record.
-function heldElsewhere(session: Session): boolean {
-  const record = readRecord(session);
-  return record !== undefined && record.pid !== process.pid && isLive(record);
-}
-
 function write(session: Session, state: Pick<SessionRecord, "running" | "ended">): void {
   const path = recordPath(session);
   const record: SessionRecord = { process: PROCESS, pid: process.pid, at: Date.now(), terminal: process.env.HC_TERMINAL_ID, ...state };
@@ -89,11 +83,6 @@ function write(session: Session, state: Pick<SessionRecord, "running" | "ended">
 function isAnothers(session: Session): boolean {
   const record = readRecord(session);
   return record !== undefined && record.process !== PROCESS;
-}
-
-// This Pi has the session now, and nothing is left to tell about the last one.
-export function recordOpened(session: Session): void {
-  if (!heldElsewhere(session)) write(session, { running: false });
 }
 
 export function recordIdle(session: Session): void {
@@ -144,16 +133,36 @@ function lastMessageAt(branch: readonly SessionEntry[]): number {
  */
 export function restartOf(session: Session): Restart | undefined {
   const record = readRecord(session);
-  if (!record || isLive(record)) return undefined;
-  const { terminal, running, ended } = record;
-  if (ended) return { at: record.at, exact: true, terminal, run: running ? ended : undefined };
+  return record && !isLive(record) ? restartFrom(record, session) : undefined;
+}
+
+function restartFrom({ at, terminal, running, ended }: SessionRecord, session: Session): Restart {
+  if (ended) return { at, exact: true, terminal, run: running ? ended : undefined };
   const branch = session.getBranch();
   return {
-    at: Math.max(record.at, lastMessageAt(branch)),
+    at: Math.max(at, lastMessageAt(branch)),
     exact: false,
     terminal,
     run: running ? { unfinished: unfinishedCalls(branch) } : undefined,
   };
+}
+
+/**
+ * Records that this Pi has the session open, unless another live Pi has it or
+ * a restart ended it, which this returns. The record is read once: the other
+ * Pi can end at any moment, and a second look could take its cut-off run for
+ * a session that is free.
+ */
+export function openSession(session: Session): Restart | undefined {
+  const record = readRecord(session);
+  if (record && !isLive(record)) return restartFrom(record, session);
+  if (!record || record.process === PROCESS) write(session, { running: false });
+  return undefined;
+}
+
+// Nobody has anything to tell the agent about the restart that ended this idle session.
+export function forgetRestart(session: Session): void {
+  if (!readRecord(session)?.running) write(session, { running: false });
 }
 
 const LINES_EVENT = "dotfiles.restart.lines";

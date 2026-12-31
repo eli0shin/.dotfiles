@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -13,7 +13,7 @@ const EXTENSIONS = ["fixtures/restart-pi.ts", "../restart/index.ts"].flatMap((pa
 const TERMINAL = resolve(import.meta.dirname, "fixtures/terminal.py");
 
 type Logged = {
-  event: "start" | "request" | "settled" | "shutdown";
+  event: "start" | "opened" | "request" | "settled" | "shutdown";
   pid: number;
   reason?: string;
   session?: string;
@@ -50,8 +50,8 @@ function machine(t: TestContext) {
       return existsSync(directory) ? readdirSync(directory) : [];
     },
     /** Starts Pi in a terminal, on a new session or a saved one. */
-    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, args = [] }:
-      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; args?: string[] } = {}) {
+    async open({ session, terminal = "t1", signal = true, lines, starts, slowSettle, slowPs, args = [] }:
+      { session?: string; terminal?: string; signal?: boolean; lines?: string; starts?: string; slowSettle?: boolean; slowPs?: boolean; args?: string[] } = {}) {
       const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HC|PI)_/.test(name)));
       Object.assign(env, {
         PI_CODING_AGENT_DIR: join(scratch, "agent"), PI_OFFLINE: "1", XDG_STATE_HOME: join(scratch, "state"),
@@ -60,6 +60,13 @@ function machine(t: TestContext) {
       if (lines) env.RESTART_TEST_LINES = lines;
       if (starts) env.RESTART_TEST_STARTS = starts;
       if (slowSettle) env.RESTART_TEST_SLOW_SETTLE = "1";
+      if (slowPs) {
+        // Answers at once and takes a second to exit.
+        mkdirSync(join(scratch, "bin"));
+        writeFileSync(join(scratch, "bin", "ps"), `#!/bin/sh\nPATH="${process.env.PATH}"\nps "$@"\nsleep 1\n`);
+        chmodSync(join(scratch, "bin", "ps"), 0o755);
+        env.PATH = `${join(scratch, "bin")}:${process.env.PATH}`;
+      }
       const before = logged().length;
       const child = spawn("python3", [
         TERMINAL, signal ? "signal" : "no-signal", PI, "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
@@ -114,6 +121,8 @@ function machine(t: TestContext) {
           await pi.exited();
         },
       };
+      // With slowPs the test acts while Pi is still opening the session.
+      if (!slowPs) await until("every extension has the session", () => events("opened").length > 0);
       return pi;
     },
   };
@@ -356,6 +365,19 @@ for (const [name, end] of Object.entries(withCopy)) {
     assert.equal(notices((await again.requests(1))[0].messages!).length, 1);
   });
 }
+
+test("a run cut off while a copy is just opening continues", async (t) => {
+  const { open } = machine(t);
+  const working = await open();
+  await working.ask("hang");
+  const copy = await open({ session: working.session, terminal: "t2", slowPs: true });
+  working.kill("SIGTERM");
+  await working.exited();
+  await until("the copy has opened", () => copy.events("opened").length > 0);
+  await copy.quit();
+  const again = await open({ session: working.session });
+  assert.equal(notices((await again.requests(1))[0].messages!).length, 1);
+});
 
 test("a copy whose own run ends after the session's Pi was killed leaves that run to continue", async (t) => {
   const { open } = machine(t);

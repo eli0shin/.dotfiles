@@ -2,7 +2,7 @@
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import {
-  recordIdle, recordOpened, recordRestart, recordRun, removeRecord, restartLines, restartOf, type Restart, type UnfinishedCall,
+  forgetRestart, openSession, recordIdle, recordRestart, recordRun, removeRecord, restartLines, type Restart, type UnfinishedCall,
 } from "./record.ts";
 
 const MESSAGE_TYPE = "restart-notice";
@@ -91,8 +91,7 @@ export default function restart(pi: ExtensionAPI): void {
   function open(ctx: ExtensionContext): void {
     if (opened || ctx.mode !== "tui" || !ctx.sessionManager.getSessionFile()) return;
     opened = true;
-    untold = restartOf(ctx.sessionManager);
-    if (!untold) recordOpened(ctx.sessionManager);
+    untold = openSession(ctx.sessionManager);
     listen(ctx);
   }
 
@@ -100,7 +99,7 @@ export default function restart(pi: ExtensionAPI): void {
   function forgetIfNothingToTell(ctx: ExtensionContext): void {
     if (!untold || untold.run || restartLines(pi, untold).length > 0) return;
     untold = undefined;
-    recordOpened(ctx.sessionManager);
+    forgetRestart(ctx.sessionManager);
   }
 
   pi.on("session_start", (event, ctx) => {
