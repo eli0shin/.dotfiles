@@ -53,7 +53,7 @@
     "-extensions/permission-gate.ts",
     "-extensions/protected-paths.ts",
     "-extensions/provider-reliability/index.ts",
-    "-extensions/omarchy/extensions/footer.ts"
+    "!extensions/omarchy/**"
   ],
   "provider": {
     "openai": {

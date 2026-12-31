@@ -8,5 +8,5 @@
     "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["*.ts", "chief-of-staff/**/*.ts", "questions/**/*.ts", "restart/**/*.ts", "session-history/**/*.ts", "workbench-intel/**/*.ts", "test/**/*.ts", "eval/**/*.ts", "code-review/**/*.ts"]
+  "include": ["*.ts", "chief-of-staff/**/*.ts", "questions/**/*.ts", "restart/**/*.ts", "session-history/**/*.ts", "web-tools/**/*.ts", "workbench-intel/**/*.ts", "test/**/*.ts", "eval/**/*.ts", "code-review/**/*.ts"]
 }
