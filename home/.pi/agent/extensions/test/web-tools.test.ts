@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test, { after, before } from "node:test";
 import webTools from "../web-tools/index.ts";
-import { parseMcpResponse, runSearch } from "../web-tools/lib/web-search.ts";
+import { DEFAULT_TIMEOUT_SECONDS, parseMcpResponse, runSearch } from "../web-tools/lib/web-search.ts";
 
 type Result = { content: Array<{ type: string; text?: string }>; details: Record<string, any>; isError?: boolean };
 type Tool = { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<Result> };
@@ -186,6 +186,42 @@ test("web_search waits out Brave's per-second limit, but not its monthly quota",
   assert.ok(spent.outcome instanceof Error);
   assert.match(spent.outcome.message, /credits limit[^]*Brave search failed \(429\)/);
   assert.deepEqual(spent.services, ["exa", "brave"]);
+});
+
+test("eight searches at once all get through Brave's one a second", async () => {
+  let accepted = -Infinity;
+  const backends = http.createServer((req, res) => {
+    req.resume();
+    const send = ({ status = 200, headers, body }: Reply) => {
+      res.writeHead(status, { "Content-Type": "application/json", ...headers });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url!.startsWith("/exa")) return send(exaOutOfCredits);
+    if (performance.now() - accepted < 1000) {
+      return send({ status: 429, headers: { "x-ratelimit-remaining": "0, 1996", "x-ratelimit-reset": "1, 77866" }, body: {} });
+    }
+    accepted = performance.now();
+    send(braveResults);
+  });
+  await new Promise<void>((resolve) => backends.listen(0, "127.0.0.1", resolve));
+  const root = `http://127.0.0.1:${(backends.address() as AddressInfo).port}`;
+  try {
+    const signal = AbortSignal.timeout(DEFAULT_TIMEOUT_SECONDS * 1000);
+    const outcomes = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        runSearch({
+          query: `search ${i}`,
+          signal,
+          env: { BRAVE_API_KEY: "brave-key" },
+          endpoints: { exa: `${root}/exa`, brave: `${root}/brave` },
+        }).then((outcome) => outcome.backend, (error: Error) => error.message),
+      ),
+    );
+    assert.deepEqual(outcomes, Array(8).fill("brave"));
+  } finally {
+    backends.close();
+    backends.closeAllConnections();
+  }
 });
 
 test("an Exa reply survives progress notifications after it and CR line breaks", () => {

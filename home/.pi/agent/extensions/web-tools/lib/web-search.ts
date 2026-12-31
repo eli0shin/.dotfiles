@@ -204,8 +204,6 @@ async function searchExa(
   };
 }
 
-const BRAVE_ATTEMPTS = 6;
-
 // Brave's free plan allows one request a second, so searches that leave Exa
 // together would refuse each other. Returns how long to wait before the next
 // attempt, or undefined when the month's quota is what ran out. Both headers
@@ -239,7 +237,9 @@ async function searchBrave(
       },
     });
   let response = await request();
-  for (let attempt = 1; attempt < BRAVE_ATTEMPTS; attempt++) {
+  // Only the call's signal limits the attempts: the more searches wait together,
+  // the more turns each may lose.
+  while (true) {
     const delay = braveRetryDelay(response);
     if (delay === undefined) break;
     await response.body?.cancel().catch(() => {});
