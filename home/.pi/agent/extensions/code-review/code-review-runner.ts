@@ -10,16 +10,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ReviewResult } from "./types.ts";
 
-const EXA_EXTENSION_PATH = join(getAgentDir(), "git/github.com/d-b/pi-exa/src/index.ts");
 export const REVIEW_SESSION_DIR = join(getAgentDir(), "code-review-sessions");
-const REVIEW_TOOLS = [
+export const REVIEW_TOOLS = [
   "read",
   "grep",
   "find",
   "ls",
   "bash",
-  "web_search_exa",
-  "web_fetch_exa",
+  "web_search",
+  "web_fetch",
 ];
 
 /** Minimal structural shape of the messages we read. */
@@ -96,15 +95,16 @@ export async function reviewSessionModel(
   return SessionManager.open(sessionFile, sessionDir, cwd).buildSessionContext().model ?? undefined;
 }
 
-/** Load only the local extension needed by the review model. Never installs. */
-export function providerExtensionPaths(
+/** The local extensions a review loads: web tools, and the review model's provider. Never installs. */
+export function reviewExtensionPaths(
   provider: string | undefined,
   agentDir: string,
 ): string[] {
-  if (provider !== "claude-bridge") return [];
+  const webTools = join(agentDir, "extensions/web-tools/index.ts");
+  if (provider !== "claude-bridge") return [webTools];
   const path = join(agentDir, "extensions/claude-bridge/index.ts");
   if (!existsSync(path)) throw new Error(`Claude bridge extension not found: ${path}`);
-  return [path];
+  return [webTools, path];
 }
 
 export interface StartedReview {
@@ -137,7 +137,7 @@ export async function startReview(
   cwd: string,
   options: RunReviewOptions = {},
 ): Promise<StartedReview> {
-  // Isolated session: discover skills and load only the Exa extension, plus the
+  // Isolated session: discover skills and load only the web tools, plus the
   // local extension that provides the model's provider when pi does not. Other user
   // extensions stay disabled so they cannot affect the review process.
   const agentDir = getAgentDir();
@@ -145,10 +145,7 @@ export async function startReview(
     cwd,
     agentDir,
     noExtensions: true,
-    additionalExtensionPaths: [
-      EXA_EXTENSION_PATH,
-      ...providerExtensionPaths(options.model?.provider, agentDir),
-    ],
+    additionalExtensionPaths: reviewExtensionPaths(options.model?.provider, agentDir),
   });
   await loader.reload();
 

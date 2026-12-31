@@ -22,11 +22,11 @@ Two entry points:
 
 All entry points present findings to the agent through the same advisory wrapper.
 They use isolated, persistent SDK sessions. Other user extensions stay disabled;
-the Exa extension is loaded for `web_search_exa` and
-`web_fetch_exa`. When the reviewer uses a `claude-bridge` model, the local
+`extensions/web-tools/` is loaded for `web_search` and `web_fetch`. When the
+reviewer uses a `claude-bridge` model, the local
 `extensions/claude-bridge/index.ts` extension is loaded too so the
 reviewer can use the same model without an installed Git or npm package. The explicit tool allowlist is `read`, `grep`, `find`, `ls`,
-`bash`, `web_search_exa`, and `web_fetch_exa`. Review JSONL files are stored in
+`bash`, `web_search`, and `web_fetch`. Review JSONL files are stored in
 `~/.pi/agent/code-review-sessions/`, separate from normal Pi sessions, so they do
 not affect `pi -c` or `/resume`. The subagent is instructed to use the
 `code-review` skill and not modify files.

@@ -12,7 +12,6 @@
 !models.base.json
 !models.personal.json
 !models.work.json
-!pi-exa.json
 !extensions/
 !extensions/**
 # Real-session eval snapshots hold private work transcripts; this repo is public.
