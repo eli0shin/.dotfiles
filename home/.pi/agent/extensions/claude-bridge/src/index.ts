@@ -28,6 +28,7 @@ import {
 	sharedPromptCaptures,
 	type PromptCapture,
 } from "./prompt-capture.js";
+import { promptOverrideFor, type PromptOverride } from "./prompt-override.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer, TOOL_RELIST_TIMEOUT_MS, type McpToolDef } from "./mcp-server.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
@@ -35,7 +36,7 @@ import { askClaudeCallTags, askClaudeToolDescription, buildAskClaudeParams, reso
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
-import { rateLimitResponse, recordSubscriptionLimit } from "./rate-limit.js";
+import { extraUsageError, rateLimitResponse, recordSubscriptionLimit } from "./rate-limit.js";
 import { bridgeRevision, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 
 // --- Debug logging ---
@@ -530,6 +531,11 @@ function describeRateLimitFailure(rejection: { rateLimitType?: string; resetsAt?
 	return `Claude quota exceeded — rate limit${kind}${resets}: ${failure}`;
 }
 
+/** Extra Usage errors that arrived with no open stream to fail, by pi session. Claude Code
+ *  sends rate_limit_event after message_stop, when a tool call may already have ended the
+ *  stream; without this the tool result would just launch another billed request. */
+const undeliveredExtraUsage = new Map<string, Error>();
+
 /** Reports to the call that owns the open stream, before its next event, as pi's own
  *  providers do. A failing consumer must not end the turn it is observing. */
 async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<void> {
@@ -627,6 +633,10 @@ async function runIsolatedSummary(
 				firstEventLogged = true;
 			}
 			if (wasAborted) break;
+			if (message.type === "rate_limit_event") {
+				const extraUsage = extraUsageError(message.rate_limit_info);
+				if (extraUsage) throw extraUsage;
+			}
 
 			if (message.type === "assistant") {
 				for (const block of (message as any).message?.content ?? []) {
@@ -1650,6 +1660,14 @@ async function consumeQuery(
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
 			if (wasAborted() || queryCtx.discarded || abandonedQueries.has(sdkQuery)) break;
+			failure = extraUsageError(info);
+			if (failure) {
+				if (!queryCtx.currentPiStream && queryCtx.piSessionId) undeliveredExtraUsage.set(queryCtx.piSessionId, failure);
+				piUI?.notify(failure.message, "error");
+				// Now, not when the loop unwinds: anything Claude still sends is billed too.
+				queryCtx.stopProcess?.();
+				break;
+			}
 			// A later allowed reading invalidates the previous rejection.
 			queryCtx.rateLimitRejection = info?.status === "rejected" ? info : null;
 			if (info?.status === "rejected") {
@@ -1659,10 +1677,7 @@ async function consumeQuery(
 				queryCtx.lastRateLimitWarnThreshold = undefined;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : "unknown";
-				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
-				piUI?.notify(info.isUsingOverage
-					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage until ${resetsAt}`
-					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt}`, "warning");
+				piUI?.notify(`Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt}`, "warning");
 			} else if (info?.status === "allowed") {
 				// Back under the threshold (window reset) — re-arm the warning dedupe.
 				queryCtx.lastRateLimitWarnStep = null;
@@ -1946,11 +1961,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		return stream;
 	};
 
+	const extraUsage = options?.sessionId ? undeliveredExtraUsage.get(options.sessionId) : undefined;
+	if (extraUsage) {
+		undeliveredExtraUsage.delete(options!.sessionId!);
+		return failBeforeQuery(extraUsage);
+	}
+
 	// Resolve Pi's loadout before deciding whether a live process is reusable.
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
 	let promptCapture: PromptCapture | undefined;
 	let systemPromptAppend: string | undefined;
 	let configuration: string;
+	let promptOverride: PromptOverride | undefined;
 	let toolsKey: string;
 	let toolDigests: Map<string, string>;
 	try {
@@ -1959,6 +1981,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		systemPromptAppend = promptCapture ? projectPromptCapture(promptCapture, {
 			skillReadTool: mcpTools.some((tool) => tool.name === "read") ? "mcp" : "none",
 		}) : undefined;
+		promptOverride = promptOverrideFor(model.id);
 		// Tools are hashed apart from the rest: a live process can take added
 		// tools between turns (QueryContext.setTools) rather than restarting.
 		toolDigests = new Map(mcpTools.map(({ name, description, parameters }) => [
@@ -2074,7 +2097,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// A completed user turn leaves Claude alive, owned by this Pi session.
 	const live = options?.sessionId ? [...activeQueryContexts].find((c) =>
 		c.piSessionId === options.sessionId && c.resumeUser && (c.idle || c.interrupted)) : undefined;
-	if (live && !live.historyStale && live.configuration === configuration
+	// The override is compared only here, between turns: saving an edit to it must not
+	// discard a query that is waiting on a tool result.
+	if (live && !live.historyStale && live.configuration === configuration && live.promptOverrideKey === promptOverride?.key
 		&& (live.toolsKey === toolsKey || (live.setTools && onlyAddsTools(live.toolDigests, toolDigests)))) {
 		const history = nonSystemMessages(context.messages);
 		const digests = digestMessages(history.slice(0, turnStart(history)));
@@ -2127,6 +2152,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	queryCtx.piSessionId = options?.sessionId ?? null;
 	queryCtx.persistent = Boolean(options?.sessionId);
 	queryCtx.configuration = configuration;
+	queryCtx.promptOverrideKey = promptOverride?.key;
 	queryCtx.toolsKey = toolsKey;
 	queryCtx.toolDigests = toolDigests;
 	queryCtx.lastMessages = nonSystemMessages(context.messages);
@@ -2222,6 +2248,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 		const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };
 		if (strictMcpConfigEnabled) extraArgs["strict-mcp-config"] = null;
+		// Replaces the preset's text. The systemPrompt option below stays the preset with
+		// pi's append: Claude Code keeps its own identity line only when there is an append.
+		if (promptOverride) extraArgs["system-prompt-file"] = promptOverride.path;
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";
@@ -2709,6 +2738,11 @@ async function promptAndWait(
 			sdkMessageCount++;
 
 			switch (message.type) {
+				case "rate_limit_event": {
+					const extraUsage = extraUsageError(message.rate_limit_info);
+					if (extraUsage) throw extraUsage;
+					break;
+				}
 				case "stream_event": {
 					const event = (message as SDKMessage & { event: any }).event;
 					// Text deltas → accumulate and stream
@@ -2881,6 +2915,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		forgetSessionCwd(ctx.sessionManager.getSessionId());
 		promptCaptures.forget(ctx.sessionManager.getSessionId());
+		undeliveredExtraUsage.delete(ctx.sessionManager.getSessionId());
 		const closing = closeSessionQueries(ctx.sessionManager.getSessionId());
 		clearSession("session_shutdown");
 		await closing;

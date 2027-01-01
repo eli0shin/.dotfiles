@@ -51,6 +51,15 @@ export function subscriptionLimit(message: AssistantMessage) {
 	return subscriptionWindow(details?.window, details?.resetAt);
 }
 
+/** The failure for a request Anthropic says it is billing to Extra Usage instead of the plan.
+ *  "quota exceeded" is on pi-ai's non-retryable list: a retry would be billed too. */
+export function extraUsageError(info: RateLimitInfo | undefined): Error | undefined {
+	if (info?.isUsingOverage !== true) return undefined;
+	const limit = info.rateLimitType ? ` (${info.rateLimitType})` : "";
+	const resets = info.resetsAt ? ` The plan limit resets ${new Date(info.resetsAt * 1000).toLocaleString()}.` : "";
+	return new Error(`Claude quota exceeded${limit}: Anthropic is billing this session to Extra Usage, not your subscription (isUsingOverage). claude-bridge stopped it.${resets}`);
+}
+
 /** Always 200: a "rejected" status can still be served from overage, so only the status header says so. */
 export function rateLimitResponse(info: RateLimitInfo): ProviderResponse {
 	const headers: Record<string, string> = {};

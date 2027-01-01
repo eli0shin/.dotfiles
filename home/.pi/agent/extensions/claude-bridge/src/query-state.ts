@@ -34,6 +34,8 @@ export class QueryContext {
 	currentPromptUuid: string | undefined;
 	promptAcknowledged = false;
 	configuration = "";
+	/** Key of the prompt override this process was launched with, if any. */
+	promptOverrideKey: string | undefined;
 	/** Digest of the tool loadout the MCP server serves. Not part of `configuration`:
 	 *  between turns, added tools are swapped onto the live process (setTools). */
 	toolsKey = "";

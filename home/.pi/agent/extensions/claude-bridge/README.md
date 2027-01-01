@@ -31,7 +31,7 @@ Use `/model` to select any Claude model in pi-ai's catalog, e.g. `claude-bridge/
 
 Behind the scenes, pi's tools are bridged to Claude Code but everything works like normal in pi. Bash commands get Claude Code's 120-second default timeout since pi's bash has none. Skills are forwarded to Claude Code's system prompt, and steering mid-turn reaches Claude at the next tool boundary.
 
-Each Pi session owns one long-running Claude process. Successful replies leave it alive; it stops after an idle hour (how long the prompt cache lasts) and resumes saved history on the next prompt. Tool execution, permission prompts and subagents are **not idle**. Interruptions drain the active turn without killing a healthy process; cancellation before the prompt is acknowledged retires the process so queued input cannot run later. Model and effort changes apply live, and so do added tools (through MCP `tools/list_changed`). Removed or redefined tools, forwarded instructions, connection settings or output limits restart it: Claude Code keeps offering every tool definition it has already sent, so only a restart takes one away. Session shutdown/reload closes and awaits its processes without closing other Pi sessions' processes.
+Each Pi session owns one long-running Claude process. Successful replies leave it alive; it stops after an idle hour (how long the prompt cache lasts) and resumes saved history on the next prompt. Tool execution, permission prompts and subagents are **not idle**. Interruptions drain the active turn without killing a healthy process; cancellation before the prompt is acknowledged retires the process so queued input cannot run later. Model and effort changes apply live, and so do added tools (through MCP `tools/list_changed`). Switching to or from a model with a `system-prompts/` file restarts it. Removed or redefined tools, forwarded instructions, connection settings or output limits restart it: Claude Code keeps offering every tool definition it has already sent, so only a restart takes one away. Session shutdown/reload closes and awaits its processes without closing other Pi sessions' processes.
 
 Claude user/project settings, hooks, native skills, MCP servers, auto-memory and auto-compaction are disabled on the provider path. Pi supplies their equivalents. Claude receives Pi prompts verbatim; instruction changes are not frozen in a saved Claude system-prompt snapshot.
 
@@ -138,6 +138,12 @@ The bridge records these parts per pi session at `before_agent_start`, `agent_st
 
 To add instructions, use `message`, `context`, `--append-system-prompt`, or a `systemPromptOptions.sections` entry.
 
+### Overriding Claude Code's own prompt
+
+`system-prompts/<model id>.md` replaces Claude Code's own system prompt text for that model, with pi's parts still appended after it. A model without a file keeps Claude Code's prompt. Edits apply from the next prompt, which restarts that session's Claude process.
+
+Claude Code still adds its billing header, its identity line and the environment message. An overridden model no longer picks up prompt changes from Claude Code updates. `system-prompts/claude-opus-5-6.md` started as a copy of what Claude Code 2.1.358 sent.
+
 ### Hooks written for Claude Code
 
 User and project Claude settings/hooks do not run in provider turns or isolated summary queries. Port required behavior to Pi extensions. Put gateway/cloud environment configuration in Pi's provider `env` or the launching shell, rather than Claude settings files. Only the deprecated AskClaude delegation tool retains Claude user settings.
@@ -151,6 +157,10 @@ pi runs compaction and branch summaries natively. The bridge routes their `cache
 The bridge rejects a prompt locally for one reason:
 
 - **`refusing to send this prompt`**: the instructions selected for Claude Code still contain pi's built-in preamble or both documentation paths (`docs/custom-provider.md` and `docs/packages.md`). The bridge blocks that request because Anthropic may otherwise bill it as Extra Usage. The rejection names the part of the prompt that triggered it.
+
+### Extra Usage stops the turn
+
+When Claude Code reports `isUsingOverage: true`, the bridge fails the turn, stops that Claude process and doesn't retry. This covers provider turns, summaries and AskClaude. If the report arrives after a tool call has already ended pi's stream, the session's next provider call fails instead, before sending anything. The report comes with a response, so the request that revealed it is already billed, and so is the first request of any later attempt while the plan limit lasts.
 
 ### Plan usage for footers and quota extensions
 

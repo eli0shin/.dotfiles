@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createSession, getSessionPath } from "cc-session-io";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { digestMessages } from "../src/message-digests.js";
 import { loadSessionState, saveSessionState } from "../src/session-store.js";
 import { diagLogPath } from "../src/log-paths.js";
@@ -31,6 +32,7 @@ const tick = () => new Promise(setImmediate);
 // Writer-exit tests explicitly shut down the session: user interruption alone
 // now drains a turn and retains its process, as in OpenCode's provider.
 const stopSession = (id = "pi") => Promise.all((handlers.session_shutdown ?? []).map(fn => fn({}, { sessionManager: { getSessionId: () => id } })));
+const extraUsageEvent = { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "seven_day", resetsAt: 1798952400, overageStatus: "allowed", isUsingOverage: true } };
 let scripts, calls;
 
 beforeEach(() => {
@@ -95,9 +97,11 @@ function fakeQuery({ options, prompt }) {
 		if (script.tool) {
 			const value = record("assistant", [{ type: "tool_use", id: script.toolId ?? "X", name: "mcp__custom-tools__read", input: {} }], undefined, script.deferTool);
 			yield { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, message: { id: "tool-api", model: model.id, content: value.message.content } };
+			if (script.extraUsage) yield extraUsageEvent;
 			await parked;
 			if (stopped) return;
 		}
+		if (script.extraUsage) yield extraUsageEvent;
 		if (!script.error) {
 			const value = record("assistant", [{ type: "text", text: "answer" }]);
 			yield { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, message: { id: `answer-${id}`, model: model.id, content: value.message.content } };
@@ -638,4 +642,45 @@ it("an unexpected session id ends the turn, commits nothing, and is fatal", asyn
 	assert.equal(result.saved, false);
 	assert.notEqual(code, 0, "the protocol violation is not swallowed");
 	assert.match(stderr, /unexpected session wrong-session/);
+});
+
+it("a turn billed to Extra Usage fails, stops Claude and isn't retried", { timeout: 5000 }, async () => {
+	scripts.push({ extraUsage: true });
+	const output = await call([user("hi")]).result();
+	assert.equal(output.stopReason, "error");
+	assert.match(output.errorMessage, /isUsingOverage/);
+	assert.equal(isRetryableAssistantError(output), false);
+	await calls[0].exited;
+});
+
+it("Extra Usage reported after a tool call ended the stream fails the tool result without another request", { timeout: 5000 }, async () => {
+	scripts.push({ tool: true, extraUsage: true });
+	const ask = user("read");
+	const tool = await call([ask]).result();
+	assert.equal(tool.stopReason, "toolUse");
+	await calls[0].exited;
+	const output = await call([ask, tool, toolResult]).result();
+	assert.equal(output.stopReason, "error");
+	assert.match(output.errorMessage, /isUsingOverage/);
+	assert.equal(calls.length, 1, "nothing was sent for the tool result");
+
+	scripts.push({});
+	assert.equal((await call([ask, tool, toolResult]).result()).stopReason, "stop", "the error is reported once, so a later attempt can succeed");
+});
+
+it("a summary billed to Extra Usage fails", { timeout: 5000 }, async () => {
+	let closed = false;
+	__test.setQuery(() => Object.assign((async function* () {
+		yield extraUsageEvent;
+		yield { type: "result", subtype: "success", is_error: false, result: "summary" };
+	})(), { interrupt: async () => {}, close: () => { closed = true; } }));
+	const output = await __test.isolatedStreamFn(model, { systemPrompt: "Summarize.", messages: [user("go")] }, { cacheRetention: "none" }).result();
+	assert.equal(output.stopReason, "error");
+	assert.match(output.errorMessage, /isUsingOverage/);
+	assert.equal(closed, true);
+});
+
+it("an AskClaude call billed to Extra Usage throws", { timeout: 5000 }, async () => {
+	scripts.push({ extraUsage: true });
+	await assert.rejects(__test.promptAndWait("hi", "none", new Map(), undefined, { model: model.id, appendSkills: false, piSessionId: "pi" }), /isUsingOverage/);
 });

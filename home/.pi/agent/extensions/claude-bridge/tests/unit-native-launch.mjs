@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { digestMessages } from "../src/message-digests.js";
+import { setPromptsDir } from "../src/prompt-override.js";
 const mod = await import("../src/index.js");
 const { __test } = mod;
 const handlers = {};
@@ -26,7 +27,7 @@ for (const file of ["settings.json", "settings.local.json"]) {
 		hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `touch '${repoHookRan}'` }] }] },
 	}));
 }
-const requests = [], requestTools = [], launches = [], env = {};
+const requests = [], requestTools = [], requestSystems = [], launches = [], env = {};
 const children = [];
 let streamingWait;
 let resolveStreamingWait;
@@ -39,6 +40,7 @@ const server = createServer(async (request, response) => {
 	}
 	const body = JSON.parse(Buffer.concat(chunks).toString());
 	requests.push(JSON.stringify(body.messages));
+	requestSystems.push((body.system ?? []).map((block) => block.text));
 	requestTools.push((body.tools ?? []).map((tool) => tool.name));
 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 	response.writeHead(200, { "content-type": "text/event-stream" });
@@ -208,4 +210,41 @@ it("native Claude Code takes added tools on the same PID, and a removal restarts
 	await send([ask, answer, user("tools two"), second, user("tools three")], [tool("write")]);
 	assert.equal(children.length, before + 1, "a removed tool restarts Claude");
 	assert.deepEqual(requestTools.at(-1), ["mcp__custom-tools__write"], "the restarted process no longer offers it");
+});
+
+it("a system-prompts/<model id>.md file replaces Claude Code's prompt text, and an edit applies on the next prompt", { timeout: 60_000 }, async () => {
+	const prompts = mkdtempSync(join(tmpdir(), "prompt-override-"));
+	const sessionManager = { getSessionId: () => "pi-native" };
+	const restart = async () => {
+		await shutdown("pi-native");
+		__test.resetSharedSession();
+		for (const fn of handlers.session_start) fn({}, { cwd, sessionManager });
+		for (const fn of handlers.before_agent_start) await fn({ systemPromptOptions: { appendSystemPrompt: "PI APPEND" } }, { cwd, sessionManager });
+	};
+	try {
+		setPromptsDir(prompts);
+		await restart();
+		await turn([user("no override")]);
+		const preset = requestSystems.at(-1);
+		assert.match(preset.join("\n"), /# Harness/, "a model without a file keeps Claude Code's prompt");
+
+		writeFileSync(join(prompts, `${model.id}.md`), "OVERRIDE ONE");
+		await restart();
+		const ask = user("with override");
+		const answer = await turn([ask]);
+		const overridden = requestSystems.at(-1);
+		assert.equal(overridden[1], preset[1], "Claude Code's identity line is unchanged");
+		assert.equal(overridden.slice(2).join("\n\n"), "OVERRIDE ONE\n\nPI APPEND");
+
+		const before = children.length;
+		writeFileSync(join(prompts, `${model.id}.md`), "OVERRIDE TWO");
+		await turn([ask, answer, user("after the edit")]);
+		assert.equal(children.length, before + 1, "an edited prompt restarts Claude");
+		assert.equal(requestSystems.at(-1).slice(2).join("\n\n"), "OVERRIDE TWO\n\nPI APPEND");
+		assert.match(requests.at(-1), /with override/, "the conversation carries over");
+	} finally {
+		setPromptsDir(null);
+		await shutdown("pi-native");
+		rmSync(prompts, { recursive: true, force: true });
+	}
 });
