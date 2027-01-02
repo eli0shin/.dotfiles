@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { registerMessageRenderer } from "../compact-activity/rules.ts";
 import { restartIsEnding } from "../restart/record.ts";
 import {
   CONTINUATION_TYPE, MAX_OVERDUE_MS, STATE_TYPE, lastConversationEntry, pendingQuotaWait,
@@ -85,7 +86,7 @@ export default function usageLimitResume(pi: ExtensionAPI): void {
     setTimer(wake, Math.max(0, wait.dueAt - Date.now()));
   }
 
-  pi.registerMessageRenderer(CONTINUATION_TYPE, (_message, _options, theme) =>
+  registerMessageRenderer(pi, CONTINUATION_TYPE, (_message, _options, theme) =>
     new Text(theme.fg("customMessageLabel", "▸ Pi usage limit resumed") + " · Continue.", 0, 0));
 
   pi.registerCommand("cancel-usage-limit-resume", {

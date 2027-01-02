@@ -43,6 +43,7 @@ import {
   buildReviewPrompt,
   buildStartedMessage,
 } from "./code-review-message.ts";
+import { registerMessageRenderer } from "../compact-activity/rules.ts";
 import { addRestartLines, restartOf } from "../restart/record.ts";
 import { isReviewFailure, reviewSessionModel, runReview, startReview } from "./code-review-runner.ts";
 import { presentReview } from "./code-review-ui.ts";
@@ -379,7 +380,7 @@ export function registerCodeReview(
     updateStatus();
   });
 
-  pi.registerMessageRenderer(RESULT_TYPE, (message, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, RESULT_TYPE, (message, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     const details = message.details as { failed?: boolean; reviewModel?: string } | undefined;
     const label = details?.failed ? "code-review-failed" : "code-review-result";

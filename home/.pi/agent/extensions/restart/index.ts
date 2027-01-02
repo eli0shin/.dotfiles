@@ -1,6 +1,7 @@
 // Continues a run that a restart cut off (docs/agents/restart.md).
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
+import { registerMessageRenderer } from "../compact-activity/rules.ts";
 import {
   forgetRestart, markEnding, openSession, recordIdle, recordRestart, recordRun, removeRecord, restartLines, type Restart, type UnfinishedCall,
 } from "./record.ts";
@@ -48,7 +49,7 @@ export default function restart(pi: ExtensionAPI): void {
   let settling: ReturnType<typeof setInterval> | undefined;
   let stopListening = () => {};
 
-  pi.registerMessageRenderer(MESSAGE_TYPE, (message, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, MESSAGE_TYPE, (message, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${MESSAGE_TYPE}`), 0, 0));
     if (expanded) {

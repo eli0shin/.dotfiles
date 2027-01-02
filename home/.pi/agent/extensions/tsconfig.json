@@ -3,10 +3,10 @@
     "noEmit": true,
     "moduleResolution": "bundler",
     "module": "esnext",
-    "target": "es2022",
+    "target": "es2024",
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["*.ts", "chief-of-staff/**/*.ts", "questions/**/*.ts", "restart/**/*.ts", "session-history/**/*.ts", "web-tools/**/*.ts", "workbench-intel/**/*.ts", "test/**/*.ts", "eval/**/*.ts", "code-review/**/*.ts"]
+  "include": ["*.ts", "chat-feed/**/*.ts", "chief-of-staff/**/*.ts", "questions/**/*.ts", "restart/**/*.ts", "session-history/**/*.ts", "web-tools/**/*.ts", "workbench-intel/**/*.ts", "test/**/*.ts", "eval/**/*.ts", "code-review/**/*.ts"]
 }

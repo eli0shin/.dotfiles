@@ -1,6 +1,7 @@
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { registerMessageRenderer } from "./compact-activity/rules.ts";
 
 // Watches Slack conversations through slackcli and wakes the session when someone
 // else posts. A watch is a channel or DM (its top-level messages) or one thread
@@ -171,7 +172,7 @@ function isWatchState(value: unknown): value is WatchState {
 
 export default function slackWatch(pi: ExtensionAPI): void {
   // Rendering only, folded like PR Watch: the transcript and model keep the full payload.
-  pi.registerMessageRenderer(NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${NOTIFICATION_TYPE}`), 0, 0));
     if (expanded) {

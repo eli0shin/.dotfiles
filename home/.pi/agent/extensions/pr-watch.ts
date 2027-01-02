@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { registerMessageRenderer } from "./compact-activity/rules.ts";
 import { openQuestionsSection, orchestratorInstructions } from "./orchestrator.ts";
 import {
   acknowledgeAnswer,
@@ -1292,7 +1293,7 @@ function notificationLabel({
 
 export default function prWatch(pi: ExtensionAPI): void {
   // Rendering only: retain the full harness payload in the transcript/model context.
-  pi.registerMessageRenderer(NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, NOTIFICATION_TYPE, (message, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     const label = notificationLabelFromDetails(message.details);
     const answered = label === "user-answer" ? answeredQuestionFromDetails(message.details) : undefined;
