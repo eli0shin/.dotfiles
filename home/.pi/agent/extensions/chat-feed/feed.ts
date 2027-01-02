@@ -227,7 +227,8 @@ export class Feed {
     this.changed();
   }
 
-  compactionFailed(error: string | undefined): void {
+  /** `error`: why it failed. One that worked, or was stopped, clears what the one before it said. */
+  compactionEnded(error?: string): void {
     this.compactionError = error;
     this.changed();
   }

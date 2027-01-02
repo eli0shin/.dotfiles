@@ -89,12 +89,12 @@ export default function chatFeed(pi: ExtensionAPI): void {
   pi.on("agent_start", () => { feed?.safely(() => feed!.runStarted()); });
   pi.on("agent_settled", () => { feed?.safely(() => feed!.runSettled()); });
   pi.on("session_compact_failed", (event) => {
-    feed?.safely(() => feed!.compactionFailed(event.aborted ? undefined : event.errorMessage));
+    feed?.safely(() => feed!.compactionEnded(event.aborted ? undefined : event.errorMessage));
   });
+  pi.on("session_compact", () => { feed?.safely(() => feed!.compactionEnded()); });
   const changed = () => { feed?.safely(() => feed!.changed()); };
   pi.on("before_agent_start", changed);
   pi.on("session_before_compact", changed);
-  pi.on("session_compact", changed);
   pi.on("session_before_tree", changed);
   pi.on("session_tree", changed);
 }

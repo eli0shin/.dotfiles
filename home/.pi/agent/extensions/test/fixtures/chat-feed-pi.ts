@@ -39,7 +39,7 @@ export default function chatFeedPi(pi: ExtensionAPI): void {
       };
       const run = async () => {
         stream.push({ type: "start", partial: answer });
-        if (asked === "fail") {
+        if (asked === "fail" || asked.includes("Additional focus: fail")) {
           stream.push({ type: "error", reason: "error", error: { ...answer, stopReason: "error", errorMessage: "no such luck" } });
           return;
         }
@@ -70,6 +70,7 @@ export default function chatFeedPi(pi: ExtensionAPI): void {
   pi.registerCommand("test-resume", { handler: async (path, ctx) => { await ctx.switchSession(path); } });
   pi.on("session_start", (event, ctx) => log("start", { reason: event.reason, session: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() }));
   pi.on("session_compact", () => log("compacted"));
+  pi.on("session_compact_failed", () => log("not compacted"));
   pi.on("agent_settled", () => log("settled"));
   pi.on("session_shutdown", (event) => log("shutdown", { reason: event.reason }));
 }

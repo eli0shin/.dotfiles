@@ -195,6 +195,11 @@ test("/tree and a compaction while a phone waits: it goes on with the same feed"
   await phone.ask(socket, 1);
   assert.deepEqual(said(phone), ["one", "two and a half"]);
 
+  pi.type("/compact fail");
+  await until("the compaction fails", () => pi.count("not compacted"));
+  await assertSameWhenIdle(phone, socket);
+  assert.match(phone.status.e ?? "", /no such luck/);
+
   const compacted = phone.ask(socket);
   await sleep(200);
   pi.type("/compact");
@@ -202,6 +207,7 @@ test("/tree and a compaction while a phone waits: it goes on with the same feed"
   await until("it's compacted", () => pi.count("compacted"));
   await assertSameWhenIdle(phone, socket);
   assert.ok(phone.answers.some(({ t }) => t?.w), "compacting is work");
+  assert.equal(phone.status.e, undefined, "the one that worked clears the error");
   assert.equal(phone.rows.at(-1)!.k, "z");
   assert.ok(pi.alive());
   assert.equal(errors(), "");
