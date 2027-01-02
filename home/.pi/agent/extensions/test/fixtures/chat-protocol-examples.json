@@ -2536,6 +2536,199 @@
     }
    },
    "stdout": "TcsxCoQwEIXhq8irw2JcWHWuIhbZJGgwKqjRIuTujto4zYOfbyIUaAreCzhQE2FAKPL75CeHwMCh49UgmVqB/gU4b6CIndv/q6W5Hqb5YFrWVfUrHyhgGYRVdTbzbnRbtlile2uQ0gk="
+  },
+  {
+   "name": "/tree to an entry that shows nothing, inside a group: the group comes again, with less in it",
+   "call": "new",
+   "query": {
+    "h": "30000007",
+    "t": "44136f",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=30000007&t=44136f&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "30000001",
+    "i": [
+     {
+      "d": "30000002.0",
+      "k": "g",
+      "c": 1
+     }
+    ],
+    "h": "30000004"
+   },
+   "stdout": "q1ZKVLJSMjYAA0MlHaVMJavoaqUUhKCRngFQOBsokA6kk5WsDGtjdZQyEApMlGoB",
+   "record": {
+    "entries": [
+     {
+      "type": "message",
+      "id": "30000001",
+      "parentId": null,
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "text",
+         "text": "Is the widget right now?"
+        }
+       ],
+       "timestamp": 1798867200000
+      }
+     },
+     {
+      "type": "message",
+      "id": "30000002",
+      "parentId": "30000001",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "assistant",
+       "content": [
+        {
+         "type": "toolCall",
+         "id": "c7",
+         "name": "bash",
+         "arguments": {
+          "command": "npm test"
+         }
+        }
+       ],
+       "stopReason": "toolUse",
+       "timestamp": 1798867200000
+      }
+     },
+     {
+      "type": "message",
+      "id": "30000003",
+      "parentId": "30000002",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "toolResult",
+       "toolCallId": "c7",
+       "toolName": "bash",
+       "content": [
+        {
+         "type": "text",
+         "text": "ok"
+        }
+       ],
+       "isError": false,
+       "timestamp": 1798867200000
+      }
+     },
+     {
+      "type": "custom",
+      "id": "30000004",
+      "parentId": "30000003",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "customType": "pr-watch",
+      "data": {}
+     },
+     {
+      "type": "message",
+      "id": "30000005",
+      "parentId": "30000004",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "text",
+         "text": "<hc>\nThe build is done\n</hc>"
+        }
+       ],
+       "timestamp": 1798867200000
+      }
+     },
+     {
+      "type": "message",
+      "id": "30000006",
+      "parentId": "30000005",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "assistant",
+       "content": [
+        {
+         "type": "toolCall",
+         "id": "c8",
+         "name": "read",
+         "arguments": {
+          "path": "build.log"
+         }
+        }
+       ],
+       "stopReason": "toolUse",
+       "timestamp": 1798867200000
+      }
+     },
+     {
+      "type": "message",
+      "id": "30000007",
+      "parentId": "30000006",
+      "timestamp": "2027-01-02T05:20:00.000Z",
+      "message": {
+       "role": "toolResult",
+       "toolCallId": "c8",
+       "toolName": "read",
+       "content": [
+        {
+         "type": "text",
+         "text": "done"
+        }
+       ],
+       "isError": false,
+       "timestamp": 1798867200000
+      }
+     }
+    ],
+    "leaf": "30000004",
+    "live": null,
+    "status": {}
+   },
+   "had": {
+    "items": [
+     {
+      "d": "30000001",
+      "k": "u",
+      "x": "Is the widget right now?"
+     },
+     {
+      "d": "30000002.0",
+      "k": "g",
+      "c": 1,
+      "m": 1,
+      "r": 1
+     }
+    ],
+    "live": [],
+    "working": false
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "30000001",
+      "k": "u",
+      "x": "Is the widget right now?"
+     },
+     {
+      "d": "30000002.0",
+      "k": "g",
+      "c": 1
+     }
+    ],
+    "live": [],
+    "working": false
+   }
   }
  ],
  "cuts": [

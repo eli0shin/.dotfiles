@@ -211,6 +211,14 @@ test("an empty conversation waits with h=0, and a run that ended in an error say
   assert.equal((await get("new")).t.e, undefined);
 });
 
+test("/tree to an entry that shows nothing sends the open group again", async (t) => {
+  const { query, record, answer, name } = examples.other[2];
+  const { session, get } = await feedOn(t);
+  session.entries = record.entries;
+  session.leaf = record.leaf;
+  assert.deepEqual(withoutClock(await get(`new?${new URLSearchParams(query)}`)), withoutClock(answer), name);
+});
+
 test("cuts, pages and broken characters are as in the examples", () => {
   for (const { unit, times, x_units, xa } of examples.cuts) {
     const made = cut(unit.repeat(times), 20_000, "x");
