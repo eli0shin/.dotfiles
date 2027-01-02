@@ -1,0 +1,2919 @@
+{
+ "about": "Examples for protocol.md. Made by protocol-examples.mjs; don't edit by hand. `stdout` is exactly what machine.exec answers (base64); `answer` is it unpacked. `shows` is Horde's list after the answer, where {\"hole\":1} marks missing messages.",
+ "version": 1,
+ "label": {
+  "key": "dotfiles.pi_chat",
+  "cases": [
+   {
+    "value": "1 019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47 /home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "versions": [
+     1
+    ],
+    "session": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "socket": "/home/eli/.local/state/pi-chat/4f1c9a02.sock"
+   },
+   {
+    "value": "1,2 019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47 /Users/some one/.local/state/pi-chat/0a1b2c3d.sock",
+    "versions": [
+     1,
+     2
+    ],
+    "session": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "socket": "/Users/some one/.local/state/pi-chat/0a1b2c3d.sock"
+   },
+   {
+    "value": "7 019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47 /home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "versions": [
+     7
+    ],
+    "session": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "socket": "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "note": "No version in common: no chat, the terminal as now"
+   },
+   {
+    "value": "1 /home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "invalid": true
+   },
+   {
+    "value": "",
+    "invalid": true
+   },
+   {
+    "value": "1 019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47 relative.sock",
+    "invalid": true
+   }
+  ]
+ },
+ "record": {
+  "about": "Pi's whole record. Each `new` step says where Pi was in it: entries up to `upTo` exist and `leaf` is the current end.",
+  "session": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+  "sizes": {
+   "1000000e.1": [
+    1600,
+    1000
+   ],
+   "1000000e.2": [
+    1600,
+    1000
+   ]
+  },
+  "entries": [
+   {
+    "type": "model_change",
+    "id": "10000001",
+    "parentId": null,
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "provider": "anthropic",
+    "modelId": "claude"
+   },
+   {
+    "type": "message",
+    "id": "10000002",
+    "parentId": "10000001",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+      }
+     ],
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000003",
+    "parentId": "10000002",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "The times may be read as local time."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "read",
+       "arguments": {
+        "path": "src/tide/parse.ts"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "bash",
+       "arguments": {
+        "command": "npm test -- src/tide/case-1.test.ts src/tide/case-2.test.ts src/tide/case-3.test.ts src/tide/case-4.test.ts src/tide/case-5.test.ts src/tide/case-6.test.ts src/tide/case-7.test.ts src/tide/case-8.test.ts src/tide/case-9.test.ts src/tide/case-10.test.ts src/tide/case-11.test.ts src/tide/case-12.test.ts src/tide/case-13.test.ts src/tide/case-14.test.ts src/tide/case-15.test.ts src/tide/case-16.test.ts src/tide/case-17.test.ts src/tide/case-18.test.ts src/tide/case-19.test.ts src/tide/case-20.test.ts src/tide/case-21.test.ts src/tide/case-22.test.ts src/tide/case-23.test.ts src/tide/case-24.test.ts src/tide/case-25.test.ts src/tide/case-26.test.ts src/tide/case-27.test.ts src/tide/case-28.test.ts src/tide/case-29.test.ts src/tide/case-30.test.ts src/tide/case-31.test.ts src/tide/case-32.test.ts src/tide/case-33.test.ts src/tide/case-34.test.ts src/tide/case-35.test.ts src/tide/case-36.test.ts src/tide/case-37.test.ts src/tide/case-38.test.ts src/tide/case-39.test.ts src/tide/case-40.test.ts"
+       }
+      }
+     ],
+     "stopReason": "toolUse",
+     "timestamp": 1798866300000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000004",
+    "parentId": "10000003",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "read",
+     "content": [
+      {
+       "type": "text",
+       "text": "const at = new Date(row.time)"
+      }
+     ],
+     "isError": false,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000005",
+    "parentId": "10000004",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "bash",
+     "content": [
+      {
+       "type": "text",
+       "text": "test 1 ... ok (src/tide/parse.test.ts)\ntest 2 ... ok (src/tide/parse.test.ts)\ntest 3 ... ok (src/tide/parse.test.ts)\ntest 4 ... ok (src/tide/parse.test.ts)\ntest 5 ... ok (src/tide/parse.test.ts)\ntest 6 ... ok (src/tide/parse.test.ts)\ntest 7 ... ok (src/tide/parse.test.ts)\ntest 8 ... ok (src/tide/parse.test.ts)\ntest 9 ... ok (src/tide/parse.test.ts)\ntest 10 ... ok (src/tide/parse.test.ts)\ntest 11 ... ok (src/tide/parse.test.ts)\ntest 12 ... ok (src/tide/parse.test.ts)\ntest 13 ... ok (src/tide/parse.test.ts)\ntest 14 ... ok (src/tide/parse.test.ts)\ntest 15 ... ok (src/tide/parse.test.ts)\ntest 16 ... ok (src/tide/parse.test.ts)\ntest 17 ... ok (src/tide/parse.test.ts)\ntest 18 ... ok (src/tide/parse.test.ts)\ntest 19 ... ok (src/tide/parse.test.ts)\ntest 20 ... ok (src/tide/parse.test.ts)\ntest 21 ... ok (src/tide/parse.test.ts)\ntest 22 ... ok (src/tide/parse.test.ts)\ntest 23 ... ok (src/tide/parse.test.ts)\ntest 24 ... ok (src/tide/parse.test.ts)\ntest 25 ... ok (src/tide/parse.test.ts)\ntest 26 ... ok (src/tide/parse.test.ts)\ntest 27 ... ok (src/tide/parse.test.ts)\ntest 28 ... ok (src/tide/parse.test.ts)\ntest 29 ... ok (src/tide/parse.test.ts)\ntest 30 ... ok (src/tide/parse.test.ts)\ntest 31 ... ok (src/tide/parse.test.ts)\ntest 32 ... ok (src/tide/parse.test.ts)\ntest 33 ... ok (src/tide/parse.test.ts)\ntest 34 ... ok (src/tide/parse.test.ts)\ntest 35 ... ok (src/tide/parse.test.ts)\ntest 36 ... ok (src/tide/parse.test.ts)\ntest 37 ... ok (src/tide/parse.test.ts)\ntest 38 ... ok (src/tide/parse.test.ts)\ntest 39 ... ok (src/tide/parse.test.ts)\ntest 40 ... ok (src/tide/parse.test.ts)\ntest 41 ... ok (src/tide/parse.test.ts)\ntest 42 ... ok (src/tide/parse.test.ts)\ntest 43 ... ok (src/tide/parse.test.ts)\ntest 44 ... ok (src/tide/parse.test.ts)\ntest 45 ... ok (src/tide/parse.test.ts)\ntest 46 ... ok (src/tide/parse.test.ts)\ntest 47 ... ok (src/tide/parse.test.ts)\ntest 48 ... ok (src/tide/parse.test.ts)\ntest 49 ... ok (src/tide/parse.test.ts)\ntest 50 ... ok (src/tide/parse.test.ts)\ntest 51 ... ok (src/tide/parse.test.ts)\ntest 52 ... ok (src/tide/parse.test.ts)\ntest 53 ... ok (src/tide/parse.test.ts)\ntest 54 ... ok (src/tide/parse.test.ts)\ntest 55 ... ok (src/tide/parse.test.ts)\ntest 56 ... ok (src/tide/parse.test.ts)\ntest 57 ... ok (src/tide/parse.test.ts)\ntest 58 ... ok (src/tide/parse.test.ts)\ntest 59 ... ok (src/tide/parse.test.ts)\ntest 60 ... ok (src/tide/parse.test.ts)"
+      }
+     ],
+     "isError": true,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000006",
+    "parentId": "10000005",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<hc from=\"t2y5\">\nThe station table is in docs/stations.md\n</hc>"
+      }
+     ],
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000007",
+    "parentId": "10000006",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+      }
+     ],
+     "stopReason": "stop",
+     "timestamp": 1798866320000
+    }
+   },
+   {
+    "type": "compaction",
+    "id": "10000008",
+    "parentId": "10000007",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "summary": "Found why the tide chart is an hour early.",
+    "firstKeptEntryId": "10000007",
+    "tokensBefore": 182000
+   },
+   {
+    "type": "message",
+    "id": "10000009",
+    "parentId": "10000008",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "bashExecution",
+     "command": "git status --short",
+     "output": " M src/tide/parse.ts",
+     "exitCode": 0,
+     "cancelled": false,
+     "truncated": false,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000a",
+    "parentId": "10000009",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<skill name=\"shots\" location=\"/home/eli/.agents/skills/shots/SKILL.md\">\nHow to take pictures of the app.\n</skill>\n\nConvert them, and show me the chart in the dark."
+      }
+     ],
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000b",
+    "parentId": "1000000a",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "I’ll convert the times as they come in."
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "edit",
+       "arguments": {
+        "path": "src/tide/parse.ts",
+        "edits": []
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c4",
+       "name": "write",
+       "arguments": {
+        "path": "src/chart/dark.css",
+        "content": ".chart { background: #15202b }\n"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c5",
+       "name": "shot",
+       "arguments": {
+        "dark": true
+       }
+      }
+     ],
+     "stopReason": "toolUse",
+     "timestamp": 1798866400000
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000c",
+    "parentId": "1000000b",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c3",
+     "toolName": "edit",
+     "content": [
+      {
+       "type": "text",
+       "text": "Edited src/tide/parse.ts"
+      }
+     ],
+     "isError": false,
+     "timestamp": 1798867200000,
+     "details": {
+      "diff": "-1 const at = new Date(row.time)\n+1 const at = fromStandardTime(row.time, station.zone)",
+      "patch": ""
+     }
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000d",
+    "parentId": "1000000c",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c4",
+     "toolName": "write",
+     "content": [
+      {
+       "type": "text",
+       "text": "Wrote 31 bytes"
+      }
+     ],
+     "isError": false,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000e",
+    "parentId": "1000000d",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c5",
+     "toolName": "shot",
+     "content": [
+      {
+       "type": "text",
+       "text": "2 pictures"
+      },
+      {
+       "type": "image",
+       "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+       "mimeType": "image/png"
+      },
+      {
+       "type": "image",
+       "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+       "mimeType": "image/png"
+      }
+     ],
+     "isError": false,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "1000000f",
+    "parentId": "1000000e",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "**Both are done.** All 60 tests pass."
+      }
+     ],
+     "stopReason": "stop",
+     "timestamp": 1798866500000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000010",
+    "parentId": "1000000f",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Good. Fix the widget too."
+      }
+     ],
+     "timestamp": 1798867200000,
+     "hordeId": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000011",
+    "parentId": "10000010",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c6",
+       "name": "read",
+       "arguments": {
+        "path": "src/widget/parse.ts"
+       }
+      }
+     ],
+     "stopReason": "toolUse",
+     "timestamp": 1798867202000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000012",
+    "parentId": "10000011",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c6",
+     "toolName": "read",
+     "content": [
+      {
+       "type": "text",
+       "text": "export function parse() {}"
+      }
+     ],
+     "isError": false,
+     "timestamp": 1798867200000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000013",
+    "parentId": "10000012",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "The widget had its own copy of the parser, so the fix never reached it."
+      },
+      {
+       "type": "thinking",
+       "thinking": "Check the widget’s time as well."
+      },
+      {
+       "type": "text",
+       "text": "I’ve moved both to one file, and the widget now shows **7:42** too."
+      }
+     ],
+     "stopReason": "stop",
+     "timestamp": 1798867204000
+    }
+   },
+   {
+    "type": "message",
+    "id": "10000014",
+    "parentId": "10000007",
+    "timestamp": "2027-01-02T05:20:00.000Z",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Store the zone with each station instead."
+      }
+     ],
+     "timestamp": 1798867200000
+    }
+   }
+  ]
+ },
+ "conversation": [
+  {
+   "name": "Opening with nothing saved: the newest three",
+   "call": "new",
+   "query": {
+    "n": "3"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?n=3"
+   ],
+   "timeout": 10,
+   "code": 0,
+   "answer": {
+    "a": null,
+    "more": 1,
+    "i": [
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "h": "1000000f",
+    "t": {
+     "v": "44136f",
+     "now": 1798867200000
+    }
+   },
+   "stdout": "bU9LDoIwEL3KZJakIQUJane68wyGRdVRiNAaWn8hJF7D63kSh8a4QGfzpm/evNfpUKMy57oW2NiWUCUCK1TrDneoMJGhNrFEgUcmNOONcfV6POsattZcqPXgSwJfNeRAu+Fx50lDUJkYezGySj5WB0bOSwVuQ+ppnEpBeuVhLqXAkhtmR34Up/9ExUi2/7kgipbWl6Bbgp01FEcRLPiiXIIn5x2ctHP8+yJ4fm142aPq8MJcliWTfGCMHfKn89ksn6ZB1/dv",
+   "record": {
+    "upTo": "1000000f",
+    "leaf": "1000000f",
+    "live": null,
+    "status": {}
+   },
+   "shows": {
+    "items": [
+     {
+      "hole": 1
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "Older messages: three before the oldest one shown",
+   "call": "old",
+   "query": {
+    "before": "1000000b.0",
+    "n": "3"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/old?before=1000000b.0&n=3"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "i": [
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     }
+    ],
+    "more": 1
+   },
+   "stdout": "XY3BCsIwEER/ZVk8pmI91V79DPEQTDChJIFka8XSf3dSctG9zM7sPHZlz+NtZcMj96d9BlY8wX6ggqUfzkg39VO6tFKEvqEHenqhIlrmQl1XXMqCUwL+R+pGzo28pviyWUicDYp0NAR4oWBrQg+ncfNxN0bn6QisVB4tKbzdFYeUbf3zBQ==",
+   "shows": {
+    "items": [
+     {
+      "hole": 1
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "Older messages: the rest, back to the start",
+   "call": "old",
+   "query": {
+    "before": "10000008"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/old?before=10000008"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "i": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     }
+    ]
+   },
+   "stdout": "XY9NqgIxEISvUvRyGII/C2E2LoR3grd7CDZJdIJj8sgPOshcQLyDV/QItoMI2osqGj66qs/kqPk7k6GGppNxZlTTXtYifhL/bS2yMxa65ZjhEtijDSXCcux6JOe1EELpLuh9enJ+Z43CSsA+FGydNwgl49j2Sxrqj7i5mrwCd+KRmmlNetSD6Be8eMP8aldVP6HIeZdVVWHzzzFZldMG0bJJSJm94Wjkg4MFJ0hF7sZN4X67XmhYDw8=",
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "Waiting: nothing new in 25 seconds",
+   "call": "new",
+   "query": {
+    "h": "1000000f",
+    "t": "44136f",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=1000000f&t=44136f&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {},
+   "stdout": "q64FAA==",
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "Sending a message",
+   "call": "send",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/send"
+   ],
+   "input": "eyJzIjoiMDE5YjdjMWUtNTJhYS03YzMxLTlkMGUtM2IxZjZhMmM4ZTQ3IiwibiI6IjAxSkdIWDRUOVFLM1Y3TTJDOEI1TjZQMFJTIiwieCI6Ikdvb2QuIEZpeCB0aGUgd2lkZ2V0IHRvby4ifQ==",
+   "body": {
+    "s": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+    "x": "Good. Fix the widget too."
+   },
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "st": "held"
+   },
+   "stdout": "q1YqLlGyUspIzUlRqgUA"
+  },
+  {
+   "name": "Sending it again, because the first answer was lost",
+   "call": "send",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/send"
+   ],
+   "input": "eyJzIjoiMDE5YjdjMWUtNTJhYS03YzMxLTlkMGUtM2IxZjZhMmM4ZTQ3IiwibiI6IjAxSkdIWDRUOVFLM1Y3TTJDOEI1TjZQMFJTIiwieCI6Ikdvb2QuIEZpeCB0aGUgd2lkZ2V0IHRvby4ifQ==",
+   "body": {
+    "s": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+    "x": "Good. Fix the widget too."
+   },
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "st": "held"
+   },
+   "stdout": "q1YqLlGyUspIzUlRqgUA"
+  },
+  {
+   "name": "The message is with Pi, not yet in the conversation",
+   "call": "new",
+   "query": {
+    "h": "1000000f",
+    "t": "44136f",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=1000000f&t=44136f&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "t": {
+     "v": "85fdef",
+     "now": 1798867200000,
+     "w": 1798867201000,
+     "q": [
+      {
+       "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+       "x": "Good. Fix the widget too."
+      }
+     ]
+    }
+   },
+   "stdout": "q1YqUbKqVipTslKyME1LSU1T0lHKyy9XsjI0t7SwMDM3MgABHSVkEUOwSKGSVXS1Uh5Qo4Ghl7tHhEmIZaC3cZi5r5GzhZOpn1mAQVAw0LAKoAL3/PwUPQW3zAqFkoxUhfLMlPTUEoWS/Hw9pdrY2loA",
+   "record": {
+    "upTo": "1000000f",
+    "leaf": "1000000f",
+    "live": null,
+    "status": {
+     "w": 1798867201000,
+     "q": [
+      {
+       "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+       "x": "Good. Fix the widget too."
+      }
+     ]
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     }
+    ],
+    "live": [],
+    "working": true
+   }
+  },
+  {
+   "name": "It is in the conversation, with its ID",
+   "call": "new",
+   "query": {
+    "h": "1000000f",
+    "t": "85fdef",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=1000000f&t=85fdef&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "1000000f.0",
+    "i": [
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     }
+    ],
+    "h": "10000010",
+    "t": {
+     "v": "39e52b",
+     "now": 1798867200000,
+     "w": 1798867201000
+    }
+   },
+   "stdout": "q1ZKVLJSMjQAgzQ9AyUdpUwlq+hqpRS4sCFIMBvILQXSFUDaPT8/RU/BLbNCoSQjVaE8MyU9tUShJD9fDyifB5Q3MPRy94gwCbEM9DYOM/c1crZwMvUzCzAIClaqjdVRykA1uUTJqlqpDChmbJlqapQEMiO/XMnK0NzSwsLM3AisUEcJWQSkubYWAA==",
+   "record": {
+    "upTo": "10000010",
+    "leaf": "10000010",
+    "live": null,
+    "status": {
+     "w": 1798867201000
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     }
+    ],
+    "live": [],
+    "working": true
+   }
+  },
+  {
+   "name": "Sending it a third time",
+   "call": "send",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/send"
+   ],
+   "input": "eyJzIjoiMDE5YjdjMWUtNTJhYS03YzMxLTlkMGUtM2IxZjZhMmM4ZTQ3IiwibiI6IjAxSkdIWDRUOVFLM1Y3TTJDOEI1TjZQMFJTIiwieCI6Ikdvb2QuIEZpeCB0aGUgd2lkZ2V0IHRvby4ifQ==",
+   "body": {
+    "s": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+    "x": "Good. Fix the widget too."
+   },
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "st": "in",
+    "d": "10000010"
+   },
+   "stdout": "q1YqLlGyUsrMU9JRSgEyDA1AwNBAqRYA"
+  },
+  {
+   "name": "Pi reads a file: a new group",
+   "call": "new",
+   "query": {
+    "h": "10000010",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000010&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "10000010",
+    "i": [
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "h": "10000011"
+   },
+   "stdout": "q1ZKVLJSMjQAAUMDJR2lTCWr6GqlFISgoR5IOBsokA6ki5SsDGtjdZQykBQo1QIA",
+   "record": {
+    "upTo": "10000011",
+    "leaf": "10000011",
+    "live": null,
+    "status": {
+     "w": 1798867201000
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "live": [],
+    "working": true
+   }
+  },
+  {
+   "name": "The read is finished: the same group again",
+   "call": "new",
+   "query": {
+    "h": "10000011",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000011&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "10000010",
+    "i": [
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "h": "10000012"
+   },
+   "stdout": "q1ZKVLJSMjQAAUMDJR2lTCWr6GqlFISgoR5IOBsokA6ki5SsDGtjdZQyEAqMlGoB",
+   "record": {
+    "upTo": "10000012",
+    "leaf": "10000012",
+    "live": null,
+    "status": {
+     "w": 1798867201000
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "live": [],
+    "working": true
+   }
+  },
+  {
+   "name": "A reply starts",
+   "call": "new",
+   "query": {
+    "h": "10000012",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000012&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "l": {
+     "m": "1798867204000",
+     "p": [
+      {
+       "b": 0,
+       "o": 0,
+       "n": 46,
+       "x": "The widget had its own copy of the parser, so "
+      }
+     ]
+    }
+   },
+   "stdout": "HcrBDoIwEEXRX3l56y5GQwDnO9wRFihVSIBpaBM0Tf9d4uZuzs1cqJkrlZfm1rZ1c5VKROgYqF3mgyqO9u9GrWrHzznfJ49jHt8+YRpGzCnCjg1PC1/YC+nkMOzR7w7RwNKX8gM=",
+   "record": {
+    "upTo": "10000012",
+    "leaf": "10000012",
+    "live": {
+     "m": "1798867204000",
+     "p": [
+      [
+       0,
+       "The widget had its own copy of the parser, so "
+      ]
+     ]
+    },
+    "status": {
+     "w": 1798867201000
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "live": [
+     "The widget had its own copy of the parser, so "
+    ],
+    "working": true
+   }
+  },
+  {
+   "name": "More of the reply: the rest of one text, and the start of the next",
+   "call": "new",
+   "query": {
+    "h": "10000012",
+    "l": "1798867204000.0.46",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000012&l=1798867204000.0.46&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "l": {
+     "m": "1798867204000",
+     "p": [
+      {
+       "b": 0,
+       "o": 46,
+       "n": 71,
+       "x": "the fix never reached it."
+      },
+      {
+       "b": 2,
+       "o": 0,
+       "n": 11,
+       "x": "I’ve moved "
+      }
+     ]
+    }
+   },
+   "stdout": "LcvBCYNAEAXQVoZ/HsKsiGumA2sQDyaZoBA1iCzCsmAbaS+VRJbc34t4QSMmKJy/1nXlCylFBIw3tI24QYWxQMuKMUO9Y+yn3gaj57jTbMFWWq2/D/agcbsgcV5FXpKT+6fme3yC0bSE0yJ1Kf0A",
+   "record": {
+    "upTo": "10000012",
+    "leaf": "10000012",
+    "live": {
+     "m": "1798867204000",
+     "p": [
+      [
+       0,
+       "The widget had its own copy of the parser, so the fix never reached it."
+      ],
+      [
+       2,
+       "I’ve moved "
+      ]
+     ]
+    },
+    "status": {
+     "w": 1798867201000
+    }
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ],
+    "live": [
+     "The widget had its own copy of the parser, so the fix never reached it.",
+     "I’ve moved "
+    ],
+    "working": true
+   }
+  },
+  {
+   "name": "The reply is finished: only what was missing of it",
+   "call": "new",
+   "query": {
+    "h": "10000012",
+    "l": "1798867204000.2.11",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000012&l=1798867204000.2.11&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "10000011.0",
+    "i": [
+     {
+      "d": "10000013.0",
+      "k": "a",
+      "x": "",
+      "from": 71
+     },
+     {
+      "d": "10000013.2",
+      "k": "a",
+      "x": "both to one file, and the widget now shows **7:42** too.",
+      "from": 11
+     }
+    ],
+    "h": "10000013",
+    "l": null,
+    "t": {
+     "v": "44136f",
+     "now": 1798867200000
+    }
+   },
+   "stdout": "XY1NDoIwEIWvMpll0xAGCMVexbjAUCyxdhKpYkJ6d0cWapjNl7yfeSv2aJHKzxEVJWqc0B5XHH5yvclXEXrhSygY73xDayjrXbbaZc+cPCQGjg7GKTgNfRwgeQfLNFxcgsgLzJ6XGZQytqmUkjgX3w2ifNLo/zbECmjjIwSNCe2KTzGbhup2FEv+Sckcuq411dbI+Q0=",
+   "record": {
+    "upTo": "10000013",
+    "leaf": "10000013",
+    "live": null,
+    "status": {}
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     },
+     {
+      "d": "10000013.0",
+      "k": "a",
+      "x": "The widget had its own copy of the parser, so the fix never reached it."
+     },
+     {
+      "d": "10000013.2",
+      "k": "a",
+      "x": "I’ve moved both to one file, and the widget now shows **7:42** too."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "/tree in Pi: the conversation goes on from an earlier message",
+   "call": "new",
+   "query": {
+    "h": "10000013",
+    "t": "44136f",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000013&t=44136f&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": "10000003.0",
+    "i": [
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000014",
+      "k": "u",
+      "x": "Store the zone with each station instead."
+     }
+    ],
+    "h": "10000014"
+   },
+   "stdout": "TY1BCsIwEEWvMswylNCiIPQAXsClCB2agQRrIskUxdILiHfwih7BGAr2bz7/Ld6fkLDFpi7Z6BordNgeJzR/vCv4nAHlvudWah9Gb8CJVgq6K8XEWlIHkckkSELeUDQg7sJACYbQ01CWhs/79cS5Wj8028U/Lv6DhMggluERPMPNiQWm3v7M4oIH55PkK43zqUK7Fs1f",
+   "record": {
+    "upTo": "10000014",
+    "leaf": "10000014",
+    "live": null,
+    "status": {}
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000014",
+      "k": "u",
+      "x": "Store the zone with each station instead."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  }
+ ],
+ "away": [
+  {
+   "name": "Back after a while: two newest, with a hole after what was saved",
+   "call": "new",
+   "query": {
+    "h": "10000007",
+    "t": "44136f",
+    "n": "2"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=10000007&t=44136f&n=2"
+   ],
+   "timeout": 10,
+   "code": 0,
+   "answer": {
+    "a": "10000007.0",
+    "more": 1,
+    "i": [
+     {
+      "d": "10000013.0",
+      "k": "a",
+      "x": "The widget had its own copy of the parser, so the fix never reached it."
+     },
+     {
+      "d": "10000013.2",
+      "k": "a",
+      "x": "I’ve moved both to one file, and the widget now shows **7:42** too."
+     }
+    ],
+    "h": "10000013"
+   },
+   "stdout": "XY7BCoMwDIZfJeRYiqgbCH2D3XcbO3QaV9lspC3qEGGvsdfbk6zKGMNcfpI/+b9MqFFhlq5VJClKbNkRqkxig+o0YfXzs93q3+JARx2jHg3B0FRXCmB0BU3wwIOFkrsHcA0h2p12npwEz2tbNyNY6smBI10aWo4SnOUGlG9Ah/fz1RO03MeLCwcDgYHtkncnCdpWa/r3F8sDeMODByEKtc+FiOscMWeJ5g+D8wc=",
+   "had": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     }
+    ],
+    "live": [],
+    "working": false
+   },
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "hole": 1
+     },
+     {
+      "d": "10000013.0",
+      "k": "a",
+      "x": "The widget had its own copy of the parser, so the fix never reached it."
+     },
+     {
+      "d": "10000013.2",
+      "k": "a",
+      "x": "I’ve moved both to one file, and the widget now shows **7:42** too."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  },
+  {
+   "name": "The hole is filled",
+   "call": "old",
+   "query": {
+    "before": "10000013.0",
+    "after": "10000007.0"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/old?before=10000013.0&after=10000007.0"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "i": [
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     }
+    ]
+   },
+   "stdout": "bVHdSsMwFH6VQ/CqZCGtWrveuYHzB8U/RJBdxDa2YWsymsxOx8DX8PV8Ek9LUUzNzcnJ95OcL1uiSPq0JTlJSci7lRBKFti+Y3W4CZMIT3f0D2nckzTWDdY9KJQD64RbWxiNbGlqh5BBuacUvXLdK6dGv8ragStlRUHoHFDcQCXbE8hKgZjSXZOLesFQZls9spwlnvkz47296O3Pvj4+l0vIfm8BpyppQdi2eUMEr1KaDa3C3qrAKkkaUZLhOJSs/MRkR20QjDmnpMTNMDHJov9Ic4/2MpggCCbGlSBqDMBoyYIAjnGimIOT1llYCWv914fcS3lmTM7gRG26BBqVFxLDMKaNUyPOw/PZ6ePB/fjmYv/h6DKaJpPDq/ia3975zuHPA9tc6vaD57tv",
+   "shows": {
+    "items": [
+     {
+      "d": "10000002",
+      "k": "u",
+      "x": "The tide chart is an hour early since the clocks changed. Can you find out why?"
+     },
+     {
+      "d": "10000003.0",
+      "k": "g",
+      "r": 1,
+      "c": 1,
+      "m": 1
+     },
+     {
+      "d": "10000007.0",
+      "k": "a",
+      "x": "**Found it.** `parse.ts` reads standard time as local time. 🌊"
+     },
+     {
+      "d": "10000008",
+      "k": "z",
+      "tk": 182000
+     },
+     {
+      "d": "10000009",
+      "k": "n",
+      "x": "$ git status --short",
+      "o": 1
+     },
+     {
+      "d": "1000000a",
+      "k": "u",
+      "x": "Convert them, and show me the chart in the dark.",
+      "sk": "shots"
+     },
+     {
+      "d": "1000000b.0",
+      "k": "a",
+      "x": "I’ll convert the times as they come in."
+     },
+     {
+      "d": "1000000b.1",
+      "k": "g",
+      "e": 2,
+      "c": 1,
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     },
+     {
+      "d": "1000000f.0",
+      "k": "a",
+      "x": "**Both are done.** All 60 tests pass."
+     },
+     {
+      "d": "10000010",
+      "k": "u",
+      "x": "Good. Fix the widget too.",
+      "n": "01JGHX4T9QK3V7M2C8B5N6P0RS"
+     },
+     {
+      "d": "10000011.0",
+      "k": "g",
+      "r": 1
+     },
+     {
+      "d": "10000013.0",
+      "k": "a",
+      "x": "The widget had its own copy of the parser, so the fix never reached it."
+     },
+     {
+      "d": "10000013.2",
+      "k": "a",
+      "x": "I’ve moved both to one file, and the widget now shows **7:42** too."
+     }
+    ],
+    "live": [],
+    "working": false
+   }
+  }
+ ],
+ "details": [
+  {
+   "name": "Opening a group: a thought, a read, a command and a notice",
+   "call": "open",
+   "query": {
+    "d": "10000003.0"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/open?d=10000003.0"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "r": [
+     {
+      "d": "10000003.0",
+      "k": "h",
+      "x": "The times may be read as local time."
+     },
+     {
+      "d": "10000003.1",
+      "k": "t",
+      "t": "read",
+      "x": "src/tide/parse.ts",
+      "o": "const at = new Date(row.time)"
+     },
+     {
+      "d": "10000003.2",
+      "k": "t",
+      "t": "bash",
+      "x": "npm test -- src/tide/case-1.test.ts src/tide/case-2.test.ts src/tide/case-3.test.ts src/tide/case-4.test.ts src/tide/case-5.test.ts src/tide/case-6.test.ts src/tide/case-7.test.ts src/tide/case-8.test.ts src/tide/case-9.test.ts src/tide/case-10.test.ts src/tide/case-11.test.ts src/tide/case-12.test.ts src/tide/case-13.test.ts src/tide/case-14.test.ts src/tide/case-15.test.ts src/tide/case-16.test.ts src/tide/case-17.test.ts src/tide/case-18.test.ts src/tide/case-19.test.ts src/tide/case-20.test.ts src/tide/case-21.test.ts src/tide/case-22.test.ts src/tide/case-23.test.ts src/tide/case-24.test.",
+      "xa": 1002,
+      "o": "test 1 ... ok (src/tide/parse.test.ts)\ntest 2 ... ok (src/tide/parse.test.ts)\ntest 3 ... ok (src/tide/parse.test.ts)\ntest 4 ... ok (src/tide/parse.test.ts)\ntest 5 ... ok (src/tide/parse.test.ts)\ntest 6 ... ok (src/tide/parse.test.ts)\ntest 7 ... ok (src/tide/parse.test.ts)\ntest 8 ... ok (src/tide/parse.test.ts)\ntest 9 ... ok (src/tide/parse.test.ts)\ntest 10 ... ok (src/tide/parse.test.ts)\ntest 11 ... ok (src/tide/parse.test.ts)\ntest 12 ... ok (src/tide/parse.test.ts)\ntest 13 ... ok (src/tide/parse.test.ts)\ntest 14 ... ok (src/tide/parse.test.ts)\ntest 15 ... ok (src/tide/parse.test.ts)\ntest 16 ... ok (src/tide/parse.test.ts)\ntest 17 ... ok (src/tide/parse.test.ts)\ntest 18 ... ok (src/tide/parse.test.ts)\ntest 19 ... ok (src/tide/parse.test.ts)\ntest 20 ... ok (src/tide/parse.test.ts)\ntest 21 ... ok (src/tide/parse.test.ts)\ntest 22 ... ok (src/tide/parse.test.ts)\ntest 23 ... ok (src/tide/parse.test.ts)\ntest 24 ... ok (src/tide/parse.test.ts)\ntest 25 ... ok (src/tide/parse.test.ts)\ntest 26 ... ok (src/tide/parse.test.ts)\ntest 27 ... ok (src/tide/parse.test.ts)\ntest 28 ... ok (src/tide/parse.test.ts)\ntest 29 ... ok (src/tide/parse.test.ts)\ntest 30 ... ok (src/tide/parse.test.ts)\ntest 31 ... ok (src/tide/parse.test.ts)\ntest 32 ... ok (src/tide/parse.test.ts)\ntest 33 ... ok (src/tide/parse.test.ts)\ntest 34 ... ok (src/tide/parse.test.ts)\ntest 35 ... ok (src/tide/parse.test.ts)\ntest 36 ... ok (src/tide/parse.test.ts)\ntest 37 ... ok (src/tide/parse.test.ts)\ntest 38 ... ok (src/tide/pars",
+      "oa": 2390,
+      "er": 1
+     },
+     {
+      "d": "10000006",
+      "k": "m",
+      "t": "hc",
+      "x": "from t2y5\nThe station table is in docs/stations.md"
+     }
+    ]
+   },
+   "stdout": "jZbNTsMwEIRfZeUTSK2bXdNfiRuPwI1ycBOjRm0SFFsCVPXdcUrgELTS5GJpPN3t6Ns2ezG92b1cTGV2hovb42xhZuaUhWM+P/P5fAyU6iZEavwXHQL1wVfkI5270p9vV9ZcZ5MqPFZJ+Uz5HD40Fox9uUh1FRbvvo/Bppj1Lutl18ZEPtEjteGDnnwKd333YYcO9/87yKTDwcffr9y+N5RCLjaf01+30scwZzvouedEF0V3iv6g6EtFXyn6WtE3ir5VdC60Cy0xa5FZy8xaaNZSsxabtdysBWctuWjJRWWtJRctuYzJh/HyZpdHUH5G9jZkTNZa6k50N53sn2L3+/bmE9DnQN8D6FuCvhXoW4O+Dejbgj4uUCNKhFEkjDJhFAqjVBjFwigXRsEwSkZQMgL/VlAygpIRlIygZAQlIygZQckISsahZBxKxsF/YygZh5JxKBmHknEoGaeQGVaX/EYQty1mJuRtiid7ymrcUppxSzmW447y1nd5SZGv5b4dNqyYfKq7lpI/nAPVkeqWqq6Mi/Ei2qYy19frNw=="
+  },
+  {
+   "name": "Opening a group: an edit, a new file and pictures",
+   "call": "open",
+   "query": {
+    "d": "1000000b.1"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/open?d=1000000b.1"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "r": [
+     {
+      "d": "1000000b.1",
+      "k": "t",
+      "t": "edit",
+      "x": "src/tide/parse.ts",
+      "o": "-1 const at = new Date(row.time)\n+1 const at = fromStandardTime(row.time, station.zone)",
+      "df": 1
+     },
+     {
+      "d": "1000000b.2",
+      "k": "t",
+      "t": "write",
+      "x": "src/chart/dark.css",
+      "o": ".chart { background: #15202b }\n"
+     },
+     {
+      "d": "1000000b.3",
+      "k": "t",
+      "t": "shot",
+      "x": "{\"dark\":true}",
+      "o": "2 pictures",
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     }
+    ]
+   },
+   "stdout": "ZVDLTsQwDPwVy1xYUdIHYg+VuPEHcKMc0sRLo2qTKnFVRNV/x61YBN3k4NFo5BnPjBHrtxkt1lgW22tViRn2QrBMlknWrfBTYIomZ2cpH3RMpDgJH4S/L8EEnxg0wxN4muBZM93GMCl2Zzo0/u6f4hTD+YW1tzraVxH8KjNIrNkFr76Cp4OstyesyyXbZax2GafomP6ENJ2OnMv6Xpl0Sak2FmZotek/Yhi9reGmfKyKqoWl8Xhl87CzSV24VDE3uK5vsOY40vJjUcHgDI+RVs9h3y1t3U5y0LEoMuwECLtzpe24K9G7/G8="
+  },
+  {
+   "name": "An open group that grew: from the last row shown",
+   "call": "open",
+   "query": {
+    "d": "1000000b.1",
+    "from": "1000000b.2"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/open?d=1000000b.1&from=1000000b.2"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "r": [
+     {
+      "d": "1000000b.2",
+      "k": "t",
+      "t": "write",
+      "x": "src/chart/dark.css",
+      "o": ".chart { background: #15202b }\n"
+     },
+     {
+      "d": "1000000b.3",
+      "k": "t",
+      "t": "shot",
+      "x": "{\"dark\":true}",
+      "o": "2 pictures",
+      "p": [
+       {
+        "d": "1000000e.1",
+        "w": 1600,
+        "h": 1000
+       },
+       {
+        "d": "1000000e.2",
+        "w": 1600,
+        "h": 1000
+       }
+      ]
+     }
+    ]
+   },
+   "stdout": "ZY/BCoMwDIZfpWTXUtuO7dBXmTtoLVMElTTioPTdF4unLjnk50/IlyRAcK8EAzgwukSvLEiY2SCuxPXAiQLrL+uIvvFjh9QMHc7Kx8iNlRuquCKJvvPzB9d9GZy4mYfVthe5XSDLCnOvMHFc6aKkFs71LTjCPeQLYcU2edoxnMytvjsow/YBzjy1ljCyYLeihvLc39Cb8wc="
+  },
+  {
+   "name": "All of one result",
+   "call": "full",
+   "query": {
+    "d": "10000003.2"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/full?d=10000003.2"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "x": "npm test -- src/tide/case-1.test.ts src/tide/case-2.test.ts src/tide/case-3.test.ts src/tide/case-4.test.ts src/tide/case-5.test.ts src/tide/case-6.test.ts src/tide/case-7.test.ts src/tide/case-8.test.ts src/tide/case-9.test.ts src/tide/case-10.test.ts src/tide/case-11.test.ts src/tide/case-12.test.ts src/tide/case-13.test.ts src/tide/case-14.test.ts src/tide/case-15.test.ts src/tide/case-16.test.ts src/tide/case-17.test.ts src/tide/case-18.test.ts src/tide/case-19.test.ts src/tide/case-20.test.ts src/tide/case-21.test.ts src/tide/case-22.test.ts src/tide/case-23.test.ts src/tide/case-24.test.ts src/tide/case-25.test.ts src/tide/case-26.test.ts src/tide/case-27.test.ts src/tide/case-28.test.ts src/tide/case-29.test.ts src/tide/case-30.test.ts src/tide/case-31.test.ts src/tide/case-32.test.ts src/tide/case-33.test.ts src/tide/case-34.test.ts src/tide/case-35.test.ts src/tide/case-36.test.ts src/tide/case-37.test.ts src/tide/case-38.test.ts src/tide/case-39.test.ts src/tide/case-40.test.ts",
+    "o": "test 1 ... ok (src/tide/parse.test.ts)\ntest 2 ... ok (src/tide/parse.test.ts)\ntest 3 ... ok (src/tide/parse.test.ts)\ntest 4 ... ok (src/tide/parse.test.ts)\ntest 5 ... ok (src/tide/parse.test.ts)\ntest 6 ... ok (src/tide/parse.test.ts)\ntest 7 ... ok (src/tide/parse.test.ts)\ntest 8 ... ok (src/tide/parse.test.ts)\ntest 9 ... ok (src/tide/parse.test.ts)\ntest 10 ... ok (src/tide/parse.test.ts)\ntest 11 ... ok (src/tide/parse.test.ts)\ntest 12 ... ok (src/tide/parse.test.ts)\ntest 13 ... ok (src/tide/parse.test.ts)\ntest 14 ... ok (src/tide/parse.test.ts)\ntest 15 ... ok (src/tide/parse.test.ts)\ntest 16 ... ok (src/tide/parse.test.ts)\ntest 17 ... ok (src/tide/parse.test.ts)\ntest 18 ... ok (src/tide/parse.test.ts)\ntest 19 ... ok (src/tide/parse.test.ts)\ntest 20 ... ok (src/tide/parse.test.ts)\ntest 21 ... ok (src/tide/parse.test.ts)\ntest 22 ... ok (src/tide/parse.test.ts)\ntest 23 ... ok (src/tide/parse.test.ts)\ntest 24 ... ok (src/tide/parse.test.ts)\ntest 25 ... ok (src/tide/parse.test.ts)\ntest 26 ... ok (src/tide/parse.test.ts)\ntest 27 ... ok (src/tide/parse.test.ts)\ntest 28 ... ok (src/tide/parse.test.ts)\ntest 29 ... ok (src/tide/parse.test.ts)\ntest 30 ... ok (src/tide/parse.test.ts)\ntest 31 ... ok (src/tide/parse.test.ts)\ntest 32 ... ok (src/tide/parse.test.ts)\ntest 33 ... ok (src/tide/parse.test.ts)\ntest 34 ... ok (src/tide/parse.test.ts)\ntest 35 ... ok (src/tide/parse.test.ts)\ntest 36 ... ok (src/tide/parse.test.ts)\ntest 37 ... ok (src/tide/parse.test.ts)\ntest 38 ... ok (src/tide/parse.test.ts)\ntest 39 ... ok (src/tide/parse.test.ts)\ntest 40 ... ok (src/tide/parse.test.ts)\ntest 41 ... ok (src/tide/parse.test.ts)\ntest 42 ... ok (src/tide/parse.test.ts)\ntest 43 ... ok (src/tide/parse.test.ts)\ntest 44 ... ok (src/tide/parse.test.ts)\ntest 45 ... ok (src/tide/parse.test.ts)\ntest 46 ... ok (src/tide/parse.test.ts)\ntest 47 ... ok (src/tide/parse.test.ts)\ntest 48 ... ok (src/tide/parse.test.ts)\ntest 49 ... ok (src/tide/parse.test.ts)\ntest 50 ... ok (src/tide/parse.test.ts)\ntest 51 ... ok (src/tide/parse.test.ts)\ntest 52 ... ok (src/tide/parse.test.ts)\ntest 53 ... ok (src/tide/parse.test.ts)\ntest 54 ... ok (src/tide/parse.test.ts)\ntest 55 ... ok (src/tide/parse.test.ts)\ntest 56 ... ok (src/tide/parse.test.ts)\ntest 57 ... ok (src/tide/parse.test.ts)\ntest 58 ... ok (src/tide/parse.test.ts)\ntest 59 ... ok (src/tide/parse.test.ts)\ntest 60 ... ok (src/tide/parse.test.ts)"
+   },
+   "stdout": "jdXNSsNQFEXhV7nckYJJe35u2vosTkrNQMS29GYgiO+uFuxA2Limp3uy+Jrko77Xx3o8v5Vl7ksZhtIvh9Xy8jyvDvs+Dzb+3Mel/7m7uIe4p7g3cZ/EfSPuW3Hfibut1Q+q2FSyqWZT0aaqTWWb6jYVbqrcVblLa1XuqtxVuatyV+Wuyl2VuyoPVR6qPOTfXJWHKg9VHqo8VHmo8lDleSuvD/X0/cBfH3Yr4ziW02u5u63P+0uff7f3T8frzuEu4C7hrsHdBHcbuNvC3Q7ubE2HVMQoiVEToyhGVYyyGHUxCmNUxqmM42eFyjiVcSrjVMapjFMZpzJOZYLKBJUJ/BqjMkFlgsoElQkqE1QmqExSmaQySWUSf2GoTFKZpDJJZZLKJJVpVKZRmUZlGpVp+ONPZRqVaVSmUZlGZaZ/ZernFw=="
+  },
+  {
+   "name": "A compaction's summary",
+   "call": "full",
+   "query": {
+    "d": "10000008"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/full?d=10000008"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "x": "Found why the tide chart is an hour early."
+   },
+   "stdout": "q1aqULJScssvzUtRKM+oVCjJSFUoyUxJVUjOSCwqUcgsVkjMU8jILy1SSE0syqnUU6oFAA=="
+  },
+  {
+   "name": "What a command you ran with ! wrote",
+   "call": "full",
+   "query": {
+    "d": "10000009"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/full?d=10000009"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "x": "git status --short",
+    "o": " M src/tide/parse.ts"
+   },
+   "stdout": "q1aqULJSSs8sUSguSSwpLVbQ1S3OyC8qUdJRygdKKPgqFBcl65dkpqTqFyQWFafqlRQr1QIA"
+  },
+  {
+   "name": "A small copy of a picture: the answer is the picture's own bytes, not packed JSON",
+   "call": "pic",
+   "query": {
+    "d": "1000000e.1",
+    "w": "498",
+    "h": "312"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/pic?d=1000000e.1&w=498&h=312"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "bytes": "image",
+   "stdout": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+  },
+  {
+   "name": "Opening a picture: the file that lists the originals",
+   "call": "file",
+   "query": {
+    "d": "1000000e.1"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/file?d=1000000e.1"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "list": "/home/eli/.local/state/pi-chat/019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47/5d0a7c19.json"
+   },
+   "stdout": "DcoxDoAgDADAv7DXgoqIv6mlRgyKCd2Mf9eb7zElNzWLwb2eglIydqUyFWxKKnhn4J0UrYtrYCfgeyIIPDiIyQoMq9sm6nmWMaBPlv4Uu6PVy7wf"
+  },
+  {
+   "name": "A reply that failed, in an opened group",
+   "call": "open",
+   "query": {
+    "d": "20000001.0"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/open?d=20000001.0"
+   ],
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "r": [
+     {
+      "d": "20000001.0",
+      "k": "t",
+      "t": "bash",
+      "x": "npm test",
+      "run": 1
+     },
+     {
+      "d": "20000001.e",
+      "k": "f",
+      "x": "aborted"
+     }
+    ]
+   },
+   "stdout": "q1YqUrKKrlZKUbJSMjIAA0M9AyUdpWygQAmQLgHSSYnFGUBmBZCZV5CrUJJaDJIpKs1TsjKs1UHTnArVnAbVkZiUX1SSmqJUG1sLAA=="
+  }
+ ],
+ "other": [
+  {
+   "name": "An empty conversation: wait with h=0, or the next answer comes at once",
+   "call": "new",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new"
+   ],
+   "timeout": 10,
+   "code": 0,
+   "answer": {
+    "a": null,
+    "i": [],
+    "h": "0",
+    "t": {
+     "v": "44136f",
+     "now": 1798867200000
+    }
+   },
+   "stdout": "q1ZKVLLKK83J0VHKVLKKjtVRylCyUjJQ0lEqUbKqVioDckxMDI3N0oAiefnlSlaG5pYWFmbmRgYgUFsLAA=="
+  },
+  {
+   "name": "Pi stopped because of an error",
+   "call": "new",
+   "query": {
+    "h": "20000001",
+    "t": "39e52b",
+    "wait": "25"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new?h=20000001&t=39e52b&wait=25"
+   ],
+   "timeout": 35,
+   "code": 0,
+   "answer": {
+    "a": null,
+    "i": [
+     {
+      "d": "20000001.0",
+      "k": "g",
+      "c": 1
+     }
+    ],
+    "h": "20000001",
+    "t": {
+     "v": "b3c1d0",
+     "now": 1798867200000,
+     "e": "usage limit reached"
+    }
+   },
+   "stdout": "TcsxCoQwEIXhq8irw2JcWHWuIhbZJGgwKqjRIuTujto4zYOfbyIUaAreCzhQE2FAKPL75CeHwMCh49UgmVqB/gU4b6CIndv/q6W5Hqb5YFrWVfUrHyhgGYRVdTbzbnRbtlile2uQ0gk="
+  }
+ ],
+ "cuts": [
+  {
+   "about": "`unit` repeated `times`, as your message",
+   "unit": "a",
+   "times": 20001,
+   "x_units": 20000,
+   "xa": 20001
+  },
+  {
+   "about": "`unit` repeated `times`, as your message",
+   "unit": "🌊",
+   "times": 10001,
+   "x_units": 20000,
+   "xa": 20002
+  },
+  {
+   "about": "`unit` repeated `times`, as your message",
+   "unit": "a🌊",
+   "times": 7000,
+   "x_units": 19999,
+   "xa": 21000
+  }
+ ],
+ "pages": [
+  {
+   "about": "Lengths of the missing items' `x`, oldest first, and how many of the newest come",
+   "x_units": [
+    5000,
+    40,
+    6960
+   ],
+   "n": 30,
+   "comes": 3
+  },
+  {
+   "about": "Lengths of the missing items' `x`, oldest first, and how many of the newest come",
+   "x_units": [
+    5000,
+    41,
+    6960
+   ],
+   "n": 30,
+   "comes": 2
+  },
+  {
+   "about": "Lengths of the missing items' `x`, oldest first, and how many of the newest come",
+   "x_units": [
+    10,
+    20000
+   ],
+   "n": 30,
+   "comes": 1
+  },
+  {
+   "about": "Lengths of the missing items' `x`, oldest first, and how many of the newest come",
+   "x_units": [
+    10,
+    10,
+    10,
+    10
+   ],
+   "n": 2,
+   "comes": 2
+  }
+ ],
+ "wellFormed": [
+  {
+   "json_in": "\"ab\\ud83c\"",
+   "out": "ab�"
+  }
+ ],
+ "stop": [
+  {
+   "name": "Stop",
+   "call": "stop",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/stop"
+   ],
+   "input": "eyJ3IjoxNzk4ODY3MjAxMDAwfQ==",
+   "body": {
+    "w": 1798867201000
+   },
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "st": "stopped"
+   },
+   "stdout": "q1YqLlGyAhL5BQWpKUq1AA=="
+  },
+  {
+   "name": "A Stop that came too late: Pi is idle or doing something newer",
+   "call": "stop",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/stop"
+   ],
+   "input": "eyJ3IjoxNzk4ODY3MTk1MDAwfQ==",
+   "body": {
+    "w": 1798867195000
+   },
+   "timeout": 30,
+   "code": 0,
+   "answer": {
+    "st": "late"
+   },
+   "stdout": "q1YqLlGyUspJLElVqgUA"
+  }
+ ],
+ "errors": [
+  {
+   "name": "A parameter that makes no sense",
+   "call": "old",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/old"
+   ],
+   "code": 22,
+   "answer": {
+    "e": "bad",
+    "m": "before is missing"
+   },
+   "stdout": "q1ZKVbJSSkpMUdJRygWxUtPyi1IVMosVcjOLizPz0pVqAQ=="
+  },
+  {
+   "name": "A call this feed doesn't have",
+   "call": "later",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/later"
+   ],
+   "code": 22,
+   "answer": {
+    "e": "call",
+    "m": "no such call"
+   },
+   "stdout": "q1ZKVbJSSk7MyVHSUcoFMvPyFYpLkzMUwEK1AA=="
+  },
+  {
+   "name": "Something that isn't in this conversation any more",
+   "call": "open",
+   "query": {
+    "d": "deadbeef.0"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/open?d=deadbeef.0"
+   ],
+   "code": 22,
+   "answer": {
+    "e": "gone",
+    "m": "no group deadbeef.0"
+   },
+   "stdout": "q1ZKVbJSSs/PS1XSUcoFMvPyFdKL8ksLFFJSE1OSUlPT9AyUagE="
+  },
+  {
+   "name": "A message for another session",
+   "call": "send",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/send"
+   ],
+   "body": {
+    "s": "019b7c1e-0000-7000-8000-000000000000",
+    "n": "01JGHX4T9QK3V7M2C8B5N6P0RS",
+    "x": "Good. Fix the widget too."
+   },
+   "input": "eyJzIjoiMDE5YjdjMWUtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDAwIiwibiI6IjAxSkdIWDRUOVFLM1Y3TTJDOEI1TjZQMFJTIiwieCI6Ikdvb2QuIEZpeCB0aGUgd2lkZ2V0IHRvby4ifQ==",
+   "code": 22,
+   "answer": {
+    "e": "session",
+    "m": "this is another session"
+   },
+   "stdout": "q1ZKVbJSKk4tLs7Mz1PSUcoF8koyMosVgCgxL78kI7VIASZbCwA="
+  },
+  {
+   "name": "A message that is too long",
+   "call": "send",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "--data-binary",
+    "@-",
+    "http://pi/v1/send"
+   ],
+   "body": {
+    "s": "019b7c1e-52aa-7c31-9d0e-3b1f6a2c8e47",
+    "n": "01JGHX4T9QK3V7M2C8B5N6P0RT",
+    "x": "… 262145 bytes or more …"
+   },
+   "input": "eyJzIjoiMDE5YjdjMWUtNTJhYS03YzMxLTlkMGUtM2IxZjZhMmM4ZTQ3IiwibiI6IjAxSkdIWDRUOVFLM1Y3TTJDOEI1TjZQMFJUIiwieCI6IuKApiAyNjIxNDUgYnl0ZXMgb3IgbW9yZSDigKYifQ==",
+   "code": 22,
+   "answer": {
+    "e": "big",
+    "m": "at most 262144 bytes"
+   },
+   "stdout": "q1ZKVbJSSspMV9JRygWyEksUcvOLSxSMzIwMTUwUkipLUouVagE="
+  },
+  {
+   "name": "A picture that can't be made small",
+   "call": "pic",
+   "query": {
+    "d": "1000000e.1",
+    "w": "498",
+    "h": "312"
+   },
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/pic?d=1000000e.1&w=498&h=312"
+   ],
+   "code": 22,
+   "answer": {
+    "e": "nopic",
+    "m": "no picture library"
+   },
+   "stdout": "q1ZKVbJSyssvyExW0lHKBbMVgJyS0qJUhZzMpKLEokqlWgA="
+  },
+  {
+   "name": "A mistake in the feed",
+   "call": "new",
+   "query": {},
+   "argv": [
+    "curl",
+    "-q",
+    "-s",
+    "--fail-with-body",
+    "--unix-socket",
+    "/home/eli/.local/state/pi-chat/4f1c9a02.sock",
+    "http://pi/v1/new"
+   ],
+   "code": 22,
+   "answer": {
+    "e": "broken",
+    "m": "TypeError: x is undefined"
+   },
+   "stdout": "q1ZKVbJSSirKz07NU9JRygVyQioLUl2LivKLrBQqFDKLFUrzUlLTMvNSU5RqAQ=="
+  }
+ ],
+ "transport": [
+  {
+   "name": "The feed is gone: Pi quit, was killed or is reloading",
+   "result": {
+    "code": 7,
+    "stdout": ""
+   },
+   "means": "no_feed"
+  },
+  {
+   "name": "Pi went away while the request waited",
+   "result": {
+    "code": 52,
+    "stdout": ""
+   },
+   "means": "no_feed"
+  },
+  {
+   "name": "It was cut off in the middle of an answer",
+   "result": {
+    "code": 18,
+    "stdout": "q1YqU7Iy"
+   },
+   "means": "retry"
+  },
+  {
+   "name": "It took too long",
+   "result": {
+    "code": null,
+    "signal": 15,
+    "stdout": "",
+    "timed_out": true
+   },
+   "means": "retry"
+  },
+  {
+   "name": "More than herdr-core keeps",
+   "result": {
+    "code": 0,
+    "stdout": "",
+    "truncated": true
+   },
+   "means": "retry"
+  },
+  {
+   "name": "An answer that can't be unpacked",
+   "result": {
+    "code": 0,
+    "stdout": "AAAA"
+   },
+   "means": "retry"
+  },
+  {
+   "name": "All of herdr-core's 16 places are in use",
+   "error": {
+    "code": "unavailable"
+   },
+   "means": "retry"
+  },
+  {
+   "name": "No curl on that machine",
+   "error": {
+    "code": "spawn_failed"
+   },
+   "means": "no_chat"
+  }
+ ],
+ "unknown": {
+  "name": "From a later feed: an unknown kind, unknown fields",
+  "answer": {
+   "a": null,
+   "h": "20000001",
+   "i": [
+    {
+     "d": "20000001",
+     "k": "q",
+     "x": "?",
+     "zz": 1
+    }
+   ],
+   "t": {
+    "v": "0f0f0f",
+    "now": 1798867200000,
+    "zz": true
+   },
+   "zz": []
+  },
+  "shows": "One row that says “Open the terminal to see this”; the other unknown fields do nothing"
+ }
+}

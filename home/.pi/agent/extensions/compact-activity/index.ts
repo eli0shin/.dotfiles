@@ -27,6 +27,7 @@ import { CompactToolView, type ToolState } from "./tool-view.ts";
 import { nativeColumns, trackCellSize } from "./display-image.ts";
 import { ImageGrid } from "./image-grid.ts";
 import { PictureFiles, clickPicture, onPictureClick } from "./open-picture.ts";
+import { collapsibleLabel, countActivity, hcNotice, isFailure, isSpoken, isThought, toolKind, type ActivityKind } from "./rules.ts";
 import { ActivityTrace } from "./trace.ts";
 
 // Pi has per-tool renderers, but no transcript-grouping hook. Keep the 1.4 adapter
@@ -42,9 +43,7 @@ type AssistantState = {
 type Activity = {
   key: Component;
   component: Component;
-  // Notices are errors and warnings: kept in details, never counted.
-  // Messages are collapsible custom messages, counted after tools.
-  kind: "command" | "read" | "edit" | "thought" | "notice" | "message";
+  kind: ActivityKind;
   images?: readonly Component[];
 };
 type Part = { activity: Activity } | { component: Component };
@@ -55,58 +54,19 @@ type Split = {
 };
 
 // Pi 1.4 keeps custom-message identity/expansion on the native component.
-// A custom message is collapsible when its renderer draws a "▸ label" title
-// collapsed and "▾ label" expanded (PR watch, code review, ...). They join the
-// surrounding activity group. Messages that render the same either way, or use
-// Pi's default box, stay visible on their own.
+// Which ones fold, and into what title, is in rules.ts.
 type CollapsibleState = { message: { customType?: string }; _expanded: boolean; label: string };
 
-const WIDE = 10_000;
-const collapsibleLabels = new WeakMap<CustomMessageComponent, string | null>();
-
-function titleLabel(component: CustomMessageComponent, marker: "▸" | "▾"): string | undefined {
-  const title = component.render(WIDE).map((line) => stripTerminalSequences(line).trim()).find(Boolean);
-  return title?.startsWith(`${marker} `) ? title.slice(2) : undefined;
-}
-
 function collapsibleState(component: Component): CollapsibleState | undefined {
-  if (!(component instanceof CustomMessageComponent)) return undefined;
-  const state = component as unknown as { message?: { customType?: string }; _expanded?: unknown };
-  if (!state.message || typeof state._expanded !== "boolean") return undefined;
-  let label = collapsibleLabels.get(component);
-  if (label === undefined) {
-    // Probe both states once; the label does not depend on expansion.
-    const expanded = state._expanded;
-    component.setExpanded(false);
-    const collapsed = titleLabel(component, "▸");
-    component.setExpanded(true);
-    const open = titleLabel(component, "▾");
-    component.setExpanded(expanded);
-    label = collapsed !== undefined && collapsed === open ? collapsed : null;
-    collapsibleLabels.set(component, label);
-  }
-  return label === null ? undefined : { message: state.message, _expanded: state._expanded, label };
+  const label = collapsibleLabel(component);
+  const state = component as unknown as { message?: { customType?: string }; _expanded: boolean };
+  return label === undefined || !state.message ? undefined : { message: state.message, _expanded: state._expanded, label };
 }
-
-// herdr-core delivers its notices (a terminal exited, a message from another
-// terminal, ...) as plain user messages wrapped in <hc>…</hc>; a message from
-// another terminal names its sender, <hc from="t2y5">…</hc>. Only messages made
-// wholly of such notices count; anything else the user typed stays as it is.
-const HC_OPEN = String.raw`<hc((?:\s+[\w-]+="[^"]*")*)\s*>`;
-const HC_TAG = String.raw`(?:<hc(?:\s[^>]*)?>|<\/hc>)`;
-const HC_NOTICE = new RegExp(String.raw`^\s*(?:${HC_OPEN}(?:(?!${HC_TAG})[\s\S])*<\/hc>\s*)+$`);
-const HC_PARTS = new RegExp(String.raw`${HC_OPEN}([\s\S]*?)<\/hc>`, "g");
 
 function hcNoticeText(component: Component | undefined): string | undefined {
   if (!(component instanceof UserMessageComponent)) return undefined;
   const text = (component as unknown as { text?: unknown }).text;
-  if (typeof text !== "string" || !HC_NOTICE.test(text)) return undefined;
-  // Keep who sent it: the tag's attributes lead the notice as "from t2y5".
-  return [...text.matchAll(HC_PARTS)].map(([, attributes, body]) => {
-    const header = [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => `${name} ${value}`)
-      .join(" · ");
-    return header ? `${header}\n${body.trim()}` : body.trim();
-  }).join("\n\n");
+  return typeof text === "string" ? hcNotice(text) : undefined;
 }
 
 // A stand-in that draws an hc notice as a collapsible "▸ hc" message, so it joins
@@ -261,15 +221,10 @@ export class ActivityGroup extends Container {
   }
 
   render(width: number): readonly string[] {
-    const commands = this.members.filter((member) => member.kind === "command").length;
-    const reads = this.members.filter((member) => member.kind === "read").length;
-    const edits = this.members.filter((member) => member.kind === "edit").length;
-    const messages = this.members.filter((member) => member.kind === "message").length;
-    const counts = [
-      commands ? `${commands} command${commands === 1 ? "" : "s"}` : "",
-      reads ? `${reads} read${reads === 1 ? "" : "s"}` : "",
-      edits ? `${edits} edit${edits === 1 ? "" : "s"}` : "",
-      messages ? `${messages} message${messages === 1 ? "" : "s"}` : "",
+    const counted = countActivity(this.members.map((member) => member.kind));
+    const say = (count: number, word: string) => count ? `${count} ${word}${count === 1 ? "" : "s"}` : "";
+    const counts = counted && [
+      say(counted.commands, "command"), say(counted.reads, "read"), say(counted.edits, "edit"), say(counted.messages, "message"),
     ].filter(Boolean).join(", ");
     // Thought-only runs stay silent while collapsed, rather than replacing
     // removed counters with another source of transcript noise.
@@ -423,11 +378,11 @@ export class ActivityView extends Container {
     const state = assistantState(component);
     if (!state) return [{ component }];
     const message = state.lastMessage!;
-    const thoughts = message.content.filter((block) => block.type === "thinking" && block.thinking.trim());
-    const failure = ["error", "aborted", "length"].includes(message.stopReason);
+    const thoughts = message.content.filter(isThought);
+    const failure = isFailure(message.stopReason);
     if (!thoughts.length && !failure) {
       // Invisible tool-only assistant messages should not break an activity run.
-      const visible = message.content.some((block) => block.type === "text" && block.text.trim());
+      const visible = message.content.some(isSpoken);
       return visible ? [{ component }] : [];
     }
     const signature = JSON.stringify([message.content.map((block) =>
@@ -454,7 +409,7 @@ export class ActivityView extends Container {
     const flush = () => {
       if (!run.length) return;
       if (thinking) {
-        if (run.some((block) => block.type === "thinking" && block.thinking.trim())) {
+        if (run.some(isThought)) {
           const detail = make(run, "stop");
           // Every reasoning run needs an identity independent of its rendered
           // clone: finalization, streaming, and theme invalidation rebuild it.
@@ -462,7 +417,7 @@ export class ActivityView extends Container {
           thinkingKeys[thinkingIndex++] = key;
           parts.push({ activity: { key, component: detail, kind: "thought" } });
         }
-      } else if (run.some((block) => block.type === "text" && block.text.trim())) {
+      } else if (run.some(isSpoken)) {
         parts.push({ component: make(run, "stop") });
       }
       run = [];
@@ -546,7 +501,7 @@ export class ActivityView extends Container {
           ? [{ component: child }]
           : [{ activity: {
             key: child, component: detail,
-            kind: state.toolName === "read" ? "read" : state.toolName === "edit" || state.toolName === "write" ? "edit" : "command",
+            kind: toolKind(state.toolName),
             images: state.imageComponents,
           } }];
       } else if (message) {

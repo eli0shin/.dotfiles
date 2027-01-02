@@ -37,10 +37,53 @@ export function clickPicture(image: Image, event: TuiMouseEvent, columns: number
 type Label = (terminal: string, label: string) => Promise<unknown>;
 const hcLabel: Label = (terminal, label) => promisify(execFile)("hc", ["label", terminal, label], { timeout: 5000 });
 
-/** The original pictures of one Pi session, as files Horde can read. */
-export class PictureFiles {
+export type Original = { data: string; mimeType: string };
+
+/** Original pictures as files Horde can read, in one private folder, each written once. */
+export class OriginalFiles {
   private folder?: string;
-  private names = new WeakMap<Image, string>();
+  private names = new WeakMap<object, string>();
+  private makeFolder: () => string;
+
+  constructor(makeFolder: () => string) { this.makeFolder = makeFolder; }
+
+  private name(key: object, { data, mimeType }: Original): string {
+    let name = this.names.get(key);
+    if (!name) {
+      name = `${createHash("sha256").update(data).digest("hex").slice(0, 32)}.${EXTENSIONS[mimeType] ?? "img"}`;
+      this.names.set(key, name);
+    }
+    return name;
+  }
+
+  /** Writes `pictures` and the list that names them, to be opened at the one numbered `at`. `key` outlives the call. */
+  async list(pictures: readonly (Original & { key: object })[], at: number): Promise<{ nonce: string; path: string }> {
+    const folder = this.folder ??= this.makeFolder();
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const paths: string[] = [];
+    for (const picture of pictures) {
+      const path = join(folder, this.name(picture.key, picture));
+      // The system clears old temporary files, also under a session that is still open.
+      const there = await access(path).then(() => true, () => false);
+      if (!there) await writeFile(path, Buffer.from(picture.data, "base64"), { mode: 0o600 });
+      paths.push(path);
+    }
+    const nonce = randomBytes(8).toString("hex");
+    const path = join(folder, `${nonce}.json`);
+    await writeFile(path, JSON.stringify({ pictures: paths, at }), { mode: 0o600 });
+    return { nonce, path };
+  }
+
+  /** At once, because Pi exits right after a session ends. */
+  remove(): void {
+    if (this.folder) rmSync(this.folder, { recursive: true, force: true });
+    this.folder = undefined;
+  }
+}
+
+/** The original pictures of one Pi session, opened by a click on them in its terminal. */
+export class PictureFiles {
+  private files = new OriginalFiles(() => mkdtempSync(join(tmpdir(), "pi-pictures-")));
   private terminal: string;
   private label: Label;
 
@@ -49,48 +92,17 @@ export class PictureFiles {
     this.label = label;
   }
 
-  private name(image: Image): string | undefined {
-    const known = this.names.get(image);
-    if (known) return known;
-    const state = imageState(image);
-    if (!state) return undefined;
-    const name = `${createHash("sha256").update(state.base64Data).digest("hex").slice(0, 32)}.${EXTENSIONS[state.mimeType] ?? "img"}`;
-    this.names.set(image, name);
-    return name;
-  }
-
-  private async write(folder: string, image: Image): Promise<string | undefined> {
-    const name = this.name(image);
-    if (!name) return undefined;
-    const path = join(folder, name);
-    // The system clears old temporary files, also under a session that is still open.
-    const there = await access(path).then(() => true, () => false);
-    if (!there) await writeFile(path, Buffer.from(imageState(image)!.base64Data, "base64"), { mode: 0o600 });
-    return path;
-  }
-
   /** Asks Horde to show `clicked`, with `all` of the transcript's pictures before and after it. */
   async open(clicked: Image, all: readonly Image[]): Promise<void> {
-    const folder = this.folder ??= mkdtempSync(join(tmpdir(), "pi-pictures-"));
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    const pictures: string[] = [];
-    let at = 0;
-    for (const image of all.includes(clicked) ? all : [clicked]) {
-      const path = await this.write(folder, image);
-      if (!path) continue;
-      if (image === clicked) at = pictures.length;
-      pictures.push(path);
-    }
+    const pictures = (all.includes(clicked) ? all : [clicked]).flatMap((image) => {
+      const state = imageState(image);
+      return state ? [{ key: image, data: state.base64Data, mimeType: state.mimeType }] : [];
+    });
     if (!pictures.length) return;
-    const nonce = randomBytes(8).toString("hex");
-    const list = join(folder, `${nonce}.json`);
-    await writeFile(list, JSON.stringify({ pictures, at }), { mode: 0o600 });
-    await this.label(this.terminal, `${LABEL}=${nonce} ${list}`);
+    const at = Math.max(0, pictures.findIndex((picture) => picture.key === clicked));
+    const { nonce, path } = await this.files.list(pictures, at);
+    await this.label(this.terminal, `${LABEL}=${nonce} ${path}`);
   }
 
-  /** At once, because Pi exits right after a session ends. */
-  remove(): void {
-    if (this.folder) rmSync(this.folder, { recursive: true, force: true });
-    this.folder = undefined;
-  }
+  remove(): void { this.files.remove(); }
 }

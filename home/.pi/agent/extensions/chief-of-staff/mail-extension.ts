@@ -21,6 +21,7 @@ import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@ear
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { registerMessageRenderer } from "../compact-activity/rules.ts";
 import { claimRoleFile, releaseRoleFile, type RoleHolder } from "../pr-watch.ts";
 import { continuesAfterRestart } from "../restart/record.ts";
 import { MAX_OVERDUE_MS, pendingQuotaWait, type QuotaWait } from "../usage-limit-resume/state.ts";
@@ -536,7 +537,7 @@ export default function chiefMail(pi: ExtensionAPI, dependencies: MailDependenci
     return next;
   };
 
-  pi.registerMessageRenderer(MAIL_MESSAGE_TYPE, (entry, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, MAIL_MESSAGE_TYPE, (entry, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     const details = entry.details as { label?: string } | undefined;
     box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${details?.label ?? "message"}`), 0, 0));

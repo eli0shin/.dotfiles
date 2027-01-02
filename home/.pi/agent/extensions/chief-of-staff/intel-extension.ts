@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { registerMessageRenderer } from "../compact-activity/rules.ts";
 import {
   NOTICE_MARKER,
   applyRound,
@@ -118,7 +119,7 @@ export default function chiefIntel(pi: ExtensionAPI, options: IntelOptions = {})
   const held = () => !disposed && chiefRole(sessionId) === "held";
   const root = () => chiefOfStaffRoot();
 
-  pi.registerMessageRenderer(INTEL_MESSAGE_TYPE, (entry, { expanded, outputPad }, theme) => {
+  registerMessageRenderer(pi, INTEL_MESSAGE_TYPE, (entry, { expanded, outputPad }, theme) => {
     const box = new Box(outputPad, 0);
     const details = entry.details as { label?: string } | undefined;
     box.addChild(new Text(theme.fg("customMessageLabel", `${expanded ? "▾" : "▸"} ${details?.label ?? "intel-notice"}`), 0, 0));
