@@ -419,6 +419,8 @@ export class Feed {
       const place = common === undefined ? -1 : this.conversation.place(common)!;
       keep = list.findIndex(({ last }) => last > (moved ? place - 1 : place));
       if (keep < 0) keep = list.length;
+      // An entry that shows nothing ends no group: one that was open there may have lost what the other branch added.
+      if (moved && keep > 0 && list[keep - 1].item.k === "g" && (keep === list.length || this.conversation.start(keep) > place)) keep--;
       if (!moved && keep === list.length) return {};
     }
     const from = this.page(keep, list.length, n);
@@ -570,6 +572,7 @@ export class Feed {
 
   /** Its ID goes on the message in Pi's record: that's how a message is known to be in after Pi was killed. */
   private tagged(message: Message): object | undefined {
+    this.sync(); // The one before it may say the same, and is in the record by now.
     const text = textOf(message.content as never, "");
     const given = [...this.held.values()].filter((held) => held.given !== undefined);
     // Another extension may have put something before or after it.

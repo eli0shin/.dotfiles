@@ -33,7 +33,7 @@ function machine(t: TestContext) {
   mkdirSync(join(home, "bin"));
   mkdirSync(join(home, "agent"));
   // A few words are enough to compact.
-  writeFileSync(join(home, "agent/settings.json"), JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1000 } }));
+  writeFileSync(join(home, "agent/settings.json"), JSON.stringify({ steeringMode: "all", compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1000 } }));
   writeFileSync(join(home, "bin/hc"), `#!/bin/sh\n[ "$1" = label ] && printf '%s\\n' "$3" >> "${labelled}"\n`, { mode: 0o755 });
   const stops: (() => void)[] = [];
   t.after(async () => {
@@ -216,9 +216,10 @@ test("a message sent while Pi works goes in at the end of the turn, and one Pi w
   const phone = new Phone();
   const body = (number: number, x: string) => ({ s: first.session, n: ID(number), x });
   assert.deepEqual(await phone.post(first.socket, "send", body(1, "/new isn't a command here")), { st: "held" });
+  for (const at of [4, 5]) assert.deepEqual(await phone.post(first.socket, "send", body(at, "yes")), { st: "held" });
   await until("it's answered", () => pi.count("settled"));
-  // It went in before the reply that followed the tool.
-  assert.deepEqual(pi.requests(), ["work", "/new isn't a command here"]);
+  // They went in before the reply that followed the tool.
+  assert.deepEqual(pi.requests(), ["work", "yes"]);
 
   pi.type("hang");
   await until("Pi hangs", () => pi.requests().at(-1) === "hang");
@@ -235,8 +236,8 @@ test("a message sent while Pi works goes in at the end of the turn, and one Pi w
   await until("both are in", () => again.requests().length === 2);
   await assertSameWhenIdle(phone, second.socket);
   assert.deepEqual((await phone.post(second.socket, "send", body(2, "message 2"))).st, "in");
-  assert.deepEqual(recorded(pi.current().file!), [["work", undefined], ["/new isn't a command here", ID(1)], ["hang", undefined],
-    ["message 2", ID(2)], ["message 3", ID(3)]]);
+  assert.deepEqual(recorded(pi.current().file!), [["work", undefined], ["/new isn't a command here", ID(1)],
+    ["yes", ID(4)], ["yes", ID(5)], ["hang", undefined], ["message 2", ID(2)], ["message 3", ID(3)]]);
   await until("the old feed is cleared away", () => !existsSync(first.socket));
   assert.deepEqual(readdirSync(state), [second.socket.slice(state.length + 1)]);
   assert.equal(errors(), "");

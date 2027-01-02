@@ -308,6 +308,38 @@ test("reading on gives what reading from the start gives, at every entry and aft
   for (const leaf of ["10000005", "10000013", "10000002", null, "10000014"]) { session.leaf = leaf; same(String(leaf)); }
 });
 
+test("after /tree a phone's copy is what a fresh one gets, wherever the branches part", async (t) => {
+  const { feed, session } = await feedOn(t);
+  const silent = (id: string) => session.append({ type: "custom", customType: "state", id, parentId: session.leaf, timestamp: "", data: {} });
+  const command = (id: string) => session.message({ role: "assistant", content: [{ type: "thinking", thinking: "hm" }, { type: "toolCall", id, name: "bash",
+    arguments: { command: id } }], stopReason: "toolUse", timestamp: 1 });
+  session.message(user("one"));
+  silent("s1");
+  command("c1");
+  session.message({ role: "toolResult", toolCallId: "c1", content: [] });
+  silent("s2");
+  session.message(user("<hc>done</hc>"));
+  command("c2");
+  silent("s3");
+  session.message(reply("said"));
+  silent("s4");
+  session.message(user("two"));
+  const end = session.leaf;
+  for (const { id } of [...session.entries]) {
+    for (const goesOn of [false, true]) {
+      session.leaf = end;
+      const phone = new Phone();
+      await phone.ask(feed.socket, 0);
+      session.leaf = id;
+      if (goesOn) command(`after-${id}`);
+      await phone.ask(feed.socket, 0);
+      const fresh = new Phone();
+      await fresh.ask(feed.socket, 0);
+      assert.deepEqual(phone.rows, fresh.rows, `${id}, ${goesOn}`);
+    }
+  }
+});
+
 test("a group opens in pieces, and its texts are cut and plain", async (t) => {
   const { session, get, call } = await feedOn(t);
   session.message(user("go"));
@@ -495,6 +527,21 @@ test("messages go in by order: one when Pi is idle, the rest at the end of a tur
   pi.idle = true;
   feed.runSettled();
   await until("the next goes in when Pi is idle", () => pi.sent.length === 5);
+});
+
+test("two messages that say the same go in once each, with their own IDs", async (t) => {
+  const { feed, session, pi, send, takeIn } = await feedOn(t);
+  pi.idle = false;
+  feed.runStarted();
+  for (const at of [1, 2]) await send(ID(at), "yes");
+  await feed.turnEnded("completed");
+  assert.deepEqual(pi.sent, ["yes", "yes"]);
+  for (const text of [...pi.sent]) takeIn(text);
+  pi.idle = true;
+  feed.runSettled();
+  await sleep(50);
+  assert.equal(pi.sent.length, 2);
+  assert.deepEqual(session.entries.map((entry: any) => entry.message.hordeId), [ID(1), ID(2)]);
 });
 
 test("a message that a Stop threw out of Pi's queue goes in next", async (t) => {

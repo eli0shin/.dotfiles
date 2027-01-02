@@ -94,6 +94,11 @@ export class Conversation {
   }
 
   item(d: string): number | undefined { return this.byId.get(d); }
+  /** The place of the first entry an item is made of. */
+  start(at: number): number {
+    const { d } = this.list[at].item;
+    return this.places.get(d) ?? this.places.get(d.replace(/\.[^.]*$/, "")) ?? 0;
+  }
 
   private alone(item: Item): void {
     this.open = undefined;
